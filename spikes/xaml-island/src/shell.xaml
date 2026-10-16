@@ -1,0 +1,69 @@
+<Grid xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+      xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+      xmlns:muxc="using:Microsoft.UI.Xaml.Controls"
+      Background="{ThemeResource ApplicationPageBackgroundThemeBrush}">
+  <muxc:NavigationView x:Name="Nav"
+                       PaneDisplayMode="Left"
+                       IsBackButtonVisible="Collapsed"
+                       IsSettingsVisible="True"
+                       OpenPaneLength="220"
+                       PaneTitle="Task Manager spike">
+    <muxc:NavigationView.MenuItems>
+      <muxc:NavigationViewItem x:Name="ItemProcesses" Content="Processes (D2D grid)" Tag="grid">
+        <muxc:NavigationViewItem.Icon><FontIcon Glyph="&#xE71D;" /></muxc:NavigationViewItem.Icon>
+      </muxc:NavigationViewItem>
+      <muxc:NavigationViewItem x:Name="ItemPerformance" Content="Performance">
+        <muxc:NavigationViewItem.Icon><FontIcon Glyph="&#xE9D9;" /></muxc:NavigationViewItem.Icon>
+      </muxc:NavigationViewItem>
+      <muxc:NavigationViewItem x:Name="ItemAppHistory" Content="App history">
+        <muxc:NavigationViewItem.Icon><FontIcon Glyph="&#xE81C;" /></muxc:NavigationViewItem.Icon>
+      </muxc:NavigationViewItem>
+      <muxc:NavigationViewItem x:Name="ItemStartup" Content="Startup apps">
+        <muxc:NavigationViewItem.Icon><FontIcon Glyph="&#xE7B5;" /></muxc:NavigationViewItem.Icon>
+        <muxc:NavigationViewItem.InfoBadge><muxc:InfoBadge Value="3" /></muxc:NavigationViewItem.InfoBadge>
+      </muxc:NavigationViewItem>
+      <muxc:NavigationViewItem x:Name="ItemUsers" Content="Users">
+        <muxc:NavigationViewItem.Icon><FontIcon Glyph="&#xE716;" /></muxc:NavigationViewItem.Icon>
+      </muxc:NavigationViewItem>
+      <muxc:NavigationViewItem x:Name="ItemDetails" Content="Details">
+        <muxc:NavigationViewItem.Icon><FontIcon Glyph="&#xE8FD;" /></muxc:NavigationViewItem.Icon>
+      </muxc:NavigationViewItem>
+      <muxc:NavigationViewItem x:Name="ItemServices" Content="Services">
+        <muxc:NavigationViewItem.Icon><FontIcon Glyph="&#xE912;" /></muxc:NavigationViewItem.Icon>
+      </muxc:NavigationViewItem>
+    </muxc:NavigationView.MenuItems>
+
+    <Grid>
+      <Grid.RowDefinitions>
+        <RowDefinition Height="Auto" />
+        <RowDefinition Height="*" />
+      </Grid.RowDefinitions>
+      <StackPanel Orientation="Horizontal" Margin="16,8,16,8" Spacing="12">
+        <TextBlock x:Name="Status" Text="(no selection yet)" VerticalAlignment="Center"
+                   Style="{StaticResource SubtitleTextBlockStyle}" />
+        <Button x:Name="FlyoutButton" Content="Show flyout">
+          <Button.Flyout>
+            <Flyout x:Name="TestFlyout" Placement="Bottom">
+              <StackPanel Spacing="8" Width="320">
+                <TextBlock Text="XAML Flyout drawn above the Direct2D visual" TextWrapping="Wrap" />
+                <muxc:InfoBar IsOpen="True" IsClosable="False" Severity="Informational"
+                              Title="WinUI 2 InfoBar" Message="muxc control inside a popup" />
+              </StackPanel>
+            </Flyout>
+          </Button.Flyout>
+        </Button>
+        <Button x:Name="DialogButton" Content="Show dialog" />
+      </StackPanel>
+
+      <Grid x:Name="GridHost" Grid.Row="1" />
+
+      <StackPanel x:Name="TextPage" Grid.Row="1" Visibility="Collapsed" Margin="16" Spacing="12">
+        <TextBlock x:Name="PageText" Text="" Style="{StaticResource TitleTextBlockStyle}" />
+        <muxc:ProgressBar IsIndeterminate="True" Width="300" HorizontalAlignment="Left" />
+        <muxc:Expander Header="WinUI 2 Expander" IsExpanded="True" Width="400">
+          <TextBlock Text="Loaded with XamlReader.Load from a Rust string." />
+        </muxc:Expander>
+      </StackPanel>
+    </Grid>
+  </muxc:NavigationView>
+</Grid>

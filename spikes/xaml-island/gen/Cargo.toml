@@ -1,0 +1,12 @@
+[package]
+name = "xaml-island-gen"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Generates ../src/bindings.rs. Run with `cargo run` from this folder.
+# windows-bindgen 0.66.0 emits code for windows-core 0.62, which matches windows 0.62.2.
+[dependencies]
+windows-bindgen = "=0.66.0"
+
+[workspace]

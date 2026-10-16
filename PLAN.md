@@ -1,0 +1,197 @@
+# Plan: Task Manager rewritten in Rust
+
+Goal: a Rust program that looks, behaves and reports numbers the same way as `Taskmgr.exe` 10.0.26100.8972 (Windows 11 25H2), based on the findings in `TASKMGR_RE.md`.
+
+"Exactly" here means three testable things:
+
+1. Numeric parity: every column and graph agrees with the real Task Manager sampled at the same moment, within a stated tolerance.
+2. Visual parity: screenshots match the real app at 100/150/200% scaling, in light, dark and high contrast, closely enough that a side-by-side diff shows only anti-aliasing noise.
+3. Behavioral parity: every command (End task, Efficiency mode, Restart, priority, affinity, dumps, service control, startup enable/disable, and so on) has the same effect on the system, checked by querying the system afterwards.
+
+On top of those three, the clone must be better than the original in two ways:
+
+4. Performance: lower CPU time per refresh, lower memory, faster startup to first painted frame, and no UI stalls, each measured against the real Task Manager on the same machine by `tm-parity perf` (added in phase 1). A regression against the original fails the build.
+5. Fewer bugs: bugs found in the original are fixed in the clone (see "Ground rules").
+
+The plan builds a test harness for all of these before writing UI code, because without it "exact" and "better" can't be measured.
+
+## Ground rules
+
+- Exact copy. Any open question about appearance, behavior or numbers is settled the same way: do whatever it takes to make the clone exactly like the original. Don't stop to ask; pick the option closest to the original, note it in the relevant phase notes, and continue.
+- No paid certificate. Nothing in the plan may depend on buying a code-signing certificate. Where signing would help, use an unsigned or free route.
+- Fix bugs along the way, in the clone and in the original. Every bug of the original that the clone fixes, and that changes something visible, goes in the "Known bugs in the original" table below with the original behavior, the fix, and how `tm-parity` accounts for it (an expected difference instead of a parity failure). A fix must not change anything else: same layout, same strings, same units and formatting.
+- Not every oddity is a bug. Conventions the user would expect to stay the same are kept: binary units labelled "MB" and "Mbps", heat-map levels, column widths, error dialogs. A behavior counts as a bug when the number shown is wrong for what its label says, or when the app crashes, hangs, leaks or loses data.
+
+## Known bugs in the original
+
+Found during phase 0. Each one gets confirmed against the real app with the parity harness in phase 1 before it is fixed.
+
+| Bug | Original behavior | Clone behavior | Source |
+|---|---|---|---|
+| Disk and network rates at the 500 ms refresh rate | Byte delta is divided by elapsed time rounded to whole seconds, minimum 1, so at 500 ms the column shows half the real rate | Divide by the actual elapsed time | `taskmgr-exe.md` Q2, Q3 |
+| "System interrupts" CPU leaves out DPC time | `CalculateTotalDpcIsrTimeTicks` returns only the interrupt-time delta | DPC + interrupt time, clamped to elapsed time | `datalayer-cpu.md` |
+| "System interrupts" shows 0% CPU when feature 57159351 is off (inferred, to confirm) | No PID 1 entry is created, so the row has no CPU value | Always compute the row from PCW DPC + interrupt time | `taskmgr-exe.md` Q1 |
+| Details column selection from an older layout (to confirm) | The saved column bitmask from a layout without "CPU utility" is loaded without conversion, which can shift columns | Convert old bitmasks to the current layout | `columns.md` §6 |
+| Memory "In use" and "Available" from different sources (to confirm) | Available = (free + standby) x page size, In use = total - a separately reported available value, so the two may not add up to the total | Derive both from the same sample | `datalayer.md` §4 |
+
+## What cannot be identical
+
+These differences are structural. The plan works around them but can't remove them.
+
+- Silent elevation. The real manifest has `asInvoker` plus `autoElevate=true`. Windows only honors `autoElevate` for Microsoft-signed binaries in protected locations. The clone starts unelevated and offers "Run as administrator" through a UAC prompt, which the real app already does for non-admin users.
+- Ctrl+Shift+Esc and Ctrl+Alt+Del launch `Taskmgr.exe`. The clone can take these over the same way Process Explorer does, through the `Image File Execution Options\taskmgr.exe\Debugger` registry value. The real binary reads that value too (the string `Debugger` is in it), so this path is supported.
+- WinUI 2 framework access. Task Manager attaches the inbox `Microsoft.UI.Xaml.CBS` framework package with an internal API (`AddDependencyToProcessPackageGraph`). The clone uses the public `Microsoft.UI.Xaml.2.8` framework package instead, loaded through the Dynamic Dependencies API from an unpackaged exe (working in the phase 0 spike). A sparse MSIX package would need a paid certificate, so it is ruled out. Same controls and visuals, different loading mechanism.
+- Undocumented APIs. Several data sources are internal (PCW queries in `api-ms-win-core-pcw`, `srumapi.dll` real-time stats, `NtSystemDebugControl` for live kernel dumps, `WinStation*`). They work today but can change in any Windows update. Each one sits behind a trait with a documented fallback (PDH, ETW or public APIs) so a break shows up as a test failure, not a crash.
+- Microsoft's assets. The icons, PNGs, compiled XAML and string tables are Microsoft's copyrighted material. Using them locally for reference is fine. If the clone is ever distributed, it needs its own icon set and its own string files. The plan keeps all UI text and assets in one resource crate so they can be swapped out.
+
+## Architecture
+
+The real app is a hybrid: a XAML Islands shell (navigation, command bars, dialogs, settings) around content drawn by the old DirectUI engine (the process grid, the performance graphs). The clone keeps the same split, because it's the cheapest way to match both halves visually:
+
+- Shell: system XAML (`Windows.UI.Xaml`) hosted in a Win32 window with `DesktopWindowXamlSource`, plus WinUI 2 controls (NavigationView, Expander, InfoBadge, ItemsRepeater). XAML is written as `.xaml` source files, embedded with `include_str!`, loaded at runtime with `XamlReader::Load`, and wired to Rust by `x:Name`. Rust has no XAML compiler, so `x:Bind` isn't available. View models implement `INotifyPropertyChanged` with `windows-rs` `#[implement]`, and bindings use `{Binding}`.
+- Content: the grid and the charts are drawn with Direct2D/DirectWrite into composition surfaces (`ICompositionDrawingSurfaceInterop`) placed in the XAML tree with `ElementCompositionPreview::SetElementChildVisual`. The real app hosts a separate DirectUI HWND (`DataGridNativeHWNDHost`) instead. Drawing into the XAML tree avoids the airspace problem, where flyouts and dialogs disappear behind a child HWND; the real app needs extra workarounds for that (`FilterControlGlassWindow`). The pixels are the same either way.
+
+### Cargo workspace
+
+| Crate | Replaces in the original | Contents |
+|---|---|---|
+| `tm-sys` | ntdll/pcw/srum/winsta imports | Raw FFI for undocumented APIs (`#[link(kind = "raw-dylib")]`), struct layouts (`SYSTEM_PROCESS_INFORMATION`, `DISK_PERFORMANCE`, PCW buffers), with layout tests |
+| `tm-data` | `Wdc*Monitor`, `CRUM*Helper`, `AdapterUtilization`, TaskManagerDataLayer.dll | Collectors, sampling scheduler, 60-sample history rings, CPU/disk/network/GPU/NPU math |
+| `tm-model` | `Entities`, `DataUnits`, aggregation managers, `TmListSorter` | Process tree, Apps / Background / Windows processes grouping, Edge and WebView2 grouping, filter, sort, column catalog |
+| `tm-actions` | `TmEndTaskHandler`, `EcoMode`, affinity, dumps, service and startup control | Every command, each returning a typed result the UI turns into the same error dialogs |
+| `tm-settings` | `PersistentSettings`, `RunTimeSettings` | `settings.json` with the same schema (serde), defaults, policy checks (`DisableTaskMgr`) |
+| `tm-res` | `.mui`, `.mun`, `.pri` | Strings, icons, XAML sources, theme brushes |
+| `tm-grid` | `WdcListView`, `TmScrollViewer`, `TmRow*`, `TmColHeader*` | Virtualized tree grid in Direct2D, heat-map cell shading, column resize/reorder/sort, keyboard, UI Automation Grid/Table providers |
+| `tm-charts` | `WdcChart` + `CHARTV.dll`, `Atm*View`, `CpuHeatMap` | Line/area charts, per-core grid, memory composition bar, sidebar sparklines |
+| `tm-shell` | `XamlHost`, `XamlApp`, `WindowManager`, `FocusManager`, page and dialog view models | Island hosting, navigation, command bars, filter box, dialogs, Settings page |
+| `tm-app` | `wWinMain`, `SingleInstance`, `TmSysTrayIcon`, `TmPowerSettings` | Entry point, argument parsing, single instance, tray icon, accelerators, power and occlusion throttling |
+| `tm-parity` | (new) | Test harness: reads the real Task Manager over UI Automation, screenshot diffing, action checks |
+
+Crates: `windows` (pinned once at setup), `serde`/`serde_json`, `thiserror`, `tracing`, and `uiautomation` for the harness. No GUI framework crates.
+
+## Data sources to reproduce
+
+From `TASKMGR_RE.md` and the phase 0 notes in `re\phase0-notes\`. "Known" means the formula was read from decompiled code. Phase 0 closed every "To confirm" row; what's left are the smaller unknowns listed at the end of each notes file, which the parity harness should settle.
+
+| Metric | Source in the original | Status | Notes |
+|---|---|---|---|
+| Process list | `NtQuerySystemInformation(5)`, which on build 26200 also returns the 0x170-byte `SYSTEM_PROCESS_INFORMATION_EXTENSION` after the thread records | Known | `datalayer.md` §1 |
+| Per-process CPU, feature 59416109 off (this machine) | TaskManagerDataLayer `CpuDataSource`: `CpuUtilization = (Δ(kernel+user) / Δt) / logical CPUs x 100`, 100 ns units; Taskmgr.exe copies it, it does not compute CPU itself | Known | `datalayer-cpu.md`, `taskmgr-exe.md` Q1 |
+| Per-process CPU, feature 59416109 on | DataLayer `RUMHelpers::CPU::ComputeUtilization`: share of total CPU time from `SystemProcessorPerformanceInformation` | Known | `datalayer-cpu.md` "New path" |
+| Details "CPU utility" and Cycle columns | `CpuUtility` (scaled by PCW "% Processor Utility"); `CALC_PROCESSOR_CYCLE` from cycle deltas over TSC | Known | `taskmgr-exe.md` Q1 |
+| System CPU (Performance page) | PCW "Processor Information" `_Total`: Utilization = 100 - counter 0 idle %, Speed = Δcounter 33 / Δcounter 34; tray uses counters 26/27 | Known | `taskmgr-exe.md` Q1, `pcw.md` |
+| Suspended status | First thread's WaitReason | Known | |
+| Per-process disk | SPI extension `BytesRead + BytesWritten` delta over elapsed time rounded to whole seconds (minimum 1), in MiB/s. "FileSystem Disk Activity" only adjusts the System process | Known | `taskmgr-exe.md` Q2 |
+| Per-process network | SRUM real-time stats (`SruRegisterRealTimeStats`), fields 3/4 bytes, 6 PID; Mbps = bytes per rounded second x 8 / 2^20 | Known | `taskmgr-exe.md` Q3 |
+| Disk graphs | `IOCTL_DISK_PERFORMANCE`; active time = (1 - idle delta / time delta) x 100 | Known | |
+| Network graphs | `GetIfEntry2`, `GetAdaptersAddresses`, NSI, WLAN API; 60-slot history | Known source | |
+| Memory | SPI classes 182, 79, 109 and 2, SMBIOS type 17; no Memory PCW set (only the Hyper-V dynamic memory set on VMs) | Known | `datalayer.md` §4 |
+| Per-process memory | Processes: private working set in MiB, 0 for suspended UWP; Details: same in KB | Known | `taskmgr-exe.md` Q4 |
+| GPU | PDH "GPU Engine" / "GPU Local Adapter Memory", or DXCore; `D3DKMTQueryAdapterInfo` | Known source | |
+| NPU | Max engine % over NPU adapters (minimum 1%), dedicated and shared memory in KB | Known | `taskmgr-exe.md` Q9 |
+| Power usage / trend | clamp(logical x cpu + disk x 0.1 + (gpu + npu) x 0.1, 0, 100); thresholds 10/30/60/90 | Known (trend divisor open) | `taskmgr-exe.md` Q9 |
+| App history | SRUM via `srumapi.dll`, classes 0 network, 1 CPU, 2 notifications | Known (CPU field units open) | `taskmgr-exe.md` Q9 |
+| Startup apps and impact | Run keys, Startup folders, packaged startup tasks, `StartupApproved`; impact from `%WINDIR%\system32\WDI\LogFiles\StartupInfo\<SID>_StartupInfo<n>.xml`: High if CPU > 1000 ms or disk > 3 MB, Low if CPU < 300 ms and disk < 0.292 MB | Known | `taskmgr-exe.md` Q9 |
+| Grouping (Apps / Background / Windows processes) | DataLayer Semantic aggregation policy plus Taskmgr's `TmSpecialProcesses` path tables and critical-process test | Known | `datalayer.md` §2, `taskmgr-exe.md` Q5 |
+| Users | WTS APIs | Known | |
+| Services | SCM plus `SubscribeServiceChangeNotifications` | Known | |
+| Refresh rate | 500 ms / 1 s / 4 s / paused | Known | |
+
+WIL feature flags decide several of these paths (59416109 CPU path, 57159351 PID 1 "System interrupts" entry, 56966776 NPU column set, 62425389 aggregation precedence). Their state differs between machines and changes with servicing, so `tm-data` reads them at startup with `RtlQueryFeatureConfiguration` and picks the same path the real app would.
+
+## Phases
+
+Estimates assume one experienced Windows and Rust developer, full time. They are rough; phase 0 will tighten them.
+
+### Phase 0: finish the reverse engineering and de-risk (3-4 weeks)
+
+1. Decompile `TaskManagerDataLayer.dll` (PDB already downloaded): process snapshot, CPU utility math, aggregation (`AncestryAggregationManager`, `SemanticAggregationManager`).
+2. Close the open questions in `TASKMGR_RE.md`: disk column source, SRUM network callback, End task window path, numeric entry-point arguments, Home page and `IsRejuvenatedViewEnabled` gating.
+3. Write the column catalog: every `TmCol*` id, its header string, units, formatting (decimal places, KB/MB/GB thresholds, "0%" vs blank), heat-map thresholds and default visibility per tab. Source: decompiled `GetColumnEnumString`/formatting code plus screenshots.
+4. Spike, the riskiest item in the whole plan: a Rust exe hosting a XAML island that loads a `NavigationView` from WinUI 2 via `XamlReader::Load`, with a custom `Application` that merges `XamlControlsResources` and an `IXamlMetadataProvider`, running from a sparse MSIX package (done: sparse packaging failed, Dynamic Dependencies worked). If this fails, the fallback is WinUI 3 (Windows App SDK) for the shell, which looks nearly the same; decide before phase 2.
+5. Spike: Direct2D drawing into a composition surface inside the island, at 60 fps scrolling with 500 rows.
+
+Exit: no "To confirm" rows left in the table above, both spikes working.
+
+Status (2026-10-15): done. Results:
+
+- Items 1-2: `re\phase0-notes\datalayer.md`, `datalayer-cpu.md`, `taskmgr-exe.md`, `pcw.md`. The data source table above is updated.
+- Item 3: `re\phase0-notes\columns.md` and `columns.json`, 110 columns across six tabs, generated from the binary's default settings tables by `re\scripts\columns\gen_columns.py` so it can be regenerated after a Task Manager update. Section 6 of `columns.md` lists ten details that need a screenshot check.
+- Items 4-5: `spikes\SPIKES.md`, code in `spikes\xaml-island\`. WinUI 2 `NavigationView` in a XAML island from Rust works; the Direct2D grid inside the island draws in 1.4-2.2 ms per frame (4.17 ms average, 4.29 ms p99 frame interval on a 240 Hz display), and flyouts and dialogs draw above it. Decision: keep WinUI 2, no WinUI 3 fallback.
+
+Changes to later phases that came out of phase 0:
+
+- Packaging: an unsigned sparse package can't give the exe identity on build 26200 (0x80073D2B, and the loader rejects the unsigned-publisher OID). The spike runs unpackaged and loads WinUI 2.8 with the Dynamic Dependencies API, copying the framework's `resources.pri` next to the exe. A sparse package needs a real code-signing certificate, which the ground rules exclude, so the clone ships unpackaged.
+- Bindings: `windows` 0.62.2 has no `Windows.UI.Xaml`; the spike generates them with windows-bindgen 0.66.0 (`spikes\xaml-island\gen\`). The custom `Application` is a hand-written COM aggregate because `#[implement]` can't forward unknown interfaces.
+- Parity harness: on a machine where the user is a split-token admin, Taskmgr.exe auto-elevates, and an unelevated UI Automation client sees only its HWNDs. `tm-parity` must run elevated.
+- First parity check: with feature 57159351 off, the "System interrupts" row probably shows 0% CPU (inferred).
+
+### Phase 1: data layer and parity harness (6-8 weeks)
+
+1. `tm-sys` bindings with struct layout tests against known offsets.
+2. `tm-data` collectors for every row of the table, on a background sampling thread driven by the refresh rate, publishing immutable snapshots.
+3. `tm-model` tree, grouping and filtering.
+4. A `tmcli` binary that prints the Processes, Details and Performance numbers as JSON.
+5. `tm-parity numbers`: runs elevated (Task Manager auto-elevates, and an unelevated UI Automation client can't see its grid), starts the real Task Manager, reads its grid over UI Automation (its DirectUI rows expose Grid/Table patterns), runs `tmcli` at the same refresh tick, and reports per-cell differences. Differences listed in "Known bugs in the original" are reported separately as expected.
+6. Confirm or drop each "to confirm" row in "Known bugs in the original" with the harness, and add any new bugs it finds.
+7. `tm-parity perf`: measures CPU time per refresh, private working set, handle and thread counts, and startup time to first painted frame, for the real Task Manager and the clone on the same machine and refresh rate. Record the original's numbers as the baseline the clone must beat.
+
+Exit: parity report within tolerance (for example CPU within 1 point per process, memory exact to the displayed unit) for all Processes and Details columns on two machines (one Intel hybrid, one AMD; one with a discrete GPU), with every remaining difference either fixed or listed as a known bug of the original; `tmcli` beats the original's data collection cost in `tm-parity perf`.
+
+### Phase 2: shell (4-6 weeks)
+
+Window with Mica and the custom title bar, NavigationView with the nine entries and footer items (Run as administrator / Administrator mode), command bars per page, filter box with the search hotkey, empty-list states, theme switching (system/light/dark) and high contrast, persisted window position and size. XAML sources are re-authored from the string tables in `re\xbf-string-tables.txt` and screenshots.
+
+Exit: screenshot diff of every page's shell area within threshold at three DPI settings and three themes.
+
+### Phase 3: grid, Processes and Details (6-8 weeks)
+
+`tm-grid` with virtualization, group headers (Apps / Background processes / Windows processes), expand/collapse, column chooser, resize/reorder/sort, heat-map shading, status icons (suspended, efficiency mode leaf), right-click menus, keyboard navigation, UI Automation providers. Processes and Details pages on top of it.
+
+Exit: numeric parity (from phase 1) shown on screen; visual diff of both pages; Narrator reads rows the same way.
+
+### Phase 4: Performance page (5-7 weeks)
+
+Sidebar with sparklines, CPU (overall / logical processors / NUMA nodes, kernel times), Memory (composition bar and details), each Disk, each network adapter and Wi-Fi, each GPU (engine selectors, shared and dedicated memory), NPU. Copy report, open Resource Monitor, summary view (`TmSmallView`).
+
+Exit: graph shapes match recorded traces from the real app under a scripted load (CPU burner, disk writer, network download).
+
+### Phase 5: App history, Startup apps, Users, Services (4-5 weeks)
+
+Including enable/disable startup items through `StartupApproved`, impact ratings, user disconnect/logoff/message, service start/stop/restart and "Open services".
+
+### Phase 6: actions and dialogs (4-6 weeks)
+
+End task (window close first, then termination, with the same confirmation and error dialogs), Restart, Efficiency mode (save priority class, set IDLE_PRIORITY_CLASS, set `ProcessPowerThrottling` execution speed; restore on disable; deny list), priority, affinity dialog with processor groups, create dump file, live kernel dump, analyze wait chain, open file location, search online, properties, go to details/service, run new task (with "create with administrative privileges"), UAC virtualization toggle.
+
+Exit: `tm-parity actions` runs each command against test processes in a VM, on both the real app (automated via UI Automation) and the clone, and compares the resulting system state.
+
+### Phase 7: settings, startup behavior, tray (2-3 weeks)
+
+`settings.json` with the same schema (written to its own folder by default, with an option to share the real one), Settings page (default start page, update speed, always on top, minimize on use, hide when minimized, show history for all processes, full account name, efficiency mode dialog, live kernel dump options, reset), command-line arguments, single instance (named mutex and the `0x4D3` activation message, with its own GUID), tray icon with CPU meter, low-memory mode, policy check, IFEO "replace Task Manager" toggle.
+
+### Phase 8: accessibility, localization, packaging (4-6 weeks)
+
+Full keyboard and Narrator pass, text scaling, RTL layout, localized string files, unpackaged installer that installs the `Microsoft.UI.Xaml.2.8` framework package if it's missing and keeps the copied `resources.pri` in step with the framework version, crash reporting. No paid code signing; the installer and exe ship unsigned.
+
+Exit: `tm-parity perf` shows the full app beating the original on every measured number.
+
+### Total
+
+Roughly 38-53 weeks for one person. Phases 2-5 can run in parallel with more people once phase 1 is done, since they share only `tm-model` and `tm-shell` interfaces.
+
+## Risks
+
+| Risk | Effect | Mitigation |
+|---|---|---|
+| XAML Islands + WinUI 2 from Rust doesn't work cleanly | Shell can't match visually | Retired in phase 0: the spike works (`spikes\SPIKES.md`). Remaining risk is the hand-generated `Windows.UI.Xaml` bindings and the `resources.pri` copy |
+| Undocumented API changes in a Windows update | Wrong or missing numbers | Trait per source with a public-API fallback; parity tests in CI on Insider builds |
+| Per-process CPU in the new path depends on logic inside TaskManagerDataLayer.dll | Numbers differ under load | Decompile it in phase 0 before committing to formulas |
+| Real Task Manager changes during the project (it updates monthly) | The target moves | Pin the reference build (hash in `TASKMGR_RE.md`); re-diff symbols and XBF string tables on each update with the scripts in `re\` |
+| Pixel-level visual parity costs more than expected | Phases 3-4 grow | Agree on diff thresholds in phase 0 and stop polishing at the threshold |
+
+## Before starting
+
+- Rust is installed in `%USERPROFILE%\.cargo\bin` but isn't on PATH in this shell; add it.
+- Visual Studio 2022 and Windows SDK 10.0.22621 are installed, which covers `makepri`, `makeappx` and `signtool`.
+- Phase 0 work items 1-3 can start right away with the PDBs and scripts already in `re\`.

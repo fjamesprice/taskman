@@ -1,0 +1,6 @@
+target/
+**/target/
+__pycache__/
+*.pyc
+# framework PRI copied next to built exes at runtime
+resources.pri
