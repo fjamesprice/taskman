@@ -62,7 +62,7 @@
     <Grid x:Name="GridHost" />
     <ScrollViewer x:Name="Scroller" HorizontalScrollMode="Enabled" HorizontalScrollBarVisibility="Auto"
                   VerticalScrollMode="Enabled" VerticalScrollBarVisibility="Auto" ZoomMode="Disabled" IsTabStop="True">
-      <Canvas x:Name="ScrollContent" Background="Transparent" />
+      <Canvas x:Name="ScrollContent" Background="Transparent" HorizontalAlignment="Left" VerticalAlignment="Top" />
     </ScrollViewer>
     <StackPanel x:Name="EmptyState" Visibility="Collapsed" VerticalAlignment="Top" HorizontalAlignment="Center" Margin="24,96,24,0" Spacing="4" MaxWidth="400">
       <TextBlock Text="@{TaskManager_EmptyListExperience_FilterResults/Text}" Style="{StaticResource EmptyListExperienceTextStyle}" Foreground="{ThemeResource TextFillColorPrimaryBrush}" />

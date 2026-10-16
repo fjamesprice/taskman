@@ -22,7 +22,7 @@ use tm_xaml::Microsoft::UI::Xaml::Controls::{
     NavigationView, NavigationViewItemBase, NavigationViewItemInvokedEventArgs, NavigationViewSelectionChangedEventArgs, XamlControlsResources,
 };
 use tm_xaml::Windows::UI::Xaml::Controls::Primitives::ButtonBase;
-use tm_xaml::Windows::UI::Xaml::Controls::{ColumnDefinition, MenuFlyoutItem, Grid as XGrid, Panel, ScrollViewer, ScrollViewerViewChangedEventArgs, TextBox, TextChangedEventArgs, TextChangedEventHandler, ToggleMenuFlyoutItem};
+use tm_xaml::Windows::UI::Xaml::Controls::{ColumnDefinition, MenuFlyoutItem, Grid as XGrid, Panel, ScrollViewer, ScrollViewerViewChangedEventArgs, TextBox, TextChangedEventArgs, TextChangedEventHandler, ToggleMenuFlyoutItem, ToolTip};
 use tm_xaml::Windows::UI::Xaml::Hosting::{DesktopWindowXamlSource, WindowsXamlManager};
 use tm_xaml::Windows::UI::Xaml::Input::{DoubleTappedEventHandler, DoubleTappedRoutedEventArgs, KeyEventHandler, KeyRoutedEventArgs, PointerEventHandler, PointerRoutedEventArgs};
 use tm_xaml::Windows::UI::Xaml::Markup::XamlReader;
@@ -36,7 +36,7 @@ use windows::core::{Interface, Result, HSTRING};
 use windows::Foundation::{EventHandler, TypedEventHandler};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_SINGLETHREADED};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, SetFocus, VK_CONTROL, VK_ESCAPE, VK_F, VK_F5, VK_MENU, VK_SHIFT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, SetFocus, VK_CONTROL, VK_F, VK_F5, VK_MENU, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_core::{IInspectable, Ref};
 
@@ -149,6 +149,7 @@ enum Ev {
     FilterChanged,
     ResetFilter,
     FocusFilter,
+    FilterFocus(bool),
     Scroll(PageId),
     Resize(PageId),
     Pointer(PageId, PtrKind, f32, f32),
@@ -202,6 +203,9 @@ struct Shell {
     nav: NavigationView,
     page_host: Panel,
     filter: TextBox,
+    /// The filter box's tooltip, opened by the filter glass window on hover (the glass covers
+    /// the box, so XAML's own pointer-driven tooltip never sees the pointer).
+    filter_tip: Option<ToolTip>,
     title_bar: FrameworkElement,
     caption: Caption,
     glass: window::Glass,
@@ -288,6 +292,7 @@ pub fn run(cfg: Config) -> Result<i32> {
 
     let app_theme = AppTheme::from_index(settings.get_u64(keys::APP_THEME).unwrap_or(0) as i32);
     let mode = theme::resolve(app_theme);
+    window::set_preferred_app_mode(app_theme.index());
     window::set_dark(hwnd, mode == Mode::Dark);
 
     let source = DesktopWindowXamlSource::new()?;
@@ -362,6 +367,7 @@ pub fn run(cfg: Config) -> Result<i32> {
         root: root.clone(),
         nav: nav.clone(),
         page_host,
+        filter_tip: filter_tooltip(&filter),
         filter,
         title_bar,
         glass: window::Glass::create(hwnd)?,
@@ -434,6 +440,17 @@ pub fn run(cfg: Config) -> Result<i32> {
     Ok(code)
 }
 
+/// Replaces the filter box's string tooltip with a ToolTip object the shell can open.
+fn filter_tooltip(filter: &TextBox) -> Option<ToolTip> {
+    use tm_xaml::Windows::UI::Xaml::Controls::ToolTipService;
+    let el: tm_xaml::Windows::UI::Xaml::DependencyObject = filter.cast().ok()?;
+    let content = ToolTipService::GetToolTip(&el).ok()?;
+    let tip = ToolTip::new().ok()?;
+    tip.cast::<tm_xaml::Windows::UI::Xaml::Controls::ContentControl>().ok()?.SetContent(&content).ok()?;
+    ToolTipService::SetToolTip(&el, &tip).ok()?;
+    Some(tip)
+}
+
 fn rate_index(r: RefreshRate) -> i32 {
     match r {
         RefreshRate::High => 0,
@@ -494,6 +511,14 @@ fn wire_shell(root: &FrameworkElement, nav: &NavigationView, filter: &TextBox, t
     }))?;
     filter.TextChanged(&TextChangedEventHandler::new(|_: Ref<IInspectable>, _: Ref<TextChangedEventArgs>| {
         post(Ev::FilterChanged);
+        Ok(())
+    }))?;
+    filter.GotFocus(&RoutedEventHandler::new(|_, _| {
+        post(Ev::FilterFocus(true));
+        Ok(())
+    }))?;
+    filter.LostFocus(&RoutedEventHandler::new(|_, _| {
+        post(Ev::FilterFocus(false));
         Ok(())
     }))?;
     filter.KeyDown(&KeyEventHandler::new(|_: Ref<IInspectable>, a: Ref<KeyRoutedEventArgs>| {
@@ -782,6 +807,7 @@ impl Shell {
         self.mode = mode;
         self.palette = Palette::new(mode);
         let _ = self.root.SetRequestedTheme(element_theme(mode));
+        window::set_preferred_app_mode(self.app_theme.index());
         window::set_dark(self.hwnd, mode == Mode::Dark);
         self.caption_visuals();
         self.invalidate_all();
@@ -851,6 +877,8 @@ impl Shell {
         if let Ok(col) = find::<ColumnDefinition>(&self.root, "FilterControl_MiddleColumn") {
             let _ = col.SetWidth(GridLength { Value: middle, GridUnitType: GridUnitType::Pixel });
         }
+        // The glass windows are placed from the box's laid-out position, so run layout now.
+        let _ = self.root.UpdateLayout();
         self.update_filter_rect();
     }
 
@@ -868,6 +896,40 @@ impl Shell {
             bottom: ((p.Y + h) * s).ceil() as i32,
         });
         self.glass.layout(self.hwnd);
+    }
+
+    /// `UpdateFilterHoverVisualState` / `ShowFilterControlToolTip`: the box's PointerOver state
+    /// and tooltip, driven by the filter glass window.
+    fn filter_glass(&mut self, what: window::FilterGlass) {
+        use window::FilterGlass as F;
+        let control: Option<tm_xaml::Windows::UI::Xaml::Controls::Control> = self.filter.cast().ok();
+        let focused = control.as_ref().and_then(|c| c.FocusState().ok()).is_some_and(|f| f != FocusState::Unfocused);
+        let state = |name: &str| {
+            if let Some(c) = &control {
+                let _ = tm_xaml::Windows::UI::Xaml::VisualStateManager::GoToState(c, &HSTRING::from(name), false);
+            }
+        };
+        let tip = |open: bool| {
+            if let Some(t) = &self.filter_tip {
+                let _ = t.SetIsOpen(open);
+            }
+        };
+        match what {
+            F::Hover if !focused => state("PointerOver"),
+            F::Hover => {}
+            F::Leave => {
+                if !focused {
+                    state("Normal");
+                }
+                tip(false);
+            }
+            F::ShowToolTip => tip(true),
+            F::HideToolTip => tip(false),
+            F::Click => {
+                tip(false);
+                post(Ev::FocusFilter);
+            }
+        }
     }
 
     fn save_settings(&mut self) {
@@ -947,6 +1009,13 @@ impl Shell {
             Ev::FocusFilter => {
                 let _ = self.filter.cast::<tm_xaml::Windows::UI::Xaml::Controls::Control>().and_then(|c| c.Focus(FocusState::Keyboard));
                 let _ = self.filter.SelectAll();
+            }
+            Ev::FilterFocus(focused) => {
+                window::set_filter_glass(!focused);
+                self.glass.layout(self.hwnd);
+                if focused {
+                    self.filter_glass(window::FilterGlass::Leave);
+                }
             }
             Ev::Scroll(p) => {
                 if let Some(g) = self.grid_mut(p) {
@@ -1109,6 +1178,7 @@ fn message_loop() -> i32 {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
+
         }
         msg.wParam.0 as i32
     }
@@ -1129,7 +1199,6 @@ fn handle_accelerator(msg: &MSG) -> bool {
         with_shell(|sh| sh.pump.refresh_now());
         return true;
     }
-    let _ = VK_ESCAPE;
     false
 }
 
@@ -1220,6 +1289,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 }
                 LRESULT(0)
             }
+            WM_NCRBUTTONUP if matches!(wp.0 as u32, HTCAPTION | HTMINBUTTON | HTMAXBUTTON | HTCLOSE) => {
+                let (x, y) = ((lp.0 & 0xffff) as i16 as i32, ((lp.0 >> 16) & 0xffff) as i16 as i32);
+                window::show_system_menu(hwnd, x, y);
+                LRESULT(0)
+            }
             WM_SETTINGCHANGE => {
                 let area = if lp.0 != 0 { windows::core::PCWSTR(lp.0 as *const u16).to_string().unwrap_or_default() } else { String::new() };
                 if area == "ImmersiveColorSet" || wp.0 as u32 == SPI_SETHIGHCONTRAST.0 {
@@ -1234,6 +1308,13 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 DefWindowProcW(hwnd, msg, wp, lp)
             }
             WM_APP_EVENTS => {
+                drain_events();
+                LRESULT(0)
+            }
+            window::WM_APP_FILTER_GLASS => {
+                if let Some(what) = window::FilterGlass::from_wparam(wp.0) {
+                    with_shell(|sh| sh.filter_glass(what));
+                }
                 drain_events();
                 LRESULT(0)
             }

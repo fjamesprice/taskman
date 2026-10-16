@@ -364,7 +364,9 @@ impl Grid {
 
     fn update_extent(&mut self) {
         let (w, _) = self.surface.size();
-        let total_w: f32 = self.column_widths(w).iter().sum::<f32>() + 1.0;
+        // Rows are highlighted and clickable across the whole viewport, so the hit-test canvas
+        // is at least as wide as the view.
+        let total_w: f32 = (self.column_widths(w).iter().sum::<f32>() + 1.0).max(w);
         let total_h = self.rows.len() as f32 * self.geo.row_h;
         if (total_w, total_h) != self.extent {
             self.extent = (total_w, total_h);
@@ -467,13 +469,21 @@ impl Grid {
             VK_HOME => 0,
             VK_END => self.rows.len() as isize - 1,
             VK_RIGHT | VK_LEFT => {
-                if let Some(c) = cur {
-                    let want = vk == VK_RIGHT.0;
-                    if self.rows[c].expandable && self.rows[c].expanded != want {
-                        self.toggle(c);
-                    }
+                let Some(c) = cur else { return true };
+                let want = vk == VK_RIGHT.0;
+                if self.rows[c].expandable && self.rows[c].expanded != want {
+                    self.toggle(c);
+                    return true;
                 }
-                return true;
+                // Left on a child row moves the selection to its parent row.
+                let d = self.rows[c].depth;
+                if want || d == 0 {
+                    return true;
+                }
+                match self.rows[..c].iter().rposition(|r| r.depth < d) {
+                    Some(p) => p as isize,
+                    None => return true,
+                }
             }
             _ => return false,
         };

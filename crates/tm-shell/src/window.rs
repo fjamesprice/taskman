@@ -1,6 +1,6 @@
 //! The top-level Win32 window: custom title bar (client area extended over the caption,
-//! DWM-drawn caption buttons), Mica, dark-mode attributes, DPI-aware default size, and the
-//! hit-testing that lets the XAML island pass title-bar drags through to the frame.
+//! XAML-drawn caption buttons hit-tested as the frame's), dark-mode attributes, DPI-aware
+//! default size, and the glass windows that pass title-bar input through to the frame.
 //!
 //! Observed in the original (`InitInstance` 0x1400c1fc8): class `TaskManagerWindow`, style
 //! WS_OVERLAPPEDWINDOW, title string 32420, `DWMWA_CAPTION_COLOR = DWMWA_COLOR_NONE` in the
@@ -8,10 +8,10 @@
 //! `DWMWA_USE_IMMERSIVE_DARK_MODE = 1`. Default size (`PersistentSettings::SetDefaultSizes`
 //! 0x1400b9610): 780 x 590 DIPs scaled by the DPI, at CW_USEDEFAULT. The original puts
 //! "glass" child windows over the caption for hit-testing (`CreateGlassWindows`,
-//! `FilterControlGlassWindow`); the clone subclasses the island's windows instead.
+//! `FilterControlGlassWindow`), and so does the clone (`Glass`).
 
 use std::cell::Cell;
-use windows::core::{w, Result, PCWSTR};
+use windows::core::{w, Result, PCSTR, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -28,6 +28,42 @@ thread_local! {
     /// Filter box rectangle in parent client pixels; title-bar hits outside it are drag area.
     static FILTER_RECT: Cell<RECT> = const { Cell::new(RECT { left: 0, top: 0, right: 0, bottom: 0 }) };
     static MAIN: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
+    /// The filter glass window covers the box while the box doesn't have keyboard focus.
+    static FILTER_GLASS_ON: Cell<bool> = const { Cell::new(true) };
+    /// FilterControlGlassWindow state: the press point while the left button is down on the
+    /// box, whether a drag started, and whether TrackMouseEvent is armed.
+    static FILTER_PRESS: Cell<Option<POINT>> = const { Cell::new(None) };
+    static FILTER_DRAGGING: Cell<bool> = const { Cell::new(false) };
+    static FILTER_TRACKED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Posted to the main window by the filter glass window; WPARAM is a `FilterGlass` value.
+pub const WM_APP_FILTER_GLASS: u32 = WM_APP + 4;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FilterGlass {
+    /// The pointer is over the box: show its PointerOver state.
+    Hover = 1,
+    /// The pointer left the box.
+    Leave = 2,
+    /// The pointer rested on the box: show its tooltip.
+    ShowToolTip = 3,
+    /// The left button went down: hide the tooltip.
+    HideToolTip = 4,
+    /// Clicked without dragging: focus the box (the original injects Ctrl+F).
+    Click = 5,
+}
+
+impl FilterGlass {
+    pub fn from_wparam(w: usize) -> Option<Self> {
+        [Self::Hover, Self::Leave, Self::ShowToolTip, Self::HideToolTip, Self::Click].into_iter().find(|v| *v as usize == w)
+    }
+}
+
+/// Shows or hides the glass over the filter box. It is hidden while the box has focus, so the
+/// caret, text selection and the clear button get the mouse.
+pub fn set_filter_glass(on: bool) {
+    FILTER_GLASS_ON.with(|c| c.set(on));
 }
 
 pub fn set_filter_rect(r: RECT) {
@@ -144,8 +180,72 @@ fn on_screen(r: &RECT) -> bool {
     unsafe { !MonitorFromRect(r, MONITOR_DEFAULTTONULL).is_invalid() }
 }
 
+/// `SetPreferredAppModeForTaskManager` (0x14013a640): uxtheme ordinal 135 with the app theme
+/// mapped System -> 0 (default), Light -> 3 (force light), Dark -> 2 (force dark). It decides
+/// the colors of the system menu.
+pub fn set_preferred_app_mode(app_theme_index: i32) {
+    let mode: i32 = match app_theme_index {
+        0 => 0,
+        2 => 2,
+        _ => 3,
+    };
+    unsafe {
+        if let Some(f) = uxtheme_ordinal(135) {
+            let f: unsafe extern "system" fn(i32) -> i32 = std::mem::transmute(f);
+            f(mode);
+        }
+    }
+}
+
+/// The window menu on a right-click of the title bar or a caption button. The original lets
+/// DefWindowProc open it, which works there because its caption is the system's; here the
+/// caption is client area as far as DefWindowProc can tell, so the menu is opened directly,
+/// with the items enabled the way DefWindowProc enables them.
+pub fn show_system_menu(hwnd: HWND, x: i32, y: i32) {
+    unsafe {
+        let menu = GetSystemMenu(hwnd, false);
+        if menu.is_invalid() {
+            return;
+        }
+        let max = is_maximized(hwnd);
+        let min = IsIconic(hwnd).as_bool();
+        let state = |on: bool| if on { MF_ENABLED } else { MF_GRAYED };
+        for (cmd, on) in [
+            (SC_RESTORE, max || min),
+            (SC_MOVE, !max && !min),
+            (SC_SIZE, !max && !min),
+            (SC_MINIMIZE, !min),
+            (SC_MAXIMIZE, !max),
+            (SC_CLOSE, true),
+        ] {
+            let _ = EnableMenuItem(menu, cmd, MF_BYCOMMAND | state(on));
+        }
+        let _ = SetMenuDefaultItem(menu, SC_CLOSE, 0);
+        let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, x, y, None, hwnd, None);
+        if cmd.0 != 0 {
+            let _ = PostMessageW(Some(hwnd), WM_SYSCOMMAND, WPARAM(cmd.0 as usize), LPARAM(0));
+        }
+    }
+}
+
+/// An unnamed uxtheme export by ordinal.
+unsafe fn uxtheme_ordinal(n: usize) -> Option<unsafe extern "system" fn() -> isize> {
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
+    unsafe {
+        let ux = LoadLibraryExW(w!("uxtheme.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
+        GetProcAddress(ux, PCSTR(n as *const u8))
+    }
+}
+
+/// Dark title bar and dark common controls, as `InitInstance` sets them in dark mode, plus the
+/// window property 0xA91E that marks the window as allowed to use dark mode (the original
+/// writes it directly; uxtheme ordinal 133, AllowDarkModeForWindow, writes the same property).
 pub fn set_dark(hwnd: HWND, dark: bool) {
     unsafe {
+        if let Some(f) = uxtheme_ordinal(133) {
+            let f: unsafe extern "system" fn(HWND, i32) -> i32 = std::mem::transmute(f);
+            f(hwnd, dark as i32);
+        }
         let v: i32 = dark as i32;
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &v as *const _ as *const _, 4);
         let _ = windows::Win32::UI::Controls::SetWindowTheme(hwnd, if dark { w!("DarkMode_Explorer") } else { PCWSTR::null() }, PCWSTR::null());
@@ -245,11 +345,16 @@ pub unsafe fn nc_hit_test(hwnd: HWND, wp: WPARAM, lp: LPARAM) -> LRESULT {
 /// buttons while the filter box underneath stays a normal XAML control. Three of them: left
 /// of the filter box, right of it (including the caption buttons), and the top resize band
 /// above it. (Subclassing the island's own windows instead breaks its UI Automation tree.)
+/// A fourth window covers the filter box itself (`FilterControlGlassWindow`): hovering it
+/// drives the box's hover state and tooltip, a click focuses the box and a drag of more than
+/// 5 px moves the window.
 pub struct Glass {
     windows: [HWND; 3],
+    filter: HWND,
 }
 
 const GLASS_CLASS: PCWSTR = w!("TaskmanGlassWindow");
+const FILTER_GLASS_CLASS: PCWSTR = w!("TaskmanFilterGlassWindow");
 
 impl Glass {
     pub fn create(main: HWND) -> Result<Glass> {
@@ -265,11 +370,11 @@ impl Glass {
                 ..Default::default()
             };
             RegisterClassExW(&wc);
-            let mut windows = [HWND::default(); 3];
-            for w in windows.iter_mut() {
-                *w = CreateWindowExW(
+            RegisterClassExW(&WNDCLASSEXW { lpfnWndProc: Some(filter_glass_proc), lpszClassName: FILTER_GLASS_CLASS, ..wc });
+            let make = |class: PCWSTR| -> Result<HWND> {
+                let h = CreateWindowExW(
                     WS_EX_LAYERED | WS_EX_NOREDIRECTIONBITMAP,
-                    GLASS_CLASS,
+                    class,
                     PCWSTR::null(),
                     WS_CHILD | WS_VISIBLE,
                     0,
@@ -281,8 +386,13 @@ impl Glass {
                     Some(hinst.into()),
                     None,
                 )?;
-            }
-            Ok(Glass { windows })
+                // A layered window takes part in hit-testing only once it has a layered
+                // attribute; the original sets alpha 1 (`CreateGlassWindows` 0x1400c1e48).
+                SetLayeredWindowAttributes(h, COLORREF(0), 1, LWA_ALPHA)?;
+                Ok(h)
+            };
+            let windows = [make(GLASS_CLASS)?, make(GLASS_CLASS)?, make(GLASS_CLASS)?];
+            Ok(Glass { windows, filter: make(FILTER_GLASS_CLASS)? })
         }
     }
 
@@ -299,6 +409,85 @@ impl Glass {
             for (h, (x, y, w, hh)) in self.windows.iter().zip(rects) {
                 let _ = SetWindowPos(*h, Some(HWND_TOP), x, y, w.max(0), hh.max(0), SWP_NOACTIVATE | SWP_SHOWWINDOW);
             }
+            // Same vertical band as its neighbours (`WindowManager::ResizeWindow` 0x1401f2968).
+            let top = border.min(fr.top.max(0));
+            if FILTER_GLASS_ON.with(|c| c.get()) && fr.right > fr.left {
+                let _ = SetWindowPos(self.filter, Some(HWND_TOP), fr.left, top, fr.right - fr.left, title - top, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            } else {
+                let _ = ShowWindow(self.filter, SW_HIDE);
+            }
+        }
+    }
+}
+
+/// `FilterControlGlassWindow::TmFilterControlGlassWindowProc` (0x1401612b0).
+unsafe extern "system" fn filter_glass_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_HOVER, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT};
+    unsafe {
+        let main = MAIN.with(|c| c.get());
+        let notify = |what: FilterGlass| {
+            let _ = PostMessageW(Some(main), WM_APP_FILTER_GLASS, WPARAM(what as usize), LPARAM(0));
+        };
+        match msg {
+            WM_NCHITTEST => LRESULT(HTCAPTION as isize),
+            WM_NCMOUSEMOVE => {
+                if !FILTER_TRACKED.with(|c| c.replace(true)) {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_HOVER | TME_LEAVE | TME_NONCLIENT,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0xFFFF_FFFF, // HOVER_DEFAULT
+                    };
+                    let _ = TrackMouseEvent(&mut tme);
+                    notify(FilterGlass::Hover);
+                }
+                if let Some(p0) = FILTER_PRESS.with(|c| c.get()) {
+                    if !FILTER_DRAGGING.with(|c| c.get()) {
+                        let mut p = POINT::default();
+                        let _ = GetCursorPos(&mut p);
+                        if (p.x - p0.x).abs() > 5 || (p.y - p0.y).abs() > 5 {
+                            FILTER_DRAGGING.with(|c| c.set(true));
+                            let _ = PostMessageW(Some(main), WM_SYSCOMMAND, WPARAM((SC_MOVE | HTCAPTION) as usize), LPARAM(0));
+                            return LRESULT(0);
+                        }
+                    }
+                }
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+            WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK => {
+                notify(FilterGlass::HideToolTip);
+                FILTER_DRAGGING.with(|c| c.set(false));
+                let mut p = POINT::default();
+                let _ = GetCursorPos(&mut p);
+                FILTER_PRESS.with(|c| c.set(Some(p)));
+                LRESULT(0)
+            }
+            WM_NCLBUTTONUP => {
+                if FILTER_DRAGGING.with(|c| c.get()) {
+                    SendMessageW(main, msg, Some(wp), Some(lp));
+                } else if FILTER_PRESS.with(|c| c.get()).is_some() {
+                    notify(FilterGlass::Click);
+                }
+                FILTER_DRAGGING.with(|c| c.set(false));
+                FILTER_PRESS.with(|c| c.set(None));
+                LRESULT(0)
+            }
+            WM_NCMOUSEHOVER => {
+                // Hover tracking ends here; the next move re-arms it, as in the original.
+                FILTER_TRACKED.with(|c| c.set(false));
+                notify(FilterGlass::ShowToolTip);
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+            WM_NCMOUSELEAVE => {
+                FILTER_TRACKED.with(|c| c.set(false));
+                FILTER_PRESS.with(|c| c.set(None));
+                FILTER_DRAGGING.with(|c| c.set(false));
+                notify(FilterGlass::Leave);
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+            // Right-click on the box opens the title bar's system menu like the rest of the caption.
+            WM_NCRBUTTONDOWN | WM_NCRBUTTONUP => SendMessageW(main, msg, Some(wp), Some(lp)),
+            _ => DefWindowProcW(hwnd, msg, wp, lp),
         }
     }
 }
