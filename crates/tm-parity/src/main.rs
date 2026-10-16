@@ -208,6 +208,17 @@ fn open_session(a: &Args, log: &mut Log, rate_ms: u64) -> Result<Session, String
     let startup_ms = t0.elapsed().as_secs_f64() * 1e3;
     log.line(format!("started Task Manager pid {} (window after {startup_ms:.0} ms)", tm.pid));
     taskmgr::maximize(h);
+    // Also set the rate the way the View > Update speed menu does: WM_COMMAND 0x7708 (High),
+    // 0x7709 (Normal), 0x770A (Low), 0x770B (Paused) -> SetRefreshRate 0x14013a664.
+    let cmd = match rate_ms {
+        500 => 0x7708,
+        4000 => 0x770A,
+        501 => 0x770B,
+        _ => 0x7709,
+    };
+    unsafe {
+        let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(Some(h), windows::Win32::UI::WindowsAndMessaging::WM_COMMAND, windows::Win32::Foundation::WPARAM(cmd), windows::Win32::Foundation::LPARAM(0));
+    }
     Ok(Session { tm, hwnd: h, _guard: Some(guard), launched: true, startup_ms })
 }
 
@@ -259,9 +270,12 @@ fn expand_all(u: &uia::Uia, hwnd: windows::Win32::Foundation::HWND) -> usize {
     let mut v = Vec::new();
     uia::find_all_cached(
         &cached,
+        // Only grid rows: the title bar's System menu item also supports ExpandCollapse, and
+        // expanding it opens the window menu, which blocks Task Manager's refresh (second
+        // elevated run).
         &|e| unsafe {
-            let fw = e.CachedFrameworkId().map(|b| b.to_string()).unwrap_or_default();
-            fw != "XAML"
+            let class = e.CachedClassName().map(|b| b.to_string()).unwrap_or_default();
+            class == "TmViewItemSelector"
                 && e.GetCachedPropertyValue(windows::Win32::UI::Accessibility::UIA_IsExpandCollapsePatternAvailablePropertyId)
                     .ok()
                     .and_then(|v| bool::try_from(&v).ok())
@@ -401,6 +415,21 @@ fn cmd_numbers(a: &Args, log: &mut Log) -> Result<Value, String> {
             }
         }
         let hist = det.finish();
+        // Measured refresh period: median gap between main bursts in the detector history.
+        let mut starts = Vec::new();
+        let mut prev = -100_000i64;
+        for (t, r) in &hist {
+            if *r >= a.threshold {
+                if (*t as i64) - prev > quiet_ms as i64 {
+                    starts.push(*t as i64);
+                }
+                prev = *t as i64;
+            }
+        }
+        let mut gaps: Vec<i64> = starts.windows(2).map(|w| w[1] - w[0]).collect();
+        gaps.sort();
+        let median = gaps.get(gaps.len() / 2).copied().unwrap_or(0);
+        log.line(format!("tab {tab}: measured refresh period {median} ms (expected {rate_ms} ms){}", if median > 0 && ((median as f64) < rate_ms as f64 * 0.7 || (median as f64) > rate_ms as f64 * 1.3) { " MISMATCH" } else { "" }));
         captures.push(json!({ "tab": format!("{tab}-detector"), "cycles_per_ms_first_20s": hist.iter().step_by(5).collect::<Vec<_>>() }));
     }
     stop.store(true, std::sync::atomic::Ordering::Relaxed);

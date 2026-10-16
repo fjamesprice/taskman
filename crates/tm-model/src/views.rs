@@ -355,25 +355,27 @@ fn arch(m: u16) -> &'static str {
 pub fn details_rows(snap: &Snapshot, nf: &NumberFormat) -> Vec<Row> {
     let mut rows = Vec::with_capacity(snap.processes.len());
     for p in &snap.processes {
+        // Details has no System interrupts / Transient rows and no Memory Compression row
+        // (second elevated run).
+        if p.synthetic || p.classification == 3 {
+            continue;
+        }
         let mut r = Row { depth: 0, kind: RowKind::Process, pid: Some(p.pid), ..Default::default() };
         let c = &mut r.cells;
         let i = &p.info;
+        let kernel = p.pid == 0 || p.pid == 4 || (1..=4).contains(&p.classification);
         let k = |b: u64| (b >> 10) as f64;
         let kib = |b: u64| Cell::num(nf.kib(b >> 10), k(b));
         let int = |v: f64| Cell::num(nf.grouped_int(v), v);
         let dash0 = |v: f64| if v == 0.0 { Cell::num("-".into(), v) } else { int(v) };
-        c.insert("Name", Cell::text(p.name.clone()));
+        c.insert("Name", Cell::text(if p.pid == 0 { "System Idle Process".to_string() } else { p.name.clone() }));
         c.insert("Package name", Cell::text(i.package_full_name.clone()));
         c.insert("PID", Cell::num(if p.pid == tm_data::cpu::PID_TRANSIENT { "-".into() } else { format!("{}", p.pid) }, p.pid as f64));
-        let status = if p.suspended && !(1..=4).contains(&p.classification) && !p.synthetic {
-            "Suspended"
-        } else if is_efficiency_mode(p) {
-            "Efficiency mode"
-        } else {
-            "Running"
-        };
+        // Details shows only Running / Suspended here; efficiency-mode processes are "Running"
+        // (second elevated run, 419 Running + 4 Suspended).
+        let status = if p.suspended && !(1..=4).contains(&p.classification) { "Suspended" } else { "Running" };
         c.insert("Status", Cell::text(status));
-        c.insert("User name", Cell::text(p.user.clone()));
+        c.insert("User name", Cell::text(if kernel && p.user.is_empty() { "SYSTEM".to_string() } else { p.user.clone() }));
         c.insert("Session ID", int(p.session_id as f64));
         c.insert("Job object ID", Cell::text(if p.job_object_id != 0 { p.job_object_id.to_string() } else { String::new() }));
         c.insert("CPU", with_original(Cell::num(cpu2(p.cpu), p.cpu), cpu2(p.cpu_original), p.cpu_original));
@@ -412,7 +414,9 @@ pub fn details_rows(snap: &Snapshot, nf: &NumberFormat) -> Vec<Row> {
             _ => "64 bit",
         };
         c.insert("Platform", Cell::text(plat));
-        c.insert("Architecture", Cell::text(arch(i.machine)));
+        // Empty for processes Task Manager cannot open with PROCESS_QUERY_INFORMATION
+        // (protected processes, System, Registry, Secure System).
+        c.insert("Architecture", Cell::text(if kernel || !i.vm_read { "" } else { arch(i.machine) }));
         c.insert("Elevated", Cell::text(match i.elevated {
             Some(true) => "Yes",
             Some(false) => "No",
@@ -424,7 +428,7 @@ pub fn details_rows(snap: &Snapshot, nf: &NumberFormat) -> Vec<Row> {
             Some(Some(true)) => "Enabled",
             None => "",
         }));
-        c.insert("Description", Cell::text(if p.synthetic || p.pid == 0 { String::new() } else { i.description.clone() }));
+        c.insert("Description", Cell::text(details_description(p, &snap.processes)));
         c.insert("Data execution prevention", Cell::text(if i.machine == 0x8664 || i.machine == 0xAA64 { "Enabled" } else { "" }));
         c.insert("Enterprise context", Cell::text(""));
         c.insert("DPI Awareness", Cell::text(match i.dpi_awareness {
@@ -464,6 +468,30 @@ pub fn details_rows(snap: &Snapshot, nf: &NumberFormat) -> Vec<Row> {
         rows.push(r);
     }
     rows
+}
+
+/// Details "Description" (second elevated run): PID 0 "Percentage of time the processor is
+/// idle" (32353); kernel processes "NT Kernel & System"; Edge/WebView2 role names as on the
+/// Processes page (plain inside a package, work-unit style otherwise); otherwise the
+/// FileDescription, or the image name when there is none. No WOW suffix.
+pub fn details_description(p: &Process, all: &[Process]) -> String {
+    if p.pid == 0 {
+        return "Percentage of time the processor is idle".into();
+    }
+    if p.pid == 4 || (1..=4).contains(&p.classification) {
+        return "NT Kernel & System".into();
+    }
+    // Only WebView2 processes get role names here; msedge.exe keeps "Microsoft Edge".
+    if let Some(r) = edge_role(p).filter(|r| r.webview) {
+        let host = if r.host_exe.is_empty() { None } else { all.iter().find(|q| q.name.eq_ignore_ascii_case(&r.host_exe)).map(process_name) };
+        return edge_name(&r, p.info.package_identity.is_empty(), host.as_deref());
+    }
+    let d = p.info.description.trim();
+    if d.is_empty() {
+        p.name.clone()
+    } else {
+        d.to_string()
+    }
 }
 
 /// Builds the Processes tree for a snapshot.

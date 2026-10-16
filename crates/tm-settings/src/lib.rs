@@ -96,7 +96,7 @@ impl Settings {
     }
 
     pub fn parse(bytes: &[u8]) -> Result<Self, Error> {
-        // Task Manager writes UTF-8 with a BOM.
+        // Task Manager writes UTF-8 without a BOM; accept one anyway.
         let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
         let v: Value = serde_json::from_slice(bytes).map_err(Error::Json)?;
         Ok(Settings { doc: v.as_object().cloned().unwrap_or_default() })
@@ -116,10 +116,11 @@ impl Settings {
         self.doc.insert("RefreshRate".into(), Value::from(r.to_json()));
     }
 
+    /// Serializes without a BOM. Task Manager writes plain UTF-8 and its
+    /// `Windows.Data.Json` parse rejects a BOM, after which it silently uses defaults (seen
+    /// in the second elevated run: rate and columns ignored).
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = vec![0xEF, 0xBB, 0xBF];
-        out.extend(serde_json::to_vec(&Value::Object(self.doc.clone())).unwrap());
-        out
+        serde_json::to_vec(&Value::Object(self.doc.clone())).unwrap()
     }
 }
 
@@ -132,6 +133,12 @@ mod tests {
         let s = Settings::parse(b"\xEF\xBB\xBF{\"CpuMode\":1}").unwrap();
         assert_eq!(s.refresh_rate(), RefreshRate::Normal);
         assert_eq!(s.refresh_rate().interval(), Some(Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn writes_no_bom() {
+        let s = Settings::parse(b"{\"CpuMode\":1}").unwrap();
+        assert_eq!(s.to_bytes()[0], b'{');
     }
 
     #[test]
