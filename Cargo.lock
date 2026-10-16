@@ -139,6 +139,14 @@ dependencies = [
 [[package]]
 name = "tm-parity"
 version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tm-data",
+ "tm-settings",
+ "tm-sys",
+ "windows",
+]
 
 [[package]]
 name = "tm-settings"

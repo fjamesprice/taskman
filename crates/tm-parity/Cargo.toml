@@ -3,5 +3,29 @@ name = "tm-parity"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+description = "Parity harness: reads the real Task Manager over UI Automation and compares it with tmcli"
 
 [dependencies]
+tm-data = { path = "../tm-data" }
+tm-sys = { path = "../tm-sys" }
+tm-settings = { path = "../tm-settings" }
+serde = { workspace = true }
+serde_json.workspace = true
+
+[dependencies.windows]
+workspace = true
+features = [
+    "Win32_Foundation",
+    "Win32_Media",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_WindowsProgramming",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Ole",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_Accessibility",
+    "Win32_UI_WindowsAndMessaging",
+]

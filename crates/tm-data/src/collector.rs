@@ -41,7 +41,6 @@ impl Default for Options {
 
 struct ProcState {
     seen: u64,
-    pid: u32,
     /// KernelTime + UserTime at the previous sample (DataLayer merge, PDU+0x90).
     prev_time: Option<i64>,
     prev_cycle: u64,
@@ -256,7 +255,6 @@ impl Collector {
                 let info = if opts.static_info { procinfo::query_static(handle.as_ref()) } else { StaticInfo::default() };
                 ProcState {
                     seen: 0,
-                    pid,
                     prev_time: None,
                     prev_cycle: 0,
                     prev_ws_kb: 0,

@@ -4,6 +4,7 @@
 //! tmcli [show] [--rate high|normal|low] [--samples N] [--self-pid PID] [--tab processes|details|performance|raw]...
 //! tmcli serve [--self-pid PID]      one JSON line per "sample" line on stdin ("quit" ends)
 //! tmcli bench [--rate R] [--seconds S]  sampling cost on the background thread
+//! tmcli run [--rate R] [--seconds S]    sampler + view building, no output (perf workload)
 //! tmcli features                    WIL feature states and the CPU path they select
 //! ```
 
@@ -217,6 +218,22 @@ fn main() {
                     print(&v, false);
                 }
             }
+        }
+        "run" => {
+            // Steady-state workload for `tm-parity perf`: the sampler thread at the refresh
+            // rate, and the default Processes and Details views built from every snapshot,
+            // the way the UI will consume them. Prints nothing.
+            let (sampler, rx) = tm_data::Sampler::start(features(&a), a.opts, a.rate);
+            let t0 = Instant::now();
+            while t0.elapsed() < Duration::from_secs(a.seconds) {
+                if let Ok(s) = rx.recv_timeout(Duration::from_millis(500)) {
+                    let tree = views::build_tree(&s, a.self_pid);
+                    let pv = views::processes_view(&s, &tree, &nf);
+                    let dv = views::details_rows(&s, &nf);
+                    std::hint::black_box((pv, dv));
+                }
+            }
+            drop(sampler);
         }
         "bench" => {
             let (sampler, rx) = tm_data::Sampler::start(features(&a), a.opts, a.rate);

@@ -1,1 +1,638 @@
-fn main() {}
+//! tm-parity: compares the clone with the real Task Manager on this machine.
+//!
+//! ```text
+//! tm-parity all     [--out DIR]                      dump + numbers (low, normal, high) + perf
+//! tm-parity numbers [--rate low|normal|high] [--ticks N] [--tabs processes,details] [--attach] [--out DIR]
+//! tm-parity perf    [--rate normal] [--seconds 60] [--out DIR]
+//! tm-parity dump    [--out DIR]                      UIA outline of every page, for reading
+//! tm-parity compare DIR                              re-run the comparison on a saved capture
+//! ```
+//!
+//! Must run elevated: Task Manager auto-elevates for an admin, and an unelevated UI
+//! Automation client sees only its window frames. Settings.json is backed up before the run
+//! and restored afterwards (also on Ctrl+C-free early exits, through a drop guard).
+
+mod compare;
+mod grid;
+mod taskmgr;
+mod uia;
+
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::time::{Duration, Instant};
+use taskmgr::{Proc, SettingsGuard, TickDetector};
+
+struct Args {
+    cmd: String,
+    rate: tm_settings::RefreshRate,
+    ticks: u32,
+    tabs: Vec<String>,
+    out: PathBuf,
+    attach: bool,
+    seconds: u64,
+    threshold: u64,
+    disk_load_mbps: u32,
+    dir: Option<PathBuf>,
+}
+
+fn parse() -> Args {
+    let mut a = Args {
+        cmd: String::new(),
+        rate: tm_settings::RefreshRate::Low,
+        ticks: 3,
+        tabs: vec!["processes".into(), "details".into()],
+        out: PathBuf::new(),
+        attach: false,
+        seconds: 60,
+        threshold: 400_000,
+        disk_load_mbps: 0,
+        dir: None,
+    };
+    let mut it = std::env::args().skip(1);
+    a.cmd = it.next().unwrap_or_else(|| "help".into());
+    while let Some(x) = it.next() {
+        match x.as_str() {
+            "--rate" => a.rate = it.next().and_then(|v| tm_settings::RefreshRate::parse(&v)).unwrap_or(a.rate),
+            "--ticks" => a.ticks = it.next().and_then(|v| v.parse().ok()).unwrap_or(3),
+            "--tabs" => a.tabs = it.next().map(|v| v.split(',').map(String::from).collect()).unwrap_or_default(),
+            "--out" => a.out = it.next().map(PathBuf::from).unwrap_or_default(),
+            "--attach" => a.attach = true,
+            "--seconds" => a.seconds = it.next().and_then(|v| v.parse().ok()).unwrap_or(60),
+            "--threshold" => a.threshold = it.next().and_then(|v| v.parse().ok()).unwrap_or(a.threshold),
+            "--disk-load" => a.disk_load_mbps = it.next().and_then(|v| v.parse().ok()).unwrap_or(32),
+            other if !other.starts_with('-') && a.dir.is_none() => a.dir = Some(PathBuf::from(other)),
+            other => {
+                eprintln!("tm-parity: unknown argument {other}");
+                std::process::exit(2);
+            }
+        }
+    }
+    if a.out.as_os_str().is_empty() {
+        let stamp = chrono_like_stamp();
+        a.out = exe_dir().join("..").join("..").join("parity-out").join(stamp);
+    }
+    a
+}
+
+fn chrono_like_stamp() -> String {
+    let st = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    format!("{:04}{:02}{:02}-{:02}{:02}{:02}", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond)
+}
+
+fn exe_dir() -> PathBuf {
+    std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_default()
+}
+
+struct Log {
+    file: std::fs::File,
+}
+
+impl Log {
+    fn line(&mut self, s: impl AsRef<str>) {
+        let s = s.as_ref();
+        println!("{s}");
+        let _ = writeln!(self.file, "{s}");
+    }
+}
+
+fn require_elevation() {
+    if !tm_data::collector::is_elevated() {
+        eprintln!(
+            "tm-parity must run elevated.\n\nTask Manager auto-elevates for an administrator, and an unelevated UI Automation client\n\
+             can see only its window frames, not the grid. Open an elevated terminal (Run as administrator)\n\
+             and run the same command again."
+        );
+        std::process::exit(3);
+    }
+}
+
+/// `tmcli serve` child process.
+struct Tmcli {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+}
+
+impl Tmcli {
+    fn start(self_pid: u32, tabs: &str) -> std::io::Result<Self> {
+        let exe = exe_dir().join("tmcli.exe");
+        let mut cmd = Command::new(exe);
+        cmd.arg("serve").arg("--self-pid").arg(self_pid.to_string()).arg("--compact");
+        for t in tabs.split(',') {
+            cmd.arg("--tab").arg(t);
+        }
+        let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn()?;
+        let stdin = child.stdin.take().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        stdout.read_line(&mut line)?;
+        Ok(Tmcli { child, stdin, stdout })
+    }
+
+    fn send(&mut self, cmd: &str) -> std::io::Result<Value> {
+        writeln!(self.stdin, "{cmd}")?;
+        self.stdin.flush()?;
+        let mut line = String::new();
+        self.stdout.read_line(&mut line)?;
+        serde_json::from_str(&line).map_err(|e| std::io::Error::other(e.to_string()))
+    }
+}
+
+impl Drop for Tmcli {
+    fn drop(&mut self) {
+        let _ = writeln!(self.stdin, "quit");
+        let _ = self.child.wait();
+    }
+}
+
+/// Steady disk writer for the 500 ms disk-rate check: `mbps` MiB/s in 20 ms chunks.
+fn disk_load(mbps: u32, stop: std::sync::Arc<std::sync::atomic::AtomicBool>, dir: PathBuf) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let path = dir.join("disk-load.tmp");
+        let chunk = vec![0x5Au8; (mbps as usize * 1048576) / 50];
+        let Ok(mut f) = std::fs::File::create(&path) else { return };
+        let mut written = 0u64;
+        let t0 = Instant::now();
+        let mut n = 0u64;
+        while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+            let _ = f.write_all(&chunk);
+            written += chunk.len() as u64;
+            if written > 256 << 20 {
+                let _ = std::io::Seek::rewind(&mut f);
+                written = 0;
+            }
+            n += 1;
+            let due = t0 + Duration::from_millis(20 * n);
+            let now = Instant::now();
+            if due > now {
+                std::thread::sleep(due - now);
+            }
+        }
+        drop(f);
+        let _ = std::fs::remove_file(path);
+    })
+}
+
+struct Session {
+    tm: Proc,
+    hwnd: windows::Win32::Foundation::HWND,
+    _guard: Option<SettingsGuard>,
+    launched: bool,
+    startup_ms: f64,
+}
+
+fn open_session(a: &Args, log: &mut Log, rate_ms: u64) -> Result<Session, String> {
+    if a.attach {
+        let h = taskmgr::find_window(None).ok_or("no running Task Manager to attach to")?;
+        let pid = taskmgr::window_pid(h);
+        let tm = Proc::open(pid).ok_or("cannot open Task Manager process")?;
+        log.line(format!("attached to Task Manager pid {pid}"));
+        return Ok(Session { tm, hwnd: h, _guard: None, launched: false, startup_ms: 0.0 });
+    }
+    taskmgr::close_all(&mut |s| log.line(s));
+    let guard = SettingsGuard::install(&a.out, rate_ms, &taskmgr::EXTRA_PROCESSES_COLUMNS).map_err(|e| format!("settings: {e}"))?;
+    log.line(format!("settings.json backed up to {}", guard.backup_file.display()));
+    let (tm, t0) = taskmgr::launch(taskmgr::TASKMGR).map_err(|e| format!("launch: {e}"))?;
+    let h = taskmgr::wait_window(tm.pid, Duration::from_secs(20)).ok_or("Task Manager window did not appear")?;
+    let startup_ms = t0.elapsed().as_secs_f64() * 1e3;
+    log.line(format!("started Task Manager pid {} (window after {startup_ms:.0} ms)", tm.pid));
+    taskmgr::maximize(h);
+    Ok(Session { tm, hwnd: h, _guard: Some(guard), launched: true, startup_ms })
+}
+
+fn close_session(s: Session, log: &mut Log) {
+    if s.launched {
+        taskmgr::close_all(&mut |m| log.line(m));
+    }
+    drop(s);
+    log.line("settings.json restored");
+}
+
+fn navigate(u: &uia::Uia, hwnd: windows::Win32::Foundation::HWND, tab: &str) -> bool {
+    let label = match tab {
+        "processes" => "Processes",
+        "details" => "Details",
+        "performance" => "Performance",
+        "users" => "Users",
+        "services" => "Services",
+        "startup" => "Startup apps",
+        "history" => "App history",
+        other => other,
+    };
+    let Ok(root) = u.element_from_hwnd(hwnd) else { return false };
+    let Ok((_, cached)) = u.snapshot(&root) else { return false };
+    let target = uia::find_cached(&cached, &|e| uia::cached_name(e) == label && matches!(uia::cached_type(e), 50007 | 50019 | 50000 | 50011));
+    match target {
+        Some(e) => uia::activate(&e),
+        None => false,
+    }
+}
+
+/// Expands every collapsed non-XAML row (Processes groups start collapsed).
+fn expand_all(u: &uia::Uia, hwnd: windows::Win32::Foundation::HWND) -> usize {
+    let Ok(root) = u.element_from_hwnd(hwnd) else { return 0 };
+    let Ok((_, cached)) = u.snapshot(&root) else { return 0 };
+    let mut v = Vec::new();
+    uia::find_all_cached(
+        &cached,
+        &|e| unsafe {
+            let fw = e.CachedFrameworkId().map(|b| b.to_string()).unwrap_or_default();
+            fw != "XAML"
+                && e.GetCachedPropertyValue(windows::Win32::UI::Accessibility::UIA_IsExpandCollapsePatternAvailablePropertyId)
+                    .ok()
+                    .and_then(|v| bool::try_from(&v).ok())
+                    .unwrap_or(false)
+        },
+        &mut v,
+    );
+    v.iter().filter(|e| uia::expand(e)).count()
+}
+
+/// Reads the page's grid; scrolls through it when UIA virtualizes rows.
+fn read_grid(u: &uia::Uia, hwnd: windows::Win32::Foundation::HWND) -> Result<(grid::Grid, Vec<uia::Node>), String> {
+    let root = u.element_from_hwnd(hwnd).map_err(|e| e.to_string())?;
+    let (node, cached) = u.snapshot(&root).map_err(|e| e.to_string())?;
+    let mut g = grid::extract(&node);
+    let mut pages = vec![node];
+    // A scrollable, non-XAML container below the grid header means virtualization is possible.
+    let scroller = uia::find_cached(&cached, &|e| unsafe {
+        let fw = e.CachedFrameworkId().map(|b| b.to_string()).unwrap_or_default();
+        fw != "XAML"
+            && e.GetCachedPropertyValue(windows::Win32::UI::Accessibility::UIA_IsScrollPatternAvailablePropertyId)
+                .ok()
+                .and_then(|v| bool::try_from(&v).ok())
+                .unwrap_or(false)
+    });
+    if let Some(sc) = scroller.and_then(|e| uia::scroll_pattern(&e)) {
+        unsafe {
+            let view = sc.CurrentVerticalViewSize().unwrap_or(100.0);
+            let scrollable = sc.CurrentVerticallyScrollable().map(|b| b.as_bool()).unwrap_or(false);
+            if scrollable && view < 100.0 && view > 0.0 {
+                let mut pct = 0.0;
+                let mut keys: std::collections::HashSet<String> = g.rows.iter().map(|r| format!("{}|{:?}", r.name, r.cells)).collect();
+                let _ = sc.SetScrollPercent(-1.0, 0.0);
+                loop {
+                    pct = (pct + view * 0.9).min(100.0);
+                    let _ = sc.SetScrollPercent(-1.0, pct);
+                    let (n, _) = u.snapshot(&root).map_err(|e| e.to_string())?;
+                    let pg = grid::extract(&n);
+                    let mut last_section = g.rows.last().and_then(|r| r.section.clone());
+                    for mut r in pg.rows {
+                        if r.section.is_none() {
+                            r.section = last_section.clone();
+                        } else {
+                            last_section = r.section.clone();
+                        }
+                        if keys.insert(format!("{}|{:?}", r.name, r.cells)) {
+                            g.rows.push(r);
+                        }
+                    }
+                    pages.push(n);
+                    if pct >= 100.0 || pages.len() > 60 {
+                        break;
+                    }
+                }
+                let _ = sc.SetScrollPercent(-1.0, 0.0);
+            }
+        }
+    }
+    Ok((g, pages))
+}
+
+fn cmd_numbers(a: &Args, log: &mut Log) -> Result<Value, String> {
+    let rate_ms = tm_settings::RefreshRate::to_json(a.rate);
+    let tabs_arg = "processes,details,performance,raw";
+    let s = open_session(a, log, rate_ms)?;
+    std::thread::sleep(Duration::from_millis(1500));
+    let u = uia::Uia::new().map_err(|e| e.to_string())?;
+    let mut cli = Tmcli::start(s.tm.pid, tabs_arg).map_err(|e| format!("tmcli: {e}"))?;
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let load = if a.disk_load_mbps > 0 { Some(disk_load(a.disk_load_mbps, stop.clone(), a.out.clone())) } else { None };
+    let mut captures = Vec::new();
+    let mut tick_log: Vec<f64> = Vec::new();
+    let t_start = Instant::now();
+    for tab in &a.tabs {
+        let ok = navigate(&u, s.hwnd, tab);
+        log.line(format!("tab {tab}: navigate {}", if ok { "ok" } else { "FAILED (reading current page)" }));
+        std::thread::sleep(Duration::from_millis(800));
+        if tab == "processes" {
+            let n = expand_all(&u, s.hwnd);
+            log.line(format!("tab {tab}: expanded {n} group rows"));
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        let det = TickDetector::start(s.tm.pid, a.threshold, 120).ok_or("tick detector")?;
+        let mut warm = 0;
+        let mut got = 0;
+        let deadline = Instant::now() + Duration::from_secs(30 + a.ticks as u64 * 3 * (rate_ms / 1000).max(1));
+        let mut last_tick: Option<Instant> = None;
+        while got < a.ticks && Instant::now() < deadline {
+            let Ok(t) = det.rx.recv_timeout(Duration::from_secs(10)) else { continue };
+            if t.during_read {
+                continue;
+            }
+            let since = last_tick.map(|l| (t.at - l).as_secs_f64() * 1e3);
+            last_tick = Some(t.at);
+            tick_log.push((t.at - t_start).as_secs_f64() * 1e3);
+            if warm < 2 {
+                let _ = cli.send("sample-silent");
+                warm += 1;
+                continue;
+            }
+            let lag_ms = t.at.elapsed().as_secs_f64() * 1e3;
+            let clone = cli.send("sample").map_err(|e| format!("tmcli sample: {e}"))?;
+            det.reading.store(true, std::sync::atomic::Ordering::Relaxed);
+            let r0 = Instant::now();
+            let res = read_grid(&u, s.hwnd);
+            let read_ms = r0.elapsed().as_secs_f64() * 1e3;
+            det.reading.store(false, std::sync::atomic::Ordering::Relaxed);
+            // A read that runs past the next expected tick may mix two refreshes.
+            let torn = read_ms + lag_ms > rate_ms as f64 * 0.9;
+            match res {
+                Ok((g, pages)) => {
+                    log.line(format!(
+                        "tab {tab} tick {got}: interval {:?} ms, clone sampled {lag_ms:.1} ms after tick start, UIA read {read_ms:.0} ms{}, {} rows, columns {:?}",
+                        since.map(|x| x.round()),
+                        if torn { " (TORN: longer than the refresh interval)" } else { "" },
+                        g.rows.len(),
+                        g.columns
+                    ));
+                    captures.push(json!({ "tab": tab, "tick": got, "lag_ms": lag_ms, "read_ms": read_ms, "torn": torn, "grid": g, "pages": pages, "clone": clone }));
+                    got += 1;
+                }
+                Err(e) => log.line(format!("tab {tab}: UIA read failed: {e}")),
+            }
+            let _ = cli.send("sample-silent");
+        }
+        let hist = det.finish();
+        captures.push(json!({ "tab": format!("{tab}-detector"), "cycles_per_ms_first_20s": hist.iter().step_by(5).collect::<Vec<_>>() }));
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    if let Some(l) = load {
+        let _ = l.join();
+    }
+    drop(cli);
+    let meta = json!({ "rate_ms": rate_ms, "taskmgr_pid": s.tm.pid, "ticks_ms": tick_log, "startup_window_ms": s.startup_ms, "disk_load_mbps": a.disk_load_mbps });
+    close_session(s, log);
+    Ok(json!({ "meta": meta, "captures": captures }))
+}
+
+fn compare_capture(cap: &Value) -> (Vec<compare::TabReport>, String) {
+    let mut reps = Vec::new();
+    for c in cap["captures"].as_array().into_iter().flatten() {
+        let Some(tab) = c["tab"].as_str() else { continue };
+        if tab.ends_with("-detector") {
+            continue;
+        }
+        let Ok(g) = serde_json::from_value::<grid::Grid>(c["grid"].clone()) else { continue };
+        let clone = &c["clone"];
+        let label = format!("{tab} (tick {}, read {:.0} ms{})", c["tick"], c["read_ms"].as_f64().unwrap_or(0.0), if c["torn"].as_bool() == Some(true) { ", torn" } else { "" });
+        let rep = match tab {
+            "processes" => compare::compare_grid(&label, &g, &compare::flatten_processes(&clone["processes"]), clone["processes"].get("headers")),
+            "details" => compare::compare_grid(&label, &g, &compare::flatten_details(&clone["details"]), None),
+            _ => continue,
+        };
+        reps.push(rep);
+    }
+    let md = compare::markdown(&reps);
+    (reps, md)
+}
+
+fn write_json(path: &Path, v: &Value) {
+    if let Ok(f) = std::fs::File::create(path) {
+        let _ = serde_json::to_writer(std::io::BufWriter::new(f), v);
+    }
+}
+
+fn cmd_dump(a: &Args, log: &mut Log) -> Result<(), String> {
+    let s = open_session(a, log, 1000)?;
+    std::thread::sleep(Duration::from_millis(2000));
+    let u = uia::Uia::new().map_err(|e| e.to_string())?;
+    for tab in ["processes", "details", "performance"] {
+        let ok = navigate(&u, s.hwnd, tab);
+        std::thread::sleep(Duration::from_millis(1500));
+        let root = u.element_from_hwnd(s.hwnd).map_err(|e| e.to_string())?;
+        let t0 = Instant::now();
+        let (n, _) = u.snapshot(&root).map_err(|e| e.to_string())?;
+        let ms = t0.elapsed().as_secs_f64() * 1e3;
+        let mut text = String::new();
+        uia::outline(&n, 0, &mut text);
+        std::fs::write(a.out.join(format!("uia-{tab}.txt")), &text).map_err(|e| e.to_string())?;
+        write_json(&a.out.join(format!("uia-{tab}.json")), &serde_json::to_value(&n).unwrap());
+        log.line(format!("dump {tab}: navigate {ok}, {} elements in {ms:.0} ms -> uia-{tab}.txt", uia::count(&n)));
+    }
+    close_session(s, log);
+    Ok(())
+}
+
+/// Process metrics from the process list: private working set, handles, threads.
+fn proc_metrics(pid: u32) -> Option<(u64, u32, u32)> {
+    let mut b = tm_sys::spi::ProcessBuffer::new();
+    b.query().ok()?;
+    b.iter().find(|e| e.pid() == pid).map(|e| (e.spi.working_set_private_size, e.spi.handle_count, e.spi.number_of_threads))
+}
+
+
+
+fn measure(p: &Proc, warm: Duration, window: Duration, rate_ms: u64) -> Value {
+    std::thread::sleep(warm);
+    let c0 = p.cpu_time();
+    let cy0 = p.cycles();
+    let t0 = Instant::now();
+    let mut peak = (0u64, 0u32, 0u32);
+    let mut samples = Vec::new();
+    while t0.elapsed() < window {
+        std::thread::sleep(Duration::from_millis(1000));
+        if let Some(m) = proc_metrics(p.pid) {
+            samples.push(m);
+            peak = (peak.0.max(m.0), peak.1.max(m.1), peak.2.max(m.2));
+        }
+    }
+    let secs = t0.elapsed().as_secs_f64();
+    let cpu_ms = (p.cpu_time() - c0) as f64 / 1e4;
+    let cycles = p.cycles() - cy0;
+    let ticks = secs * 1000.0 / rate_ms as f64;
+    let n = samples.len().max(1) as f64;
+    let avg = |f: &dyn Fn(&(u64, u32, u32)) -> f64| samples.iter().map(f).sum::<f64>() / n;
+    json!({
+        "seconds": secs,
+        "cpu_ms_total": cpu_ms,
+        "cpu_ms_per_refresh": cpu_ms / ticks,
+        "cpu_percent_of_one_core": cpu_ms / (secs * 10.0),
+        "mcycles_per_refresh": cycles as f64 / 1e6 / ticks,
+        "private_ws_mb_avg": avg(&|m| m.0 as f64 / 1048576.0),
+        "private_ws_mb_peak": peak.0 as f64 / 1048576.0,
+        "handles_avg": avg(&|m| m.1 as f64),
+        "threads_avg": avg(&|m| m.2 as f64),
+    })
+}
+
+fn cmd_perf(a: &Args, log: &mut Log) -> Result<Value, String> {
+    let rate_ms = tm_settings::RefreshRate::to_json(a.rate);
+    let window = Duration::from_secs(a.seconds);
+    // Real Task Manager on the Processes page.
+    let mut startups = Vec::new();
+    let mut tm_steady = Value::Null;
+    for run in 0..3 {
+        let s = open_session(&Args { attach: false, ..clone_args(a) }, log, rate_ms)?;
+        let u = uia::Uia::new().map_err(|e| e.to_string())?;
+        // Startup to a populated grid: poll UIA until at least 10 data rows exist.
+        let t_launch_to_window = s.startup_ms;
+        let t0 = Instant::now();
+        let mut rows = 0;
+        while t0.elapsed() < Duration::from_secs(20) {
+            if let Ok((g, _)) = read_grid_quick(&u, s.hwnd) {
+                rows = g;
+                if rows >= 10 {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let to_grid = t_launch_to_window + t0.elapsed().as_secs_f64() * 1e3;
+        startups.push(json!({ "run": run, "window_ms": t_launch_to_window, "populated_grid_ms": to_grid, "rows": rows }));
+        log.line(format!("perf: Task Manager run {run}: window {t_launch_to_window:.0} ms, populated grid {to_grid:.0} ms"));
+        if run == 2 {
+            navigate(&u, s.hwnd, "processes");
+            log.line(format!("perf: measuring Task Manager for {} s at {rate_ms} ms", a.seconds));
+            tm_steady = measure(&s.tm, Duration::from_secs(10), window, rate_ms);
+            log.line(format!("perf: Task Manager {tm_steady}"));
+        }
+        close_session(s, log);
+        std::thread::sleep(Duration::from_secs(2));
+    }
+    // tmcli: startup to the first complete JSON snapshot, then steady-state sampling with the
+    // default views built every tick.
+    let exe = exe_dir().join("tmcli.exe");
+    let mut cli_startups = Vec::new();
+    for run in 0..3 {
+        let t0 = Instant::now();
+        let out = Command::new(&exe).args(["show", "--samples", "1", "--compact", "--tab", "processes", "--tab", "details"]).output().map_err(|e| e.to_string())?;
+        let ms = t0.elapsed().as_secs_f64() * 1e3;
+        cli_startups.push(json!({ "run": run, "first_snapshot_ms": ms, "bytes": out.stdout.len() }));
+    }
+    let rate_name = match a.rate {
+        tm_settings::RefreshRate::High => "high",
+        tm_settings::RefreshRate::Low => "low",
+        _ => "normal",
+    };
+    let mut child = Command::new(&exe)
+        .args(["run", "--rate", rate_name, "--seconds", &(a.seconds + 12).to_string()])
+        .stdout(Stdio::null())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let p = Proc::open(child.id()).ok_or("open tmcli")?;
+    let cli_steady = measure(&p, Duration::from_secs(10), window, rate_ms);
+    let _ = child.wait();
+    log.line(format!("perf: tmcli {cli_steady}"));
+    Ok(json!({
+        "rate_ms": rate_ms,
+        "taskmgr": { "startup": startups, "steady": tm_steady, "note": "full app on the Processes page, window maximized" },
+        "tmcli": { "startup": cli_startups, "steady": cli_steady, "note": "data collection plus Processes/Details view building every tick, no UI" },
+    }))
+}
+
+fn read_grid_quick(u: &uia::Uia, hwnd: windows::Win32::Foundation::HWND) -> Result<(usize, ()), String> {
+    let root = u.element_from_hwnd(hwnd).map_err(|e| e.to_string())?;
+    let (n, _) = u.snapshot(&root).map_err(|e| e.to_string())?;
+    let g = grid::extract(&n);
+    Ok((g.rows.iter().filter(|r| !r.is_section_header).count(), ()))
+}
+
+fn clone_args(a: &Args) -> Args {
+    Args {
+        cmd: a.cmd.clone(),
+        rate: a.rate,
+        ticks: a.ticks,
+        tabs: a.tabs.clone(),
+        out: a.out.clone(),
+        attach: a.attach,
+        seconds: a.seconds,
+        threshold: a.threshold,
+        disk_load_mbps: a.disk_load_mbps,
+        dir: a.dir.clone(),
+    }
+}
+
+fn run_numbers(a: &Args, log: &mut Log, name: &str) -> Result<(), String> {
+    let cap = cmd_numbers(a, log)?;
+    write_json(&a.out.join(format!("capture-{name}.json")), &cap);
+    let (reps, md) = compare_capture(&cap);
+    std::fs::write(a.out.join(format!("report-{name}.md")), &md).map_err(|e| e.to_string())?;
+    write_json(&a.out.join(format!("report-{name}.json")), &serde_json::to_value(&reps).unwrap());
+    log.line(format!("wrote report-{name}.md"));
+    Ok(())
+}
+
+fn main() {
+    let a = parse();
+    if a.cmd == "help" || a.cmd == "--help" || a.cmd == "-h" {
+        eprintln!("{}", include_str!("usage.txt"));
+        return;
+    }
+    if a.cmd == "compare" {
+        let dir = a.dir.clone().unwrap_or_else(|| a.out.clone());
+        for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let n = e.file_name().to_string_lossy().to_string();
+            if let Some(name) = n.strip_prefix("capture-").and_then(|s| s.strip_suffix(".json")) {
+                let cap: Value = serde_json::from_slice(&std::fs::read(e.path()).unwrap()).unwrap();
+                let (reps, md) = compare_capture(&cap);
+                let _ = std::fs::write(dir.join(format!("report-{name}.md")), &md);
+                write_json(&dir.join(format!("report-{name}.json")), &serde_json::to_value(&reps).unwrap());
+                println!("{}", md);
+            }
+        }
+        return;
+    }
+    require_elevation();
+    std::fs::create_dir_all(&a.out).expect("create output directory");
+    let mut log = Log { file: std::fs::File::create(a.out.join("log.txt")).expect("log file") };
+    log.line(format!("tm-parity {} -> {}", a.cmd, a.out.display()));
+    log.line(format!("tmcli: {}", exe_dir().join("tmcli.exe").display()));
+    let r = match a.cmd.as_str() {
+        "numbers" => run_numbers(&a, &mut log, match a.rate {
+            tm_settings::RefreshRate::High => "high",
+            tm_settings::RefreshRate::Low => "low",
+            _ => "normal",
+        }),
+        "dump" => cmd_dump(&a, &mut log),
+        "perf" => cmd_perf(&a, &mut log).map(|v| write_json(&a.out.join("perf.json"), &v)),
+        "all" => {
+            let mut errs = Vec::new();
+            if let Err(e) = cmd_dump(&a, &mut log) {
+                errs.push(format!("dump: {e}"));
+            }
+            let low = Args { rate: tm_settings::RefreshRate::Low, ticks: 3, ..clone_args(&a) };
+            if let Err(e) = run_numbers(&low, &mut log, "low") {
+                errs.push(format!("numbers low: {e}"));
+            }
+            let normal = Args { rate: tm_settings::RefreshRate::Normal, ticks: 4, tabs: vec!["processes".into()], ..clone_args(&a) };
+            if let Err(e) = run_numbers(&normal, &mut log, "normal") {
+                errs.push(format!("numbers normal: {e}"));
+            }
+            let high = Args { rate: tm_settings::RefreshRate::High, ticks: 4, tabs: vec!["processes".into()], disk_load_mbps: 32, ..clone_args(&a) };
+            if let Err(e) = run_numbers(&high, &mut log, "high-diskload") {
+                errs.push(format!("numbers high: {e}"));
+            }
+            let perf = Args { rate: tm_settings::RefreshRate::Normal, ..clone_args(&a) };
+            match cmd_perf(&perf, &mut log) {
+                Ok(v) => write_json(&a.out.join("perf.json"), &v),
+                Err(e) => errs.push(format!("perf: {e}")),
+            }
+            if errs.is_empty() {
+                Ok(())
+            } else {
+                Err(errs.join("; "))
+            }
+        }
+        other => Err(format!("unknown command {other}")),
+    };
+    match r {
+        Ok(()) => log.line(format!("done. Output in {}", a.out.display())),
+        Err(e) => {
+            log.line(format!("FAILED: {e}"));
+            std::process::exit(1);
+        }
+    }
+}
