@@ -1,6 +1,7 @@
 //! Data collection for the Task Manager clone: collectors for every row of PLAN.md's data
 //! source table, a sampling thread driven by the refresh rate, and immutable snapshots.
 
+pub mod appname;
 pub mod collector;
 pub mod cpu;
 pub mod disk;
@@ -10,6 +11,7 @@ pub mod memory;
 pub mod network;
 pub mod procinfo;
 pub mod sampler;
+pub mod services;
 pub mod snapshot;
 pub mod windows;
 

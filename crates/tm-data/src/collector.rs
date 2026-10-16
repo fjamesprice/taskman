@@ -53,7 +53,7 @@ struct ProcState {
     net_bps_original: f64,
     net_bps: f64,
     net_prev_time: i64,
-    handle: Option<OwnedHandle>,
+    handle: Option<procinfo::ProcHandle>,
     info: Arc<StaticInfo>,
     dynamic: DynamicInfo,
 }
@@ -87,6 +87,9 @@ pub struct Collector {
     srum: Option<SrumThread>,
     gpu: Option<GpuCollector>,
     times_buf: Vec<ProcTimes>,
+    /// (service name -> pid) at the previous sample; None before the first sample.
+    service_pids: Option<HashMap<String, u32>>,
+    services_started: std::collections::HashSet<String>,
     keys_buf: Vec<(u32, i64)>,
     cpu_buf: Vec<cpu::CpuResult>,
     boot_time: i64,
@@ -141,6 +144,10 @@ fn thread_cpu_100ns() -> i64 {
 
 impl Collector {
     pub fn new(features: Features, opts: Options) -> Self {
+        unsafe {
+            // COM for the shell app names (SHCreateItemFromParsingName) on the collector thread.
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+        }
         let is_admin = is_elevated();
         if is_admin {
             enable_debug_privilege();
@@ -171,6 +178,8 @@ impl Collector {
             srum: if opts.network { Some(SrumThread::start(is_admin)) } else { None },
             gpu: if opts.gpu { GpuCollector::new() } else { None },
             times_buf: Vec::new(),
+            service_pids: None,
+            services_started: Default::default(),
             keys_buf: Vec::new(),
             cpu_buf: Vec::new(),
             boot_time,
@@ -179,11 +188,11 @@ impl Collector {
 
     pub fn sample(&mut self) -> Snapshot {
         let wall0 = std::time::Instant::now();
-        let mut phases: Vec<(&'static str, u32)> = Vec::with_capacity(12);
+        let mut phases: Vec<(std::borrow::Cow<'static, str>, u32)> = Vec::with_capacity(12);
         let mut mark = wall0;
         let mut phase = |name: &'static str| {
             let now = std::time::Instant::now();
-            phases.push((name, (now - mark).as_micros() as u32));
+            phases.push((std::borrow::Cow::Borrowed(name), (now - mark).as_micros() as u32));
             mark = now;
         };
         let cpu0 = thread_cpu_100ns();
@@ -317,7 +326,7 @@ impl Collector {
 
             if opts.dynamic_info {
                 if let Some(h) = &st.handle {
-                    st.dynamic = procinfo::query_dynamic(h);
+                    st.dynamic = procinfo::query_dynamic(&h.h);
                 }
             }
 
@@ -496,6 +505,19 @@ impl Collector {
         phase("memory+adapters");
         let windows = if self.opts.windows { crate::windows::enumerate() } else { Vec::new() };
         phase("windows");
+        let mut services = if self.opts.windows { crate::services::running() } else { Vec::new() };
+        if let Some(prev) = &self.service_pids {
+            for s in &services {
+                if prev.get(&s.name) != Some(&s.pid) {
+                    self.services_started.insert(s.name.clone());
+                }
+            }
+        }
+        self.service_pids = Some(services.iter().map(|s| (s.name.clone(), s.pid)).collect());
+        for s in services.iter_mut() {
+            s.started_since_launch = self.services_started.contains(&s.name);
+        }
+        phase("services");
 
         let mut sys_cpu = SystemCpu::default();
         if let Some(p) = &self.pcw {
@@ -543,6 +565,7 @@ impl Collector {
             network,
             gpu,
             windows,
+            services,
             totals,
             collect_cpu_100ns: thread_cpu_100ns() - cpu0,
             collect_wall_us: wall0.elapsed().as_micros() as u64,

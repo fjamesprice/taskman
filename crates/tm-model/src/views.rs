@@ -3,11 +3,12 @@
 //! so the parity harness can apply numeric tolerances.
 
 use crate::format::{cpu2, cpu_time, NumberFormat};
-use crate::names::friendly_name;
-use crate::tree::{Grouping, ItemGroup, Node, PathTables, Tree};
+use crate::names::{edge_name, edge_role, group_name, is_browser, process_name};
+use crate::tree::{Grouping, ItemGroup, Kind, Node, PathTables, Tree};
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use tm_data::snapshot::{Process, Snapshot};
+use tm_data::windows::WindowInfo;
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Cell {
@@ -30,11 +31,24 @@ impl Cell {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub enum RowKind {
+    #[default]
+    Process,
+    Group,
+    Window,
+    Service,
+}
+
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Row {
-    /// 0 = top-level row, 1 = member of a group.
+    /// 0 = top-level row, 1 = child of a group or process row.
     pub depth: u8,
+    pub kind: RowKind,
     pub pid: Option<u32>,
+    /// HWND for window rows.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hwnd: Option<usize>,
     /// Member PIDs when this is a group row.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub members: Vec<u32>,
@@ -61,11 +75,17 @@ pub const PROCESSES_COLUMNS: [&str; 18] = [
     "GPU engine", "NPU", "NPU engine", "Power usage", "Power usage trend", "Isolation",
 ];
 
+/// `UpdateEcoMode` 0x14002d550: power throttling (execution speed in both masks) and
+/// IDLE_PRIORITY_CLASS.
+pub fn is_efficiency_mode(p: &Process) -> bool {
+    p.dynamic.power_throttled && p.dynamic.priority_class == 0x40
+}
+
 fn status_text(p: &Process) -> &'static str {
     // TmGetStatusStringFromItemStatus: Suspended 36005, Efficiency mode 36016, empty when running.
     if p.suspended && !(1..=4).contains(&p.classification) && !p.synthetic {
         "Suspended"
-    } else if p.dynamic.power_throttled {
+    } else if is_efficiency_mode(p) {
         "Efficiency mode"
     } else {
         ""
@@ -91,11 +111,10 @@ struct Sums {
     net: f64,
     net_orig: f64,
     gpu: f64,
-    cpu_time: i64,
 }
 
 fn sums(procs: &[&Process]) -> Sums {
-    let mut s = Sums { cpu: 0.0, cpu_orig: 0.0, mem: 0.0, disk: 0.0, disk_orig: 0.0, net: 0.0, net_orig: 0.0, gpu: 0.0, cpu_time: 0 };
+    let mut s = Sums { cpu: 0.0, cpu_orig: 0.0, mem: 0.0, disk: 0.0, disk_orig: 0.0, net: 0.0, net_orig: 0.0, gpu: 0.0 };
     for p in procs {
         let suspended_immersive = p.suspended && p.info.ui_context.is_some_and(|c| c != 0);
         s.cpu += p.cpu;
@@ -108,7 +127,6 @@ fn sums(procs: &[&Process]) -> Sums {
         s.net += p.net_bps / 1048576.0 * 8.0;
         s.net_orig += p.net_bps_original / 1048576.0 * 8.0;
         s.gpu = s.gpu.max(p.gpu.as_ref().map(|g| g.pct).unwrap_or(0.0));
-        s.cpu_time += p.cpu_time;
     }
     s
 }
@@ -121,8 +139,7 @@ fn with_original(mut c: Cell, orig_text: String, orig_value: f64) -> Cell {
     c
 }
 
-fn resource_cells(row: &mut Row, nf: &NumberFormat, s: &Sums, logical: u32, group: ItemGroup) {
-    let _ = group;
+fn resource_cells(row: &mut Row, nf: &NumberFormat, s: &Sums, logical: u32) {
     row.cells.insert("CPU", with_original(Cell::num(format!("{}%", nf.one_decimal(s.cpu)), s.cpu), format!("{}%", nf.one_decimal(s.cpu_orig)), s.cpu_orig));
     row.cells.insert("Memory", Cell::num(format!("{} MB", nf.one_decimal(s.mem)), s.mem));
     row.cells.insert("Disk", with_original(Cell::num(format!("{} MB/s", nf.one_decimal(s.disk)), s.disk), format!("{} MB/s", nf.one_decimal(s.disk_orig)), s.disk_orig));
@@ -136,19 +153,34 @@ fn resource_cells(row: &mut Row, nf: &NumberFormat, s: &Sums, logical: u32, grou
     row.cells.insert("NPU", Cell::num("0%".into(), 0.0));
 }
 
-fn process_row(snap: &Snapshot, nf: &NumberFormat, p: &Process, group: ItemGroup, depth: u8) -> Row {
-    let mut row = Row { depth, pid: Some(p.pid), ..Default::default() };
-    row.cells.insert("Name", Cell::text(friendly_name(p, &snap.windows)));
+struct Ctx<'a> {
+    snap: &'a Snapshot,
+    nf: &'a NumberFormat,
+    /// Task Manager's window list per PID (desktop windows, tabs expanded): (hwnd, title).
+    windows: HashMap<u32, Vec<(usize, String)>>,
+    services: HashMap<u32, Vec<&'a tm_data::services::Service>>,
+    by_pid: HashMap<u32, &'a Process>,
+}
+
+fn process_row(c: &Ctx, p: &Process, group: ItemGroup, depth: u8, name: String) -> Row {
+    let mut row = Row { depth, kind: RowKind::Process, pid: Some(p.pid), ..Default::default() };
+    row.cells.insert("Name", Cell::text(name));
     row.cells.insert("Type", Cell::text(group.type_name()));
     row.cells.insert("Status", Cell::text(status_text(p)));
     row.cells.insert("Publisher", Cell::text(p.info.company.clone()));
     row.cells.insert("PID", Cell::num(if p.pid == tm_data::cpu::PID_TRANSIENT { "-".into() } else { p.pid.to_string() }, p.pid as f64));
     row.cells.insert("Process name", Cell::text(p.name.clone()));
-    row.cells.insert("Command line", Cell::text(p.info.command_line.clone()));
+    row.cells.insert("Command line", Cell::text(crate::names::visible_command_line(p)));
     row.cells.insert("GPU engine", Cell::text(p.gpu.as_ref().map(|g| g.engine.clone()).unwrap_or_default()));
     row.cells.insert("NPU engine", Cell::text(""));
     row.cells.insert("Isolation", Cell::text(""));
-    resource_cells(&mut row, nf, &sums(&[p]), snap.logical_processors, group);
+    resource_cells(&mut row, c.nf, &sums(&[p]), c.snap.logical_processors);
+    row
+}
+
+fn child_row(kind: RowKind, name: String, pid: u32, hwnd: Option<usize>) -> Row {
+    let mut row = Row { depth: 1, kind, pid: if kind == RowKind::Service { Some(pid) } else { None }, hwnd, ..Default::default() };
+    row.cells.insert("Name", Cell::text(name));
     row
 }
 
@@ -160,36 +192,126 @@ pub fn processes_view(snap: &Snapshot, tree: &Tree, nf: &NumberFormat) -> Proces
     v.headers.insert("Disk", Cell::num(nf.header_percent(t.disk), t.disk));
     v.headers.insert("Network", Cell::num(nf.header_percent(t.network), t.network));
     v.headers.insert("GPU", Cell::num(nf.header_percent(t.gpu), t.gpu));
+    let mut services: HashMap<u32, Vec<&tm_data::services::Service>> = HashMap::new();
+    for s in &snap.services {
+        if s.pid != 0 {
+            services.entry(s.pid).or_default().push(s);
+        }
+    }
+    let c = Ctx { snap, nf, windows: task_manager_windows(&snap.windows), services, by_pid: snap.processes.iter().map(|p| (p.pid, p)).collect() };
     for (group, nodes) in &tree.sections {
         let mut sec = Section { group: group.header(), header: format!("{} ({})", group.header(), nodes.len()), rows: Vec::new() };
         for node in nodes {
-            push_node(snap, nf, node, &mut sec.rows);
+            push_node(&c, node, &mut sec.rows);
         }
         v.sections.push(sec);
     }
     v
 }
 
-fn push_node(snap: &Snapshot, nf: &NumberFormat, node: &Node, out: &mut Vec<Row>) {
+fn edge_display(c: &Ctx, p: &Process, detailed: bool) -> Option<String> {
+    let r = edge_role(p)?;
+    // WebView2 renderer: the host app's name (its friendly name, found through the PID that
+    // runs the --webview-exe-name image).
+    let host = if r.webview && !r.host_exe.is_empty() {
+        c.snap.processes.iter().find(|q| q.name.eq_ignore_ascii_case(&r.host_exe)).map(process_name)
+    } else {
+        None
+    };
+    Some(edge_name(&r, detailed, host.as_deref()))
+}
+
+fn push_node(c: &Ctx, node: &Node, out: &mut Vec<Row>) {
+    let snap = c.snap;
     let root = &snap.processes[node.proc_index];
-    if node.members.is_empty() {
-        out.push(process_row(snap, nf, root, node.group, 0));
+    let package_group = node.kind == Kind::PackageIdentity;
+    if node.members.is_empty() && !package_group {
+        // Single process: window and service rows as children (`_AtmUpdateApplicationsChildWindows`,
+        // `_AtmUpdateApplicationsChildServices`); "(N)" from `UpdateChildCount` when N > 1.
+        let wins = c.windows.get(&root.pid).cloned().unwrap_or_default();
+        let svcs = c.services.get(&root.pid).cloned().unwrap_or_default();
+        let base = edge_display(c, root, true)
+            .or_else(|| crate::names::service_host_name(root, &svcs))
+            .unwrap_or_else(|| process_name(root));
+        let n = if !wins.is_empty() { wins.len() } else { svcs.len() };
+        let name = if n > 1 { format!("{base} ({n})") } else { base };
+        out.push(process_row(c, root, node.group, 0, name));
+        for (hwnd, title) in wins {
+            out.push(child_row(RowKind::Window, title, root.pid, Some(hwnd)));
+        }
+        for s in svcs {
+            out.push(child_row(RowKind::Service, s.display_name.clone(), root.pid, None));
+        }
         return;
     }
-    let members: Vec<&Process> = node.members.iter().map(|&i| &snap.processes[i]).collect();
-    let mut row = Row { depth: 0, pid: None, members: members.iter().map(|p| p.pid).collect(), ..Default::default() };
-    // "%1 (%2!d!)" (37023)
-    row.cells.insert("Name", Cell::text(format!("{} ({})", friendly_name(root, &snap.windows), members.len())));
+    let members_idx: Vec<usize> = if node.members.is_empty() { vec![node.proc_index] } else { node.members.clone() };
+    let members: Vec<&Process> = members_idx.iter().map(|&i| &snap.processes[i]).collect();
+    let mut row = Row { depth: 0, kind: RowKind::Group, pid: None, members: members.iter().map(|p| p.pid).collect(), ..Default::default() };
+    // WebView2 roots are named by role ("WebView2 Manager"); an Edge browser root keeps its
+    // description ("Microsoft Edge") (first elevated run).
+    let base = edge_role(root)
+        .filter(|r| r.webview)
+        .map(|_| edge_display(c, root, true).unwrap_or_default())
+        .unwrap_or_else(|| group_name(root, package_group));
+    // "%1 (%2!d!)" (37023), only when there is more than one member.
+    let name = if members.len() > 1 { format!("{base} ({})", members.len()) } else { base };
+    row.cells.insert("Name", Cell::text(name));
     row.cells.insert("Type", Cell::text(node.group.type_name()));
-    let all_suspended = members.iter().all(|p| status_text(p) == "Suspended");
-    row.cells.insert("Status", Cell::text(if all_suspended { "Suspended" } else { "" }));
+    // `_CalcProcessStatusAndResUsage` group status: only "Not responding" carries up; a
+    // group of suspended or efficiency-mode members shows no status text (first elevated
+    // run: "Settings", "Microsoft Edge Game Assist", "Firefox (38)").
+    row.cells.insert("Status", Cell::text(""));
     row.cells.insert("Publisher", Cell::text(root.info.company.clone()));
     row.cells.insert("Process name", Cell::text(root.name.clone()));
-    resource_cells(&mut row, nf, &sums(&members), snap.logical_processors, node.group);
+    resource_cells(&mut row, c.nf, &sums(&members), snap.logical_processors);
     out.push(row);
     for p in members {
-        out.push(process_row(snap, nf, p, node.group, 1));
+        let mut name = edge_display(c, p, !package_group).unwrap_or_else(|| process_name(p));
+        // GetFriendlyNameFromWindow: a member with exactly one window shows its title. Only
+        // the group's root was renamed in the first elevated run (Discord, marktext; not the
+        // WireGuard UI under its manager service), so the rule is applied to the root only.
+        if p.pid == root.pid && !is_browser(&p.name) {
+            if let Some(w) = c.windows.get(&p.pid) {
+                if w.len() == 1 && !w[0].1.is_empty() {
+                    name = w[0].1.clone();
+                }
+            }
+        }
+        out.push(process_row(c, p, node.group, 1, name));
     }
+    let _ = &c.by_pid;
+}
+
+/// The window list `WdcWindowMonitor` keeps per process: visible top-level windows on the
+/// desktop band that pass `ShouldIncludeDesktopWindow`; a frame with taskbar tabs
+/// contributes its tabs instead (`EnumerateWindowTabs`). Windows without a title produce no
+/// row (inferred from the first elevated run).
+pub fn task_manager_windows(all: &[WindowInfo]) -> HashMap<u32, Vec<(usize, String)>> {
+    let by_hwnd: HashMap<usize, &WindowInfo> = all.iter().map(|w| (w.hwnd, w)).collect();
+    let mut m: HashMap<u32, Vec<(usize, String)>> = HashMap::new();
+    for w in all {
+        if !crate::tree::include_window(w, &by_hwnd) {
+            continue;
+        }
+        if !matches!(w.band, 0 | 1 | 2 | 16) {
+            continue;
+        }
+        if w.class == "ApplicationFrameWindow" || w.class == "Windows.UI.Core.CoreWindow" {
+            continue; // process-subgroup frames, handled through UpdateProcessSubgroup
+        }
+        let list = m.entry(w.pid).or_default();
+        if w.tabs.is_empty() {
+            if !w.title.is_empty() {
+                list.push((w.hwnd, w.title.clone()));
+            }
+        } else {
+            for (h, t) in &w.tabs {
+                list.push((*h, t.clone()));
+            }
+        }
+    }
+    m.retain(|_, v| !v.is_empty());
+    m
 }
 
 /// Details columns in bit order (IsolationWithNpu layout, `columns.md` 5, Details).
@@ -233,7 +355,7 @@ fn arch(m: u16) -> &'static str {
 pub fn details_rows(snap: &Snapshot, nf: &NumberFormat) -> Vec<Row> {
     let mut rows = Vec::with_capacity(snap.processes.len());
     for p in &snap.processes {
-        let mut r = Row { depth: 0, pid: Some(p.pid), ..Default::default() };
+        let mut r = Row { depth: 0, kind: RowKind::Process, pid: Some(p.pid), ..Default::default() };
         let c = &mut r.cells;
         let i = &p.info;
         let k = |b: u64| (b >> 10) as f64;
@@ -245,7 +367,7 @@ pub fn details_rows(snap: &Snapshot, nf: &NumberFormat) -> Vec<Row> {
         c.insert("PID", Cell::num(if p.pid == tm_data::cpu::PID_TRANSIENT { "-".into() } else { format!("{}", p.pid) }, p.pid as f64));
         let status = if p.suspended && !(1..=4).contains(&p.classification) && !p.synthetic {
             "Suspended"
-        } else if p.dynamic.power_throttled {
+        } else if is_efficiency_mode(p) {
             "Efficiency mode"
         } else {
             "Running"
@@ -282,7 +404,7 @@ pub fn details_rows(snap: &Snapshot, nf: &NumberFormat) -> Vec<Row> {
         c.insert("I/O write bytes", int(p.io_write_bytes as f64));
         c.insert("I/O other bytes", int(p.io_other_bytes as f64));
         c.insert("Image path name", Cell::text(i.image_path.clone()));
-        c.insert("Command line", Cell::text(i.command_line.clone()));
+        c.insert("Command line", Cell::text(crate::names::visible_command_line(p)));
         c.insert("Operating system context", Cell::text(""));
         let plat = match i.machine {
             0 => "",

@@ -91,9 +91,14 @@ pub fn patched_settings(orig: &[u8], rate_ms: u64, extra_cols: &[&str]) -> Vec<u
     }
     if let Some(tables) = s.doc.get_mut("TableSetting").and_then(|v| v.get_mut("Tables")).and_then(|v| v.as_array_mut()) {
         if let Some(t) = tables.get_mut(0) {
-            t["SelectedColumns"] = Value::from((1u64 << 51) - 1);
-            t["SelectedColumns_Isolation"] = Value::from((1u64 << 52) - 1);
-            t["SelectedColumns_IsolationWithNpu"] = Value::from((1u64 << 56) - 1);
+            // Windows.Data.Json keeps numbers as doubles, so a mask must stay below 2^53 to
+            // survive; (1 << 56) - 1 rounds to 2^56 and Task Manager then discards the whole
+            // file (observed in the first elevated run). The saved masks use the layout
+            // without CPU utility (this machine stores 0x900000209D and shows the 8 defaults).
+            let m = (1u64 << 52) - 1;
+            t["SelectedColumns"] = Value::from(m);
+            t["SelectedColumns_Isolation"] = Value::from(m);
+            t["SelectedColumns_IsolationWithNpu"] = Value::from(m);
         }
     }
     s.to_bytes()
@@ -319,7 +324,7 @@ mod tests {
         assert_eq!(cols[0]["Flags"].as_u64().unwrap() & 0x0100_0000, 0);
         assert_eq!(cols[1]["Flags"].as_u64().unwrap(), 2425856);
         assert_eq!(s.doc["RefreshRate"].as_u64(), Some(4000));
-        assert_eq!(s.doc["TableSetting"]["Tables"][0]["SelectedColumns_IsolationWithNpu"].as_u64(), Some((1 << 56) - 1));
+        assert_eq!(s.doc["TableSetting"]["Tables"][0]["SelectedColumns_IsolationWithNpu"].as_u64(), Some((1 << 52) - 1));
         assert_eq!(s.doc["TableSetting"]["Tables"][1]["SelectedColumns"].as_u64(), Some(31));
     }
 }

@@ -160,7 +160,8 @@ unsafe fn srum_thread(shared: Arc<Mutex<SrumShared>>, admin: bool, stop: windows
 }
 
 /// Network adapter counters for the Performance page.
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Adapter {
     pub luid: u64,
     pub index: u32,
@@ -173,7 +174,8 @@ pub struct Adapter {
     pub receive_bps: f64,
 }
 
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct NetworkSystem {
     pub adapters: Vec<Adapter>,
     /// `RUM+0x20E8`: global SRUM bytes per rounded second (original), and per second (clone).

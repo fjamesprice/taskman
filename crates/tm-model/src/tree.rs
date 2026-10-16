@@ -253,6 +253,12 @@ impl<'a> Grouping<'a> {
         };
         let mut members: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
         for i in 0..n {
+            let p = &self.procs[i];
+            // Not shown on the Processes page: System Idle Process and Memory Compression
+            // (first elevated run).
+            if p.pid == 0 || p.classification == 3 {
+                continue;
+            }
             members.entry(root_of(i)).or_default().push(i);
         }
         let groups: Vec<ItemGroup> = (0..n).map(|i| self.item_group(i, tables, &win_by_pid)).collect();
@@ -275,14 +281,9 @@ impl<'a> Grouping<'a> {
     }
 
     fn windows_by_pid(&self) -> HashMap<u32, Vec<usize>> {
-        let all: HashMap<usize, &WindowInfo> = self.windows.iter().map(|w| (w.hwnd, w)).collect();
-        let mut m: HashMap<u32, Vec<usize>> = HashMap::new();
-        for (i, w) in self.windows.iter().enumerate() {
-            if include_window(w, &all) {
-                m.entry(w.pid).or_default().push(i);
-            }
-        }
-        m
+        // Task Manager's per-process window list; values are placeholders (only counts and
+        // emptiness are used here).
+        crate::views::task_manager_windows(self.windows).into_iter().map(|(k, v)| (k, (0..v.len()).collect())).collect()
     }
 
     /// `SetProcessItemGroup` 0x1400d6f7c with the flag bits that are known.
@@ -295,11 +296,15 @@ impl<'a> Grouping<'a> {
             return ItemGroup::Windows;
         }
         let path = p.info.image_path.to_lowercase();
+        let has_windows = wins.get(&p.pid).is_some_and(|w| !w.is_empty());
         let immersive_broker = p.info.ui_context == Some(2);
-        if (p.info.ui_context.is_some_and(|c| c != 0) && t.background_broker.iter().any(|b| *b == path)) || immersive_broker {
+        // `f & IMMERSIVE_BROKER && !(f & (1 << 23))`: bit 23 not traced; Explorer runs in the
+        // immersive-broker UI context and is an App when it has windows (first elevated run),
+        // so the broker rule is applied only to processes without windows (inferred).
+        if (p.info.ui_context.is_some_and(|c| c != 0) && t.background_broker.iter().any(|b| *b == path)) || (immersive_broker && !has_windows) {
             return ItemGroup::Background;
         }
-        if wins.get(&p.pid).is_some_and(|w| !w.is_empty()) {
+        if has_windows {
             return ItemGroup::App;
         }
         ItemGroup::Background

@@ -112,137 +112,238 @@ fn judge(column: &str, tm: &str, clone: &str) -> Verdict {
     Verdict::Mismatch
 }
 
-struct CloneRow<'a> {
-    cells: &'a serde_json::Map<String, Value>,
-    section: String,
-}
-
-fn cell<'a>(c: &'a serde_json::Map<String, Value>, k: &str) -> Option<&'a Value> {
-    c.get(k)
-}
-
 fn text(v: &Value) -> String {
     v.get("text").and_then(Value::as_str).unwrap_or("").to_string()
 }
 
-/// Key for matching rows: PID when the grid has a PID column with a number, otherwise the
-/// Name text (group rows).
-fn tm_key(columns: &[String], cells: &[String]) -> Option<String> {
-    let get = |n: &str| columns.iter().position(|c| c == n).and_then(|i| cells.get(i));
-    if let Some(p) = get("PID") {
-        if p.trim().parse::<u32>().is_ok() {
-            return Some(format!("pid:{}", p.trim()));
-        }
+fn record(rep: &mut TabReport, key: String, col: &str, tm: &str, cv: &Value) {
+    let clone = text(cv);
+    let orig = cv.get("original").and_then(Value::as_str).map(|s| s.to_string());
+    let mut v = judge(col, tm, &clone);
+    if let Some(o) = &orig {
+        let vo = judge(col, tm, o);
+        v = match (vo, v) {
+            (Verdict::Exact | Verdict::WithinTolerance, Verdict::Exact) => Verdict::Exact,
+            (Verdict::Exact | Verdict::WithinTolerance, _) => Verdict::ExpectedKnownBug,
+            (_, Verdict::Exact | Verdict::WithinTolerance) => Verdict::KnownBugNotReproduced,
+            _ => Verdict::Mismatch,
+        };
     }
-    get("Name").map(|n| format!("name:{n}"))
+    let st = rep.columns.entry(col.to_string()).or_default();
+    st.compared += 1;
+    match v {
+        Verdict::Exact => st.exact += 1,
+        Verdict::WithinTolerance => st.within += 1,
+        Verdict::Mismatch => st.mismatch += 1,
+        Verdict::ExpectedKnownBug => st.expected += 1,
+        Verdict::KnownBugNotReproduced => st.not_reproduced += 1,
+    }
+    let d = CellDiff { key, column: col.to_string(), taskmgr: tm.to_string(), clone, clone_original_model: orig, verdict: v };
+    match v {
+        Verdict::Mismatch | Verdict::KnownBugNotReproduced => rep.diffs.push(d),
+        Verdict::ExpectedKnownBug => rep.expected.push(d),
+        _ => {}
+    }
 }
 
-pub fn compare_grid(tab: &str, g: &Grid, clone_rows: &[(Value, String)], headers: Option<&Value>) -> TabReport {
-    let mut rep = TabReport { tab: tab.into(), ..Default::default() };
-    let rows: Vec<_> = g.rows.iter().filter(|r| !r.is_section_header && r.cells.len() == g.columns.len() && !r.cells.is_empty()).collect();
-    rep.taskmgr_rows = rows.len();
-    for r in g.rows.iter().filter(|r| !r.is_section_header && r.cells.len() != g.columns.len()) {
-        rep.unmapped_columns.push(format!("row {:?}: {} cells for {} columns", r.name, r.cells.len(), g.columns.len()));
-    }
-    rep.unmapped_columns.truncate(20);
-    let mut clone_by_key: HashMap<String, CloneRow> = HashMap::new();
-    for (row, section) in clone_rows {
-        let Some(cells) = row.get("cells").and_then(Value::as_object) else { continue };
-        let pid = row.get("pid").and_then(Value::as_u64);
-        let key = match pid {
-            Some(p) => format!("pid:{p}"),
-            None => format!("name:{}", cell(cells, "Name").map(text).unwrap_or_default()),
-        };
-        clone_by_key.entry(key).or_insert(CloneRow { cells, section: section.clone() });
-    }
-    rep.clone_rows = clone_by_key.len();
-    let mut seen = std::collections::HashSet::new();
-    for r in &rows {
-        let Some(key) = tm_key(&g.columns, &r.cells) else { continue };
-        let Some(c) = clone_by_key.get(&key) else {
-            rep.only_in_taskmgr.push(format!("{key} {:?}", r.cells.first().cloned().unwrap_or_default()));
-            continue;
-        };
-        seen.insert(key.clone());
-        rep.matched_rows += 1;
-        if let Some(sec) = &r.section {
-            if !c.section.is_empty() && &c.section != sec {
-                rep.section_mismatches.push(format!("{key} {:?}: taskmgr {sec}, clone {}", r.cells.first().cloned().unwrap_or_default(), c.section));
-            }
+fn compare_cells(rep: &mut TabReport, key: &str, g: &Grid, cells: &[String], clone_cells: &serde_json::Map<String, Value>) {
+    for (i, col) in g.columns.iter().enumerate() {
+        if let (Some(tm), Some(cv)) = (cells.get(i), clone_cells.get(col)) {
+            record(rep, key.to_string(), col, tm, cv);
         }
-        for (i, col) in g.columns.iter().enumerate() {
-            let Some(cv) = cell(c.cells, col) else { continue };
-            let tm = &r.cells[i];
+    }
+}
+
+fn header_totals(rep: &mut TabReport, g: &Grid, headers: Option<&Value>) {
+    let Some(h) = headers else { return };
+    for (col, tot) in &g.totals {
+        if let Some(cv) = h.get(col) {
             let clone = text(cv);
             let orig = cv.get("original").and_then(Value::as_str).map(|s| s.to_string());
-            let mut v = judge(col, tm, &clone);
-            if let Some(o) = &orig {
-                let vo = judge(col, tm, o);
-                v = match (vo, v) {
-                    (Verdict::Exact | Verdict::WithinTolerance, Verdict::Mismatch) => Verdict::ExpectedKnownBug,
-                    (Verdict::Exact | Verdict::WithinTolerance, _) => Verdict::ExpectedKnownBug,
-                    (_, Verdict::Exact | Verdict::WithinTolerance) => Verdict::KnownBugNotReproduced,
-                    _ => Verdict::Mismatch,
-                };
-            }
-            let st = rep.columns.entry(col.clone()).or_default();
-            st.compared += 1;
-            match v {
-                Verdict::Exact => st.exact += 1,
-                Verdict::WithinTolerance => st.within += 1,
-                Verdict::Mismatch => st.mismatch += 1,
-                Verdict::ExpectedKnownBug => st.expected += 1,
-                Verdict::KnownBugNotReproduced => st.not_reproduced += 1,
-            }
-            let d = CellDiff { key: format!("{key} {:?}", r.cells.first().cloned().unwrap_or_default()), column: col.clone(), taskmgr: tm.clone(), clone, clone_original_model: orig, verdict: v };
-            match v {
-                Verdict::Mismatch | Verdict::KnownBugNotReproduced => rep.diffs.push(d),
-                Verdict::ExpectedKnownBug => rep.expected.push(d),
-                _ => {}
-            }
+            let v = if tot == &clone {
+                Verdict::Exact
+            } else if orig.as_deref() == Some(tot.as_str()) {
+                Verdict::ExpectedKnownBug
+            } else if parse_num(tot).zip(parse_num(&clone)).is_some_and(|(a, b)| (a - b).abs() <= 1.0) {
+                Verdict::WithinTolerance
+            } else {
+                Verdict::Mismatch
+            };
+            rep.headers.push(CellDiff { key: "header".into(), column: col.clone(), taskmgr: tot.clone(), clone, clone_original_model: orig, verdict: v });
         }
     }
-    for k in clone_by_key.keys() {
-        if !seen.contains(k) {
-            rep.only_in_clone.push(k.clone());
+}
+
+type CloneCells<'a> = &'a serde_json::Map<String, Value>;
+
+/// Processes page: process rows by PID, group rows by member overlap, sections per
+/// top-level item.
+pub fn compare_processes(tab: &str, g: &Grid, view: &Value) -> TabReport {
+    use crate::grid::RowKind;
+    let mut rep = TabReport { tab: tab.into(), ..Default::default() };
+    let mut clone_pid: HashMap<u64, (CloneCells, String, bool)> = HashMap::new();
+    let mut clone_groups: Vec<(CloneCells, String, Vec<u64>)> = Vec::new();
+    for (row, sec) in flatten_processes_ref(view) {
+        let Some(cells) = row.get("cells").and_then(Value::as_object) else { continue };
+        let depth = row.get("depth").and_then(Value::as_u64).unwrap_or(0);
+        if let Some(p) = row.get("pid").and_then(Value::as_u64) {
+            clone_pid.entry(p).or_insert((cells, sec.clone(), depth == 0));
+        } else {
+            let members = row.get("members").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
+            clone_groups.push((cells, sec.clone(), members));
+        }
+    }
+    let name_of = |cells: &[String]| cells.first().cloned().unwrap_or_default();
+    let mut tm_procs = 0;
+    let mut tm_windows = 0;
+    let mut seen = std::collections::HashSet::new();
+    for r in &g.rows {
+        match r.kind {
+            RowKind::Process => {
+                tm_procs += 1;
+                let key = format!("pid {} {:?}", r.id, name_of(&r.cells));
+                let Some((cells, sec, top)) = clone_pid.get(&r.id) else {
+                    rep.only_in_taskmgr.push(key);
+                    continue;
+                };
+                seen.insert(r.id);
+                rep.matched_rows += 1;
+                let tm_top = r.parent.is_none();
+                if tm_top && r.section.as_deref() != Some(sec.as_str()) {
+                    rep.section_mismatches.push(format!("{key}: Task Manager {:?}, clone {sec:?}", r.section.as_deref().unwrap_or("")));
+                }
+                if tm_top != *top {
+                    rep.section_mismatches.push(format!(
+                        "{key}: Task Manager {}, clone {}",
+                        if tm_top { "top-level" } else { "in a group" },
+                        if *top { "top-level" } else { "in a group" }
+                    ));
+                }
+                compare_cells(&mut rep, &key, g, &r.cells, cells);
+            }
+            RowKind::Window => tm_windows += 1,
+            _ => {}
+        }
+    }
+    for r in g.rows.iter().filter(|r| r.kind == RowKind::Group) {
+        let members: Vec<u64> = g.rows.iter().filter(|c| c.kind == RowKind::Process && c.parent == Some((RowKind::Group, r.id))).map(|c| c.id).collect();
+        let best = clone_groups.iter().map(|(c, s, m)| (m.iter().filter(|x| members.contains(x)).count(), c, s, m)).max_by_key(|x| x.0);
+        let key = format!("group {:?}", name_of(&r.cells));
+        match best {
+            Some((overlap, cells, sec, m)) if overlap > 0 => {
+                rep.matched_rows += 1;
+                if overlap != members.len() || overlap != m.len() {
+                    let only_tm: Vec<_> = members.iter().filter(|x| !m.contains(x)).collect();
+                    let only_cl: Vec<_> = m.iter().filter(|x| !members.contains(x)).collect();
+                    rep.section_mismatches.push(format!("{key}: members differ, only Task Manager {only_tm:?}, only clone {only_cl:?}"));
+                }
+                if r.section.as_deref() != Some(sec.as_str()) {
+                    rep.section_mismatches.push(format!("{key}: Task Manager {:?}, clone {sec:?}", r.section.as_deref().unwrap_or("")));
+                }
+                compare_cells(&mut rep, &key, g, &r.cells, cells);
+            }
+            _ => rep.only_in_taskmgr.push(format!("{key} members {members:?}")),
+        }
+    }
+    rep.taskmgr_rows = tm_procs;
+    rep.clone_rows = clone_pid.len();
+    for (p, (c, _, _)) in &clone_pid {
+        if !seen.contains(p) {
+            rep.only_in_clone.push(format!("pid {p} {:?}", c.get("Name").map(text).unwrap_or_default()));
         }
     }
     rep.only_in_clone.sort();
-    if let Some(h) = headers {
-        for (col, tot) in &g.totals {
-            if let Some(cv) = h.get(col) {
-                let clone = text(cv);
-                let orig = cv.get("original").and_then(Value::as_str).map(|s| s.to_string());
-                let mut v = judge("CPU", tot, &clone);
-                if v != Verdict::Exact {
-                    v = if parse_num(tot) == parse_num(&clone) { Verdict::Exact } else { v };
-                }
-                if let Some(o) = &orig {
-                    if judge("CPU", tot, o) == Verdict::Exact && v != Verdict::Exact {
-                        v = Verdict::ExpectedKnownBug;
-                    }
-                }
-                rep.headers.push(CellDiff { key: "header".into(), column: col.clone(), taskmgr: tot.clone(), clone, clone_original_model: orig, verdict: v });
+    // Window and service child rows, compared by name per parent process.
+    let mut tm_children: BTreeMap<(u64, &str), Vec<String>> = BTreeMap::new();
+    for r in g.rows.iter().filter(|r| matches!(r.kind, RowKind::Window | RowKind::Service)) {
+        if let Some((RowKind::Process, pid)) = r.parent {
+            let k = if r.kind == RowKind::Window { "window" } else { "service" };
+            tm_children.entry((pid, k)).or_default().push(name_of(&r.cells));
+        }
+    }
+    let mut clone_children: BTreeMap<(u64, &str), Vec<String>> = BTreeMap::new();
+    let mut last_pid = None;
+    for (row, _) in flatten_processes_ref(view) {
+        let kind = row.get("kind").and_then(Value::as_str).unwrap_or("Process");
+        let depth = row.get("depth").and_then(Value::as_u64).unwrap_or(0);
+        if kind == "Process" && depth == 0 {
+            last_pid = row.get("pid").and_then(Value::as_u64);
+        } else if depth == 0 {
+            last_pid = None;
+        }
+        if kind == "Window" || kind == "Service" {
+            if let Some(p) = last_pid {
+                let n = row.get("cells").and_then(|c| c.get("Name")).map(text).unwrap_or_default();
+                clone_children.entry((p, if kind == "Window" { "window" } else { "service" })).or_default().push(n);
             }
         }
     }
+    let keys: std::collections::BTreeSet<_> = tm_children.keys().chain(clone_children.keys()).cloned().collect();
+    let (mut child_ok, mut child_bad) = (0, 0);
+    for k in keys {
+        let mut a = tm_children.get(&k).cloned().unwrap_or_default();
+        let mut b = clone_children.get(&k).cloned().unwrap_or_default();
+        a.sort();
+        b.sort();
+        if a == b {
+            child_ok += 1;
+        } else {
+            child_bad += 1;
+            rep.section_mismatches.push(format!("pid {} {} rows: Task Manager {a:?}, clone {b:?}", k.0, k.1));
+        }
+    }
+    rep.unmapped_columns.push(format!("{tm_windows} window rows in Task Manager; child row lists: {child_ok} match, {child_bad} differ"));
+    header_totals(&mut rep, g, view.get("headers"));
     rep
 }
 
-/// Flattens the tmcli Processes view into (row, section) pairs.
-pub fn flatten_processes(view: &Value) -> Vec<(Value, String)> {
+/// Details: rows keyed by the PID column.
+pub fn compare_details(tab: &str, g: &Grid, rows: &Value) -> TabReport {
+    let mut rep = TabReport { tab: tab.into(), ..Default::default() };
+    let mut clone: HashMap<u64, CloneCells> = HashMap::new();
+    for r in rows.as_array().into_iter().flatten() {
+        if let (Some(p), Some(c)) = (r.get("pid").and_then(Value::as_u64), r.get("cells").and_then(Value::as_object)) {
+            clone.insert(p, c);
+        }
+    }
+    let pid_col = g.columns.iter().position(|c| c == "PID");
+    let mut seen = std::collections::HashSet::new();
+    for r in &g.rows {
+        rep.taskmgr_rows += 1;
+        let pid = pid_col.and_then(|i| r.cells.get(i)).and_then(|s| s.trim().parse::<u64>().ok());
+        let name = r.cells.first().cloned().unwrap_or_default();
+        let Some(pid) = pid else {
+            rep.unmapped_columns.push(format!("row {name:?} without a numeric PID"));
+            continue;
+        };
+        let key = format!("pid {pid} {name:?}");
+        let Some(c) = clone.get(&pid) else {
+            rep.only_in_taskmgr.push(key);
+            continue;
+        };
+        seen.insert(pid);
+        rep.matched_rows += 1;
+        compare_cells(&mut rep, &key, g, &r.cells, c);
+    }
+    rep.clone_rows = clone.len();
+    for (p, c) in &clone {
+        if !seen.contains(p) {
+            rep.only_in_clone.push(format!("pid {p} {:?}", c.get("Name").map(text).unwrap_or_default()));
+        }
+    }
+    rep.only_in_clone.sort();
+    rep
+}
+
+fn flatten_processes_ref(view: &Value) -> Vec<(&Value, String)> {
     let mut out = Vec::new();
     for s in view.get("sections").and_then(Value::as_array).into_iter().flatten() {
         let sec = s.get("group").and_then(Value::as_str).unwrap_or("").to_string();
         for r in s.get("rows").and_then(Value::as_array).into_iter().flatten() {
-            out.push((r.clone(), sec.clone()));
+            out.push((r, sec.clone()));
         }
     }
     out
-}
-
-pub fn flatten_details(rows: &Value) -> Vec<(Value, String)> {
-    rows.as_array().into_iter().flatten().map(|r| (r.clone(), String::new())).collect()
 }
 
 pub fn markdown(reps: &[TabReport]) -> String {
@@ -273,7 +374,7 @@ pub fn markdown(reps: &[TabReport]) -> String {
         let _ = writeln!(s);
         if !r.section_mismatches.is_empty() {
             let _ = writeln!(s, "Group (Apps / Background / Windows) mismatches: {}\n", r.section_mismatches.len());
-            for m in r.section_mismatches.iter().take(40) {
+            for m in r.section_mismatches.iter().take(80) {
                 let _ = writeln!(s, "- {m}");
             }
             let _ = writeln!(s);
@@ -284,7 +385,7 @@ pub fn markdown(reps: &[TabReport]) -> String {
         }
         for (c, ds) in by_col {
             let _ = writeln!(s, "Mismatches in {c} ({}):\n", ds.len());
-            for d in ds.iter().take(15) {
+            for d in ds.iter().take(25) {
                 let _ = writeln!(s, "- {}: Task Manager {:?}, clone {:?}{}", d.key, d.taskmgr, d.clone, d.clone_original_model.as_ref().map(|o| format!(", original model {o:?}")).unwrap_or_default());
             }
             let _ = writeln!(s);
@@ -297,10 +398,13 @@ pub fn markdown(reps: &[TabReport]) -> String {
             let _ = writeln!(s);
         }
         if !r.only_in_taskmgr.is_empty() {
-            let _ = writeln!(s, "Only in Task Manager: {}\n", r.only_in_taskmgr.iter().take(40).cloned().collect::<Vec<_>>().join(", "));
+            let _ = writeln!(s, "Only in Task Manager ({}): {}\n", r.only_in_taskmgr.len(), r.only_in_taskmgr.iter().take(40).cloned().collect::<Vec<_>>().join(", "));
+        }
+        if !r.only_in_clone.is_empty() {
+            let _ = writeln!(s, "Only in the clone ({}): {}\n", r.only_in_clone.len(), r.only_in_clone.iter().take(40).cloned().collect::<Vec<_>>().join(", "));
         }
         if !r.unmapped_columns.is_empty() {
-            let _ = writeln!(s, "Rows whose cell count does not match the header: {}\n", r.unmapped_columns.join("; "));
+            let _ = writeln!(s, "Notes: {}\n", r.unmapped_columns.join("; "));
         }
     }
     s

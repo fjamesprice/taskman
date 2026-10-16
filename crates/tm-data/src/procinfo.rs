@@ -21,6 +21,15 @@ use windows::Win32::System::Threading::{
 };
 
 pub struct OwnedHandle(pub HANDLE);
+
+/// A process handle and whether it carries PROCESS_VM_READ. Task Manager reads command lines
+/// from the PEB, so for protected processes (no VM_READ) it has none: the Command line
+/// column is empty and split service hosts are not recognized by their "-s" switch
+/// (first elevated run: wscsvc, WaaSMedicSvc, AppXSvc, DoSvc hosts).
+pub struct ProcHandle {
+    pub h: OwnedHandle,
+    pub vm_read: bool,
+}
 unsafe impl Send for OwnedHandle {}
 unsafe impl Sync for OwnedHandle {}
 impl Drop for OwnedHandle {
@@ -33,12 +42,12 @@ impl Drop for OwnedHandle {
     }
 }
 
-pub fn open_process(pid: u32) -> Option<OwnedHandle> {
+pub fn open_process(pid: u32) -> Option<ProcHandle> {
     unsafe {
-        OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, pid)
-            .or_else(|_| OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid))
-            .ok()
-            .map(OwnedHandle)
+        if let Ok(h) = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, pid) {
+            return Some(ProcHandle { h: OwnedHandle(h), vm_read: true });
+        }
+        OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok().map(|h| ProcHandle { h: OwnedHandle(h), vm_read: false })
     }
 }
 
@@ -47,7 +56,8 @@ fn wide(s: &str) -> Vec<u16> {
 }
 
 /// Attributes that do not change during a process's life.
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct StaticInfo {
     pub image_path: String,
     pub command_line: String,
@@ -59,6 +69,10 @@ pub struct StaticInfo {
     /// DataLayer `PackageIdentity` (0x1800466a8): the package family name when the package
     /// declares fewer than two apps, otherwise the AUMID; empty without an AUMID.
     pub package_identity: String,
+    /// Display name of the AUMID's app, from the package manifest.
+    pub app_display_name: String,
+    /// `<Properties><DisplayName>` of the package.
+    pub package_display_name: String,
     pub description: String,
     pub company: String,
     /// IMAGE_FILE_MACHINE of the process (0 when unknown).
@@ -71,6 +85,8 @@ pub struct StaticInfo {
     pub is_app_container: bool,
     pub break_on_termination: bool,
     pub ui_context: Option<u32>,
+    /// The handle had PROCESS_VM_READ (see `ProcHandle`).
+    pub vm_read: bool,
     /// 0 unaware, 1 system, 2 per-monitor, 3 per-monitor v2, 4 unaware GDI scaled.
     pub dpi_awareness: Option<u32>,
     /// User shadow stack: None unknown, Some((enabled, strict, audit)).
@@ -81,7 +97,8 @@ pub struct StaticInfo {
 }
 
 /// Values refreshed every sample.
-#[derive(Clone, Copy, Debug, Default, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct DynamicInfo {
     pub priority_class: u32,
     pub gdi_objects: Option<u32>,
@@ -89,11 +106,12 @@ pub struct DynamicInfo {
     pub power_throttled: bool,
 }
 
-pub fn query_static(h: Option<&OwnedHandle>) -> StaticInfo {
+pub fn query_static(h: Option<&ProcHandle>) -> StaticInfo {
     let mut s = StaticInfo::default();
     let Some(h) = h else { return s };
     s.opened = true;
-    let h = h.0;
+    s.vm_read = h.vm_read;
+    let h = h.h.0;
     unsafe {
         let mut buf = vec![0u16; 1024];
         let mut len = buf.len() as u32;
@@ -115,9 +133,11 @@ pub fn query_static(h: Option<&OwnedHandle>) -> StaticInfo {
         s.package_full_name = package_full_name(h).unwrap_or_default();
         s.aumid = aumid(h).unwrap_or_default();
         if !s.aumid.is_empty() {
-            let family = s.aumid.split('!').next().unwrap_or("").to_string();
-            let apps = app_count(&s.package_full_name).unwrap_or(1);
-            s.package_identity = if apps < 2 { family } else { s.aumid.clone() };
+            s.package_identity = package_identity(&s.aumid, &s.package_full_name);
+            s.app_display_name = crate::appname::shell_app_name(&s.aumid)
+                .or_else(|| crate::appname::app_display_name(&s.aumid, &s.package_full_name))
+                .unwrap_or_default();
+            s.package_display_name = crate::appname::package_display_name(&s.package_full_name).unwrap_or_default();
         }
         let mut tok = HANDLE::default();
         if OpenProcessToken(h, TOKEN_QUERY, &mut tok).is_ok() {
@@ -230,6 +250,21 @@ unsafe fn package_full_name(h: HANDLE) -> Option<String> {
         Some(String::from_utf16_lossy(&buf[..(len as usize).saturating_sub(1)]))
     } else {
         None
+    }
+}
+
+/// DataLayer `PackageIdentity` for an AUMID: the family when the package shows fewer than
+/// two apps in the app list, otherwise the AUMID.
+pub fn package_identity(aumid: &str, package_full_name: &str) -> String {
+    if aumid.is_empty() {
+        return String::new();
+    }
+    let family = aumid.split('!').next().unwrap_or("").to_string();
+    let apps = crate::appname::visible_app_count(package_full_name).or_else(|| app_count(package_full_name)).unwrap_or(1);
+    if apps < 2 {
+        family
+    } else {
+        aumid.to_string()
     }
 }
 

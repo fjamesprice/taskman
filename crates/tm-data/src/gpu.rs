@@ -15,7 +15,8 @@ use windows::Win32::System::Performance::{
     PDH_FMT_DOUBLE, PDH_FMT_LARGE, PDH_HCOUNTER, PDH_HQUERY, PDH_MORE_DATA,
 };
 
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct GpuUsage {
     pub pct: f64,
     /// "GPU 0 - 3D" style.
@@ -24,14 +25,16 @@ pub struct GpuUsage {
     pub shared: u64,
 }
 
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct GpuSystem {
     pub adapters: Vec<GpuAdapterUsage>,
     pub has_npu: bool,
     pub available: bool,
 }
 
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct GpuAdapterUsage {
     pub index: u32,
     pub luid: String,

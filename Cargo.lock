@@ -143,6 +143,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tm-data",
+ "tm-model",
  "tm-settings",
  "tm-sys",
  "windows",

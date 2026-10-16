@@ -90,7 +90,8 @@ pub fn calc_percentage(cur: u64, prev: u64, dur: u64, timer_res_max: u32) -> f64
 }
 
 /// Performance > CPU numbers from `WdcCpuMonitor::UpdateQuery_BeforeCpuUtilization`.
-#[derive(Clone, Debug, Default, serde::Serialize)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct CpuMonitorValues {
     pub utilization: f64,
     pub kernel: f64,

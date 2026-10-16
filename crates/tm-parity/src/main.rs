@@ -14,6 +14,7 @@
 
 mod compare;
 mod grid;
+mod listview;
 mod taskmgr;
 mod uia;
 
@@ -230,6 +231,19 @@ fn navigate(u: &uia::Uia, hwnd: windows::Win32::Foundation::HWND, tab: &str) -> 
     }
 }
 
+/// Details: read the Win32 ListView directly (all columns, fast).
+fn read_details(hwnd: windows::Win32::Foundation::HWND) -> Result<(grid::Grid, Vec<uia::Node>), String> {
+    let lvs = listview::find_listviews(hwnd);
+    for lv in lvs {
+        if let Some(g) = listview::read(lv) {
+            if g.columns.iter().any(|c| c == "PID") {
+                return Ok((g, Vec::new()));
+            }
+        }
+    }
+    Err("no Details list view".into())
+}
+
 /// Expands every collapsed non-XAML row (Processes groups start collapsed).
 fn expand_all(u: &uia::Uia, hwnd: windows::Win32::Foundation::HWND) -> usize {
     let Ok(root) = u.element_from_hwnd(hwnd) else { return 0 };
@@ -350,7 +364,11 @@ fn cmd_numbers(a: &Args, log: &mut Log) -> Result<Value, String> {
             let clone = cli.send("sample").map_err(|e| format!("tmcli sample: {e}"))?;
             det.reading.store(true, std::sync::atomic::Ordering::Relaxed);
             let r0 = Instant::now();
-            let res = read_grid(&u, s.hwnd);
+            let res = if tab == "details" {
+                read_details(s.hwnd).or_else(|_| read_grid(&u, s.hwnd))
+            } else {
+                read_grid(&u, s.hwnd)
+            };
             let read_ms = r0.elapsed().as_secs_f64() * 1e3;
             // Bursts the read itself causes must not count as ticks.
             std::thread::sleep(Duration::from_millis(50));
@@ -387,19 +405,69 @@ fn cmd_numbers(a: &Args, log: &mut Log) -> Result<Value, String> {
     Ok(json!({ "meta": meta, "captures": captures }))
 }
 
+/// Rebuilds the clone's views from the raw snapshot stored in a capture, with the current
+/// tm-model code, so model fixes can be checked against old captures. Fields older captures
+/// lack (app display names, services) are filled from the live system, which is close
+/// enough for offline iteration (service PIDs and installed packages rarely change).
+fn rerender(clone: &Value, self_pid: u32) -> Option<Value> {
+    let mut snap: tm_data::Snapshot = serde_json::from_value(clone.get("raw")?.clone()).ok()?;
+    unsafe {
+        let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+    }
+    for p in snap.processes.iter_mut() {
+        if !p.info.aumid.is_empty() {
+            let mut i = (*p.info).clone();
+            i.package_identity = tm_data::procinfo::package_identity(&i.aumid, &i.package_full_name);
+            i.app_display_name = tm_data::appname::shell_app_name(&i.aumid)
+                .or_else(|| tm_data::appname::app_display_name(&i.aumid, &i.package_full_name))
+                .unwrap_or_default();
+            p.info = std::sync::Arc::new(i);
+        }
+    }
+    if snap.services.is_empty() {
+        snap.services = tm_data::services::running();
+        // Old captures have no vm_read flag: approximate "protected" as hosting a
+        // launch-protected service.
+        let protected: std::collections::HashSet<u32> = snap.services.iter().filter(|s| s.launch_protected != 0).map(|s| s.pid).collect();
+        for p in snap.processes.iter_mut() {
+            if !p.info.vm_read && p.info.opened {
+                let mut i = (*p.info).clone();
+                i.vm_read = !protected.contains(&p.pid);
+                p.info = std::sync::Arc::new(i);
+            }
+        }
+    }
+    let nf = tm_model::NumberFormat::from_user_locale();
+    let tree = tm_model::views::build_tree(&snap, self_pid);
+    let mut out = clone.clone();
+    out["processes"] = serde_json::to_value(tm_model::views::processes_view(&snap, &tree, &nf)).ok()?;
+    out["details"] = serde_json::to_value(tm_model::views::details_rows(&snap, &nf)).ok()?;
+    Some(out)
+}
+
 fn compare_capture(cap: &Value) -> (Vec<compare::TabReport>, String) {
     let mut reps = Vec::new();
+    let self_pid = cap["meta"]["taskmgr_pid"].as_u64().unwrap_or(0) as u32;
     for c in cap["captures"].as_array().into_iter().flatten() {
         let Some(tab) = c["tab"].as_str() else { continue };
         if tab.ends_with("-detector") {
             continue;
         }
         let Ok(g) = serde_json::from_value::<grid::Grid>(c["grid"].clone()) else { continue };
-        let clone = &c["clone"];
+        let rerendered = rerender(&c["clone"], self_pid);
+        let clone = rerendered.as_ref().unwrap_or(&c["clone"]);
         let label = format!("{tab} (tick {}, read {:.0} ms{})", c["tick"], c["read_ms"].as_f64().unwrap_or(0.0), if c["torn"].as_bool() == Some(true) { ", torn" } else { "" });
+        // Re-extract from the raw pages so extractor fixes apply to old captures.
+        let g = c["pages"]
+            .get(0)
+            .filter(|_| tab == "processes")
+            .and_then(|p| serde_json::from_value::<uia::Node>(p.clone()).ok())
+            .map(|n| grid::extract(&n))
+            .filter(|x| !x.rows.is_empty())
+            .unwrap_or(g);
         let rep = match tab {
-            "processes" => compare::compare_grid(&label, &g, &compare::flatten_processes(&clone["processes"]), clone["processes"].get("headers")),
-            "details" => compare::compare_grid(&label, &g, &compare::flatten_details(&clone["details"]), None),
+            "processes" => compare::compare_processes(&label, &g, &clone["processes"]),
+            "details" => compare::compare_details(&label, &g, &clone["details"]),
             _ => continue,
         };
         reps.push(rep);

@@ -5,7 +5,7 @@ use crate::procinfo::{DynamicInfo, StaticInfo};
 use serde::Serialize;
 use std::sync::Arc;
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, serde::Deserialize)]
 pub struct Snapshot {
     pub seq: u64,
     /// KUSER system time (UTC FILETIME, 100 ns) when collection finished.
@@ -26,15 +26,19 @@ pub struct Snapshot {
     pub network: crate::network::NetworkSystem,
     pub gpu: crate::gpu::GpuSystem,
     pub windows: Vec<crate::windows::WindowInfo>,
+    #[serde(default)]
+    pub services: Vec<crate::services::Service>,
     pub totals: Totals,
     /// CPU time the collector thread spent on this sample, 100 ns.
     pub collect_cpu_100ns: i64,
     pub collect_wall_us: u64,
     /// Wall time per collection phase, microseconds.
-    pub phases_us: Vec<(&'static str, u32)>,
+    #[serde(default)]
+    pub phases_us: Vec<(std::borrow::Cow<'static, str>, u32)>,
 }
 
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Process {
     pub pid: u32,
     pub parent_pid: u32,
@@ -96,7 +100,8 @@ pub struct Process {
     pub user: String,
 }
 
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct SystemCpu {
     /// Performance > CPU Utilization (100 - idle %, PCW `_Total`).
     pub utilization: f64,
@@ -117,7 +122,8 @@ pub struct SystemCpu {
 }
 
 /// Header totals of the Processes tab (`_UpdateSystemUtilizationColumns`).
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Totals {
     /// `ActiveProcessesCpuUtilization` (clone: includes the System interrupts row).
     pub cpu: f64,

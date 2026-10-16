@@ -23,15 +23,14 @@ pub const AGGREGATION_PRECEDENCE: u32 = 62425389;
 pub const ANCESTRY_WINDOWS: u32 = 60078052; // Feature_ffd2ccf986e0427a8b53972dd6b69e04
 pub const ANCESTRY_DETACH: u32 = 62287476;
 
-#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct FeatureState {
     pub id: u32,
-    /// "default", "disabled", "enabled" or "not-found".
-    pub configured: &'static str,
+    pub configured: Configured,
     pub enabled: bool,
 }
 
-#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct Features {
     pub new_cpu_path: FeatureState,
     pub synthetic_pid1: FeatureState,
@@ -41,12 +40,22 @@ pub struct Features {
     pub ancestry_detach: FeatureState,
 }
 
-fn label(c: ConfiguredState) -> &'static str {
+/// Configured state as `RtlQueryFeatureConfiguration` reports it.
+#[derive(Clone, Copy, Debug, Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum Configured {
+    Default,
+    Disabled,
+    Enabled,
+    NotFound,
+}
+
+fn label(c: ConfiguredState) -> Configured {
     match c {
-        ConfiguredState::Default => "default",
-        ConfiguredState::Disabled => "disabled",
-        ConfiguredState::Enabled => "enabled",
-        ConfiguredState::NotFound => "not-found",
+        ConfiguredState::Default => Configured::Default,
+        ConfiguredState::Disabled => Configured::Disabled,
+        ConfiguredState::Enabled => Configured::Enabled,
+        ConfiguredState::NotFound => Configured::NotFound,
     }
 }
 

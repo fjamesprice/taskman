@@ -5,3 +5,4 @@ __pycache__/
 # framework PRI copied next to built exes at runtime
 resources.pri
 parity-out/
+re/ghidra-project/

@@ -5,7 +5,8 @@ use serde::Serialize;
 use tm_sys::disk::PhysicalDisk;
 use tm_sys::pcw::{self, filesystem_disk_activity as fsa};
 
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Disk {
     pub index: u32,
     /// `(1 - idle delta / query time delta) * 100`, clamped to 0..100.

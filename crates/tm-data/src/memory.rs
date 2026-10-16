@@ -5,7 +5,8 @@
 use serde::Serialize;
 use tm_sys::sysinfo;
 
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Memory {
     pub total: u64,
     /// `total - SystemMemoryUsageInformation.AvailableBytes` (DataLayer `InUse`).

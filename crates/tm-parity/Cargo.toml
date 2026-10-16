@@ -8,6 +8,7 @@ description = "Parity harness: reads the real Task Manager over UI Automation an
 [dependencies]
 tm-data = { path = "../tm-data" }
 tm-sys = { path = "../tm-sys" }
+tm-model = { path = "../tm-model" }
 tm-settings = { path = "../tm-settings" }
 serde = { workspace = true }
 serde_json.workspace = true
@@ -21,11 +22,15 @@ features = [
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_WindowsProgramming",
+    "Win32_System_Diagnostics_Debug",
     "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Memory",
     "Win32_System_Ole",
     "Win32_System_ProcessStatus",
     "Win32_System_Threading",
     "Win32_System_Variant",
     "Win32_UI_Accessibility",
+    "Win32_UI_Controls",
+    "Win32_Graphics_Gdi",
     "Win32_UI_WindowsAndMessaging",
 ]
