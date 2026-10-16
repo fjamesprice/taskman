@@ -7,6 +7,10 @@ members = [
     "crates/tm-model",
     "crates/tmcli",
     "crates/tm-parity",
+    "crates/tm-xaml",
+    "crates/tm-res",
+    "crates/tm-shell",
+    "crates/tm-app",
 ]
 
 [workspace.package]

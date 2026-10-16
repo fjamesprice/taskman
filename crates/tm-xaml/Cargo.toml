@@ -1,0 +1,50 @@
+[package]
+name = "tm-xaml"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Generated Windows.UI.Xaml, WinUI 2 and XAML Islands interop bindings (the windows 0.62.2 crate has none)"
+build = "build.rs"
+
+# The bindings are generated at build time by windows-bindgen 0.66.0 (the release that emits
+# code for windows-core 0.62) into OUT_DIR, from its bundled Windows.winmd plus
+# winmd\Microsoft.UI.Xaml.winmd copied from the Microsoft.UI.Xaml.2.8 framework package.
+# Every namespace outside Windows.UI.Xaml / Microsoft.UI.Xaml is referenced from the `windows`
+# crate, so the generated methods take and return `windows` types.
+[dependencies]
+windows-core.workspace = true
+windows-collections = "=0.3.2"
+windows-future = "=0.3.2"
+windows-numerics = "=0.3.1"
+
+[dependencies.windows]
+workspace = true
+features = [
+    "ApplicationModel",
+    "ApplicationModel_Activation",
+    "ApplicationModel_Core",
+    "ApplicationModel_DataTransfer",
+    "ApplicationModel_DataTransfer_DragDrop",
+    "Devices",
+    "Devices_Input",
+    "Foundation",
+    "Foundation_Collections",
+    "Foundation_Numerics",
+    "Graphics",
+    "Graphics_DirectX",
+    "Graphics_Imaging",
+    "Storage",
+    "Storage_Streams",
+    "System",
+    "UI",
+    "UI_Composition",
+    "UI_Core",
+    "UI_Input",
+    "UI_Text",
+    "UI_ViewManagement",
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+[build-dependencies]
+windows-bindgen = "=0.66.0"

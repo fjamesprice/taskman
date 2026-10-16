@@ -1,0 +1,128 @@
+<!-- Window content: the title bar row (no Mica: the original paints the window with the solid
+     base fill, #202020 dark / #F3F3F3 light, and sets no DWM backdrop) with the filter box (FilterControl in the original) and
+     the NavigationView (NavigationControl). Pages are loaded on first use into PageHost.
+     Nav item names, tags and glyphs follow NavigationControl.xbf (re\xbf\11-NavigationView.txt);
+     the Home item exists there but the original removes it in the NavigationControl
+     constructor, so it is left out here. -->
+<Grid xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+      xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+      xmlns:muxc="using:Microsoft.UI.Xaml.Controls"
+      x:Name="Root"
+      Background="{ThemeResource SolidBackgroundFillColorBaseBrush}">
+  <Grid.RowDefinitions>
+    <RowDefinition Height="52" />
+    <RowDefinition Height="*" />
+  </Grid.RowDefinitions>
+
+  <!-- Title bar. Everything here except the filter box is a drag region (see window.rs). -->
+  <Grid x:Name="TitleBar" Background="Transparent">
+    <Grid.ColumnDefinitions>
+      <ColumnDefinition x:Name="FilterControl_LeftPadding" Width="57" />
+      <ColumnDefinition x:Name="FilterControl_TitleColumn" Width="Auto" />
+      <ColumnDefinition x:Name="FilterControl_MiddleColumn" Width="0" />
+      <ColumnDefinition x:Name="FilterControl_BoxColumn" Width="Auto" />
+      <ColumnDefinition x:Name="FilterControl_RightColumn" Width="*" />
+    </Grid.ColumnDefinitions>
+    <Border x:Name="AppIconHost" Width="16" Height="16" Margin="19,16,0,0"
+            HorizontalAlignment="Left" VerticalAlignment="Top" />
+    <TextBlock x:Name="FilterControl_AppTitleTextBlock" Grid.Column="1"
+               Text="@{TaskManager_Filter_AppTitleTextBlock/Text}"
+               Style="{StaticResource FilterControl_AppTitleNameStyle}" />
+    <TextBox x:Name="FilterControl_AutoSuggestBox" Grid.Column="3"
+             Width="290" Height="32" VerticalAlignment="Center"
+             Padding="39,5,6,6"
+             PlaceholderText="@{TaskManager_Filter_AutoSuggestBox/PlaceholderText}"
+             AutomationProperties.Name="@{TaskManager_Filter_AutoSuggestBox/[using:Windows.UI.Xaml.Automation]AutomationProperties/Name}"
+             ToolTipService.ToolTip="@{TaskManager_Filter_AutoSuggestBox/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip}"
+             IsSpellCheckEnabled="False" />
+    <FontIcon x:Name="FilterControl_SearchGlyph" Grid.Column="3" Glyph="&#xE721;"
+              FontFamily="Segoe Fluent Icons" FontSize="14"
+              HorizontalAlignment="Left" VerticalAlignment="Center" Margin="15,0,0,0"
+              Foreground="{ThemeResource TextFillColorSecondaryBrush}" IsHitTestVisible="False" />
+    <!-- Caption buttons. Input reaches the frame (HTMINBUTTON/HTMAXBUTTON/HTCLOSE, so snap
+         layouts work); window.rs drives the hover and pressed backgrounds. -->
+    <StackPanel x:Name="CaptionButtons" Grid.ColumnSpan="5" Orientation="Horizontal"
+                HorizontalAlignment="Right" VerticalAlignment="Top" IsHitTestVisible="False">
+      <Border x:Name="CaptionMin" Width="46" Height="30" Background="Transparent">
+        <FontIcon x:Name="CaptionMinGlyph" FontFamily="Segoe Fluent Icons" FontSize="10" Glyph="&#xE921;" />
+      </Border>
+      <Border x:Name="CaptionMax" Width="46" Height="30" Background="Transparent">
+        <FontIcon x:Name="CaptionMaxGlyph" FontFamily="Segoe Fluent Icons" FontSize="10" Glyph="&#xE922;" />
+      </Border>
+      <Border x:Name="CaptionClose" Width="46" Height="30" Background="Transparent">
+        <FontIcon x:Name="CaptionCloseGlyph" FontFamily="Segoe Fluent Icons" FontSize="10" Glyph="&#xE8BB;" />
+      </Border>
+    </StackPanel>
+  </Grid>
+
+  <muxc:NavigationView x:Name="Nav" Grid.Row="1"
+                       PaneDisplayMode="Left"
+                       IsBackButtonVisible="Collapsed"
+                       IsSettingsVisible="True"
+                       IsPaneOpen="False"
+                       IsTitleBarAutoPaddingEnabled="False"
+                       AlwaysShowHeader="False"
+                       CompactModeThresholdWidth="0"
+                       ExpandedModeThresholdWidth="100000">
+    <muxc:NavigationView.Resources>
+      <SolidColorBrush x:Key="NavigationViewExpandedPaneBackground" Color="Transparent" />
+      <SolidColorBrush x:Key="NavigationViewDefaultPaneBackground" Color="Transparent" />
+      <StaticResource x:Key="NavigationViewContentBackground" ResourceKey="AppBackgroundFillColorBrush" />
+      <StaticResource x:Key="NavigationViewContentGridBorderBrush" ResourceKey="AppBackgroundBorderBrush" />
+      <Thickness x:Key="NavigationViewContentGridBorderThickness">1,1,0,0</Thickness>
+      <CornerRadius x:Key="NavigationViewContentGridCornerRadius">8,0,0,0</CornerRadius>
+      <Thickness x:Key="NavigationViewContentMargin">0,0,0,0</Thickness>
+    </muxc:NavigationView.Resources>
+    <muxc:NavigationView.MenuItems>
+      <muxc:NavigationViewItem x:Name="ProcessesPage_Title" Tag="Processes"
+                               Content="@{ProcessesPage_Title/Content}"
+                               ToolTipService.ToolTip="@{ProcessesPage_Title/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip}">
+        <muxc:NavigationViewItem.Icon><FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xECAA;" /></muxc:NavigationViewItem.Icon>
+      </muxc:NavigationViewItem>
+      <muxc:NavigationViewItem x:Name="PerformancePage_Title" Tag="Performance"
+                               Content="@{PerformancePage_Title/Content}"
+                               ToolTipService.ToolTip="@{PerformancePage_Title/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip}">
+        <muxc:NavigationViewItem.Icon><FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE9D9;" /></muxc:NavigationViewItem.Icon>
+      </muxc:NavigationViewItem>
+      <muxc:NavigationViewItem x:Name="AppHistoryPage_Title" Tag="AppHistory"
+                               Content="@{AppHistoryPage_Title/Content}"
+                               ToolTipService.ToolTip="@{AppHistoryPage_Title/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip}">
+        <muxc:NavigationViewItem.Icon><FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE81C;" /></muxc:NavigationViewItem.Icon>
+      </muxc:NavigationViewItem>
+      <muxc:NavigationViewItem x:Name="StartupAppsPage_Title" Tag="StartupApps"
+                               Content="@{StartupAppsPage_Title/Content}"
+                               ToolTipService.ToolTip="@{StartupAppsPage_Title/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip}">
+        <muxc:NavigationViewItem.Icon><FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xEC4A;" /></muxc:NavigationViewItem.Icon>
+      </muxc:NavigationViewItem>
+      <muxc:NavigationViewItem x:Name="UsersPage_Title" Tag="Users"
+                               Content="@{UsersPage_Title/Content}"
+                               ToolTipService.ToolTip="@{UsersPage_Title/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip}">
+        <muxc:NavigationViewItem.Icon><FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE716;" /></muxc:NavigationViewItem.Icon>
+      </muxc:NavigationViewItem>
+      <muxc:NavigationViewItem x:Name="DetailsPage_Title" Tag="Details"
+                               Content="@{DetailsPage_Title/Content}"
+                               ToolTipService.ToolTip="@{DetailsPage_Title/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip}">
+        <muxc:NavigationViewItem.Icon><FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE8FD;" /></muxc:NavigationViewItem.Icon>
+      </muxc:NavigationViewItem>
+      <muxc:NavigationViewItem x:Name="ServicesPage_Title" Tag="Services"
+                               Content="@{ServicesPage_Title/Content}"
+                               ToolTipService.ToolTip="@{ServicesPage_Title/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip}">
+        <muxc:NavigationViewItem.Icon><FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xEA86;" /></muxc:NavigationViewItem.Icon>
+      </muxc:NavigationViewItem>
+    </muxc:NavigationView.MenuItems>
+    <muxc:NavigationView.FooterMenuItems>
+      <muxc:NavigationViewItem x:Name="RunAsAdmin_Title" Tag="RunAsAdmin" SelectsOnInvoked="False"
+                               Content="@{RunAsAdmin_Title/Content}"
+                               ToolTipService.ToolTip="@{RunAsAdmin_Title/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip}">
+        <muxc:NavigationViewItem.Icon><FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE7EF;" /></muxc:NavigationViewItem.Icon>
+      </muxc:NavigationViewItem>
+      <muxc:NavigationViewItem x:Name="AdminMode_Title" Tag="AdminMode" SelectsOnInvoked="False" Visibility="Collapsed"
+                               Content="@{AdminMode_Title/Content}"
+                               ToolTipService.ToolTip="@{AdminMode_Title/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip}">
+        <muxc:NavigationViewItem.Icon><FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE730;" /></muxc:NavigationViewItem.Icon>
+      </muxc:NavigationViewItem>
+    </muxc:NavigationView.FooterMenuItems>
+
+    <Grid x:Name="PageHost" />
+  </muxc:NavigationView>
+</Grid>

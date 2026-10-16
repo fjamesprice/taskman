@@ -1,0 +1,1263 @@
+//! The shell: XAML island in the main window, NavigationView with the pages, filter box,
+//! command bars, settings view model, theme following, data updates and the message loop.
+//!
+//! XAML event handlers never touch the shell state directly: they push an `Ev` onto a queue
+//! and post `WM_APP_EVENTS`; the window procedure drains the queue with the state borrowed.
+//! That keeps XAML re-entrancy (events raised while we call into XAML) away from the RefCell.
+
+use crate::data::{DataPump, UiData, WM_APP_DATA};
+use crate::gfx::{Gfx, IconCache};
+use crate::grid::{Grid, GridKind};
+use crate::perf::PerfPage;
+use crate::theme::{self, AppTheme, Mode, Palette};
+use crate::vm::{self, Vm};
+use crate::window;
+use crate::{log, mdd, xamlapp};
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::Arc;
+use tm_settings::{keys, RefreshRate, Settings};
+use tm_xaml::Microsoft::UI::Xaml::Controls::{
+    NavigationView, NavigationViewItemBase, NavigationViewItemInvokedEventArgs, NavigationViewSelectionChangedEventArgs, XamlControlsResources,
+};
+use tm_xaml::Windows::UI::Xaml::Controls::Primitives::ButtonBase;
+use tm_xaml::Windows::UI::Xaml::Controls::{ColumnDefinition, MenuFlyoutItem, Grid as XGrid, Panel, ScrollViewer, ScrollViewerViewChangedEventArgs, TextBox, TextChangedEventArgs, TextChangedEventHandler, ToggleMenuFlyoutItem};
+use tm_xaml::Windows::UI::Xaml::Hosting::{DesktopWindowXamlSource, WindowsXamlManager};
+use tm_xaml::Windows::UI::Xaml::Input::{DoubleTappedEventHandler, DoubleTappedRoutedEventArgs, KeyEventHandler, KeyRoutedEventArgs, PointerEventHandler, PointerRoutedEventArgs};
+use tm_xaml::Windows::UI::Xaml::Markup::XamlReader;
+use tm_xaml::Windows::UI::Xaml::Media::CompositionTarget;
+use tm_xaml::Windows::UI::Xaml::{
+    Application, ElementTheme, FocusState, FrameworkElement, GridLength, GridUnitType, ResourceDictionary, RoutedEventHandler, SizeChangedEventHandler, UIElement, Visibility, XamlRoot,
+    XamlRootChangedEventArgs,
+};
+use tm_xaml::Windows::Win32::System::WinRT::Xaml::{IDesktopWindowXamlSourceNative, IDesktopWindowXamlSourceNative2};
+use windows::core::{Interface, Result, HSTRING};
+use windows::Foundation::{EventHandler, TypedEventHandler};
+use windows::Win32::Foundation::*;
+use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_SINGLETHREADED};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, SetFocus, VK_CONTROL, VK_ESCAPE, VK_F, VK_F5, VK_MENU, VK_SHIFT};
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows_core::{IInspectable, Ref};
+
+const WM_APP_EVENTS: u32 = WM_APP + 2;
+const WM_APP_ICONS: u32 = WM_APP + 3;
+/// Single-instance activation (`SingleInstance::CheckForOtherInstance`): wParam is the tab id
+/// to show (or `u32::MAX`), and the running instance replies 0x4D3.
+pub const WM_TM_ACTIVATE: u32 = 0x4D3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PageId {
+    Processes,
+    Performance,
+    AppHistory,
+    StartupApps,
+    Users,
+    Details,
+    Services,
+    Settings,
+}
+
+impl PageId {
+    pub const NAV: [PageId; 7] = [PageId::Processes, PageId::Performance, PageId::AppHistory, PageId::StartupApps, PageId::Users, PageId::Details, PageId::Services];
+
+    pub fn tag(self) -> &'static str {
+        match self {
+            PageId::Processes => "Processes",
+            PageId::Performance => "Performance",
+            PageId::AppHistory => "AppHistory",
+            PageId::StartupApps => "StartupApps",
+            PageId::Users => "Users",
+            PageId::Details => "Details",
+            PageId::Services => "Services",
+            PageId::Settings => "Settings",
+        }
+    }
+
+    fn from_tag(t: &str) -> Option<Self> {
+        PageId::NAV.into_iter().chain([PageId::Settings]).find(|p| p.tag() == t)
+    }
+
+    fn item_name(self) -> &'static str {
+        match self {
+            PageId::Processes => "ProcessesPage_Title",
+            PageId::Performance => "PerformancePage_Title",
+            PageId::AppHistory => "AppHistoryPage_Title",
+            PageId::StartupApps => "StartupAppsPage_Title",
+            PageId::Users => "UsersPage_Title",
+            PageId::Details => "DetailsPage_Title",
+            PageId::Services => "ServicesPage_Title",
+            PageId::Settings => "",
+        }
+    }
+
+    fn xaml(self) -> &'static str {
+        use tm_res::xaml::*;
+        match self {
+            PageId::Processes => PROCESSES,
+            PageId::Performance => PERFORMANCE,
+            PageId::AppHistory => APP_HISTORY,
+            PageId::StartupApps => STARTUP_APPS,
+            PageId::Users => USERS,
+            PageId::Details => DETAILS,
+            PageId::Services => SERVICES,
+            PageId::Settings => SETTINGS,
+        }
+    }
+
+    /// Index in the Default start page combo box and in the `DefaultStartPage` setting
+    /// (`SettingsPage_DefaultPage_Option*Page2` order).
+    pub fn from_index(i: u64) -> Option<Self> {
+        PageId::NAV.get(i as usize).copied()
+    }
+
+    pub fn index(self) -> u64 {
+        PageId::NAV.iter().position(|p| *p == self).unwrap_or(0) as u64
+    }
+}
+
+pub struct Config {
+    pub settings_path: PathBuf,
+    /// Page from the command line (`startup`) or the activation message.
+    pub start_page: Option<PageId>,
+    pub always_on_top: bool,
+    pub exit_after: Option<f64>,
+    pub self_pid: u32,
+    pub show_cmd: SHOW_WINDOW_CMD,
+}
+
+#[derive(Debug)]
+enum Ev {
+    Navigate(PageId),
+    Invoked(String),
+    PaneOpened(bool),
+    FilterChanged,
+    ResetFilter,
+    FocusFilter,
+    Scroll(PageId),
+    Resize(PageId),
+    Pointer(PageId, PtrKind, f32, f32),
+    Key(PageId, u16),
+    GroupByType,
+    ExpandAll(bool),
+    VmSet(String, IInspectable),
+    TitleLayout,
+    DpiChanged,
+    RunNewTask,
+    Rendering,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum PtrKind {
+    Moved,
+    Pressed,
+    Exited,
+    DoubleTap,
+}
+
+enum Content {
+    Grid(Grid),
+    Perf(PerfPage),
+    Plain,
+}
+
+struct Page {
+    root: FrameworkElement,
+    content: Content,
+}
+
+/// The XAML caption buttons and their state (input arrives as non-client messages).
+struct Caption {
+    borders: [tm_xaml::Windows::UI::Xaml::Controls::Border; 3],
+    glyphs: [tm_xaml::Windows::UI::Xaml::Controls::FontIcon; 3],
+    hover: Option<u32>,
+    pressed: Option<u32>,
+    active: bool,
+    maximized: Option<bool>,
+}
+
+struct Shell {
+    hwnd: HWND,
+    island: HWND,
+    source: DesktopWindowXamlSource,
+    native2: IDesktopWindowXamlSourceNative2,
+    _app: Application,
+    _manager: WindowsXamlManager,
+    root: FrameworkElement,
+    nav: NavigationView,
+    page_host: Panel,
+    filter: TextBox,
+    title_bar: FrameworkElement,
+    caption: Caption,
+    gfx: Gfx,
+    icons: IconCache,
+    title_icon: crate::gfx::Surface,
+    title_icon_drawn: bool,
+    mode: Mode,
+    palette: Palette,
+    app_theme: AppTheme,
+    pages: HashMap<PageId, Page>,
+    current: Option<PageId>,
+    pump: DataPump,
+    data: Option<Arc<UiData>>,
+    settings: Settings,
+    settings_path: PathBuf,
+    page_vm: Vm,
+    settings_vm: Vm,
+    rate: RefreshRate,
+    rendering_token: Option<i64>,
+    first_frame_ms: Option<f64>,
+    populated_ms: Option<f64>,
+    data_count: u64,
+}
+
+thread_local! {
+    static SHELL: RefCell<Option<Shell>> = const { RefCell::new(None) };
+    static EVENTS: RefCell<VecDeque<Ev>> = const { RefCell::new(VecDeque::new()) };
+    static MAIN_HWND: std::cell::Cell<HWND> = const { std::cell::Cell::new(HWND(std::ptr::null_mut())) };
+}
+
+fn post(ev: Ev) {
+    let was_empty = EVENTS.with(|q| {
+        let mut q = q.borrow_mut();
+        let e = q.is_empty();
+        q.push_back(ev);
+        e
+    });
+    if was_empty {
+        let h = MAIN_HWND.with(|c| c.get());
+        if !h.is_invalid() {
+            unsafe {
+                let _ = PostMessageW(Some(h), WM_APP_EVENTS, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+}
+
+fn find<T: Interface>(root: &FrameworkElement, name: &str) -> Result<T> {
+    root.FindName(&HSTRING::from(name))?.cast::<T>()
+}
+
+/// Runs the shell until the window closes. Returns the process exit code.
+pub fn run(cfg: Config) -> Result<i32> {
+    log!("shell start");
+    unsafe { RoInitialize(RO_INIT_SINGLETHREADED)? };
+    let mut settings = Settings::load(&cfg.settings_path).unwrap_or_default();
+    let rate = settings.refresh_rate();
+    // The sampler starts first so its first snapshot overlaps XAML initialization.
+    let pump = DataPump::start(rate, cfg.self_pid);
+    log!("sampler started at {:?}", rate);
+
+    if !mdd::has_package_identity() {
+        mdd::add_winui()?;
+    }
+    let app = xamlapp::create_app()?;
+    let manager = WindowsXamlManager::InitializeForCurrentThread()?;
+    log!("XAML initialized");
+    let xcr: ResourceDictionary = XamlControlsResources::new()?.cast()?;
+    let merged = app.Resources()?.MergedDictionaries()?;
+    merged.Append(&xcr)?;
+    let styles: ResourceDictionary = XamlReader::Load(&HSTRING::from(tm_res::localize(tm_res::xaml::STYLES)))?.cast()?;
+    merged.Append(&styles)?;
+
+    window::register_class(Some(wndproc))?;
+    let placement = window::Placement {
+        rect: settings.full_position().map(|r| RECT { left: r.left, top: r.top, right: r.right, bottom: r.bottom }),
+        topmost: cfg.always_on_top || settings.get_bool(keys::ALWAYS_ON_TOP).unwrap_or(false),
+    };
+    let hwnd = window::create(&placement, tm_res::mui(32420))?;
+    MAIN_HWND.with(|c| c.set(hwnd));
+    pump.set_window(hwnd);
+
+    let app_theme = AppTheme::from_index(settings.get_u64(keys::APP_THEME).unwrap_or(0) as i32);
+    let mode = theme::resolve(app_theme);
+    window::set_dark(hwnd, mode == Mode::Dark);
+
+    let source = DesktopWindowXamlSource::new()?;
+    let native: IDesktopWindowXamlSourceNative = source.cast()?;
+    unsafe { native.AttachToWindow(hwnd)? };
+    let island = unsafe { native.WindowHandle()? };
+    let native2: IDesktopWindowXamlSourceNative2 = source.cast()?;
+
+    let root: FrameworkElement = XamlReader::Load(&HSTRING::from(tm_res::localize(tm_res::xaml::SHELL)))?.cast()?;
+    root.SetRequestedTheme(element_theme(mode))?;
+    source.SetContent(&root)?;
+    log!("shell XAML loaded");
+
+    let nav: NavigationView = find(&root, "Nav")?;
+    let page_host: Panel = find(&root, "PageHost")?;
+    let filter: TextBox = find(&root, "FilterControl_AutoSuggestBox")?;
+    let title_bar: FrameworkElement = find(&root, "TitleBar")?;
+    nav.SetIsPaneOpen(settings.get_bool(keys::IS_NAVIGATION_MENU_OPENED).unwrap_or(false))?;
+
+    let is_admin = tm_data::collector::is_elevated();
+    find::<UIElement>(&root, "RunAsAdmin_Title")?.SetVisibility(if is_admin { Visibility::Collapsed } else { Visibility::Visible })?;
+    find::<UIElement>(&root, "AdminMode_Title")?.SetVisibility(if is_admin { Visibility::Visible } else { Visibility::Collapsed })?;
+
+    let gfx = Gfx::new(&root)?;
+    let hwnd_bits = hwnd.0 as isize;
+    let icons = IconCache::new(move || unsafe {
+        let _ = PostMessageW(Some(HWND(hwnd_bits as *mut _)), WM_APP_ICONS, WPARAM(0), LPARAM(0));
+    });
+
+    wire_shell(&root, &nav, &filter, &title_bar)?;
+
+    let page_vm = Vm::new();
+    page_vm.set_bool("CanEndTask", false);
+    page_vm.set_bool("CanEfficiencyMode", false);
+    page_vm.set_bool("HasSelection", false);
+    let settings_vm = Vm::new();
+    settings_vm.set_i32("AppThemeIndex", app_theme.index());
+    let start_index = settings.get_u64(keys::DEFAULT_START_PAGE).and_then(PageId::from_index).unwrap_or(PageId::Processes).index();
+    settings_vm.set_i32("DefaultStartPageIndex", start_index as i32);
+    settings_vm.set_i32("UpdateSpeedIndex", rate_index(rate));
+    for (name, key, dflt) in [
+        ("AlwaysOnTop", keys::ALWAYS_ON_TOP, false),
+        ("MinimizeOnUse", keys::MINIMIZE_ON_USE, true),
+        ("HideWhenMinimized", keys::HIDE_WHEN_MIN, false),
+        ("ShowFullAccountName", keys::SHOW_FULL_ACCOUNT_NAME, false),
+        ("ShowHistory", keys::APP_HISTORY_SHOW_ALL, false),
+        ("ShowEcoModeDialog", keys::SHOW_ECO_MODE_DIALOG, true),
+    ] {
+        settings_vm.set_bool(name, settings.get_bool(key).unwrap_or(dflt));
+    }
+    for name in ["LkdAbortIfMemoryInsufficient", "LkdCaptureHypervisorPages", "LkdIncludeNonEssentialPages", "LkdCaptureUserPages"] {
+        settings_vm.set_bool(name, false);
+    }
+    settings_vm.on_set(|name, v| post(Ev::VmSet(name.to_string(), v.clone())));
+    let _ = &mut settings;
+
+    let start = cfg.start_page.or_else(|| settings.get_u64(keys::DEFAULT_START_PAGE).and_then(PageId::from_index)).unwrap_or(PageId::Processes);
+
+    let rendering_token = CompositionTarget::Rendering(&EventHandler::<IInspectable>::new(|_, _| {
+        post(Ev::Rendering);
+        Ok(())
+    }))
+    .ok();
+
+    let shell = Shell {
+        hwnd,
+        island,
+        source,
+        native2,
+        _app: app,
+        _manager: manager,
+        root: root.clone(),
+        nav: nav.clone(),
+        page_host,
+        filter,
+        title_bar,
+        caption: Caption {
+            borders: [find(&root, "CaptionMin")?, find(&root, "CaptionMax")?, find(&root, "CaptionClose")?],
+            glyphs: [find(&root, "CaptionMinGlyph")?, find(&root, "CaptionMaxGlyph")?, find(&root, "CaptionCloseGlyph")?],
+            hover: None,
+            pressed: None,
+            active: true,
+            maximized: None,
+        },
+        title_icon: crate::gfx::Surface::new(&gfx, &find::<FrameworkElement>(&root, "AppIconHost")?)?,
+        title_icon_drawn: false,
+        gfx,
+        icons,
+        mode,
+        palette: Palette::new(mode),
+        app_theme,
+        pages: HashMap::new(),
+        current: None,
+        pump,
+        data: None,
+        settings,
+        settings_path: cfg.settings_path.clone(),
+        page_vm,
+        settings_vm,
+        rate,
+        rendering_token,
+        first_frame_ms: None,
+        populated_ms: None,
+        data_count: 0,
+    };
+    SHELL.with(|s| *s.borrow_mut() = Some(shell));
+
+    // Selecting the item fires SelectionChanged, which loads the page.
+    select_nav_item(&root, &nav, start)?;
+
+    unsafe {
+        let mut rc = RECT::default();
+        GetClientRect(hwnd, &mut rc)?;
+        SetWindowPos(island, None, 0, 0, rc.right, rc.bottom, SWP_SHOWWINDOW | SWP_NOZORDER)?;
+        let _ = ShowWindow(hwnd, cfg.show_cmd);
+        let _ = SetForegroundWindow(hwnd);
+    }
+    window::subclass_island(island);
+    log!("window shown");
+    if let Some(s) = cfg.exit_after {
+        unsafe {
+            SetTimer(Some(hwnd), 1, (s * 1000.0) as u32, None);
+        }
+    }
+
+    let code = message_loop();
+    log!("message loop ended");
+    SHELL.with(|s| {
+        if let Some(sh) = s.borrow_mut().take() {
+            let _ = sh.source.Close();
+            drop(sh);
+        }
+    });
+    log::flush();
+    Ok(code)
+}
+
+fn rate_index(r: RefreshRate) -> i32 {
+    match r {
+        RefreshRate::High => 0,
+        RefreshRate::Normal => 1,
+        RefreshRate::Low => 2,
+        RefreshRate::Paused => 3,
+    }
+}
+
+fn element_theme(m: Mode) -> ElementTheme {
+    match m {
+        Mode::Light => ElementTheme::Light,
+        Mode::Dark => ElementTheme::Dark,
+        Mode::HighContrast => ElementTheme::Default,
+    }
+}
+
+fn select_nav_item(root: &FrameworkElement, nav: &NavigationView, p: PageId) -> Result<()> {
+    let item: IInspectable = if p == PageId::Settings { nav.SettingsItem()? } else { find(root, p.item_name())? };
+    nav.SetSelectedItem(&item)
+}
+
+fn wire_shell(root: &FrameworkElement, nav: &NavigationView, filter: &TextBox, title_bar: &FrameworkElement) -> Result<()> {
+    nav.SelectionChanged(&TypedEventHandler::new(|_: Ref<NavigationView>, a: Ref<NavigationViewSelectionChangedEventArgs>| {
+        if let Some(a) = a.as_ref() {
+            let page = if a.IsSettingsSelected()? {
+                Some(PageId::Settings)
+            } else {
+                let item: FrameworkElement = a.SelectedItem()?.cast()?;
+                let tag = item.Tag().ok().and_then(|t| t.cast::<windows::Foundation::IPropertyValue>().ok()).and_then(|p| p.GetString().ok());
+                tag.and_then(|t| PageId::from_tag(&t.to_string()))
+            };
+            if let Some(p) = page {
+                post(Ev::Navigate(p));
+            }
+        }
+        Ok(())
+    }))?;
+    nav.ItemInvoked(&TypedEventHandler::new(|_: Ref<NavigationView>, a: Ref<NavigationViewItemInvokedEventArgs>| {
+        if let Some(a) = a.as_ref() {
+            if let Ok(c) = a.InvokedItemContainer() {
+                let fe: FrameworkElement = c.cast()?;
+                if let Some(t) = fe.Tag().ok().and_then(|t| t.cast::<windows::Foundation::IPropertyValue>().ok()).and_then(|p| p.GetString().ok()) {
+                    post(Ev::Invoked(t.to_string()));
+                }
+            }
+        }
+        Ok(())
+    }))?;
+    let _: Option<NavigationViewItemBase> = None;
+    nav.PaneOpened(&TypedEventHandler::new(|_: Ref<NavigationView>, _: Ref<IInspectable>| {
+        post(Ev::PaneOpened(true));
+        Ok(())
+    }))?;
+    nav.PaneClosed(&TypedEventHandler::new(|_: Ref<NavigationView>, _: Ref<IInspectable>| {
+        post(Ev::PaneOpened(false));
+        Ok(())
+    }))?;
+    filter.TextChanged(&TextChangedEventHandler::new(|_: Ref<IInspectable>, _: Ref<TextChangedEventArgs>| {
+        post(Ev::FilterChanged);
+        Ok(())
+    }))?;
+    filter.KeyDown(&KeyEventHandler::new(|_: Ref<IInspectable>, a: Ref<KeyRoutedEventArgs>| {
+        if let Some(a) = a.as_ref() {
+            if a.Key()? == windows::System::VirtualKey::Escape {
+                a.SetHandled(true)?;
+                post(Ev::ResetFilter);
+            }
+        }
+        Ok(())
+    }))?;
+    title_bar.SizeChanged(&SizeChangedEventHandler::new(|_, _| {
+        post(Ev::TitleLayout);
+        Ok(())
+    }))?;
+    root.Loaded(&RoutedEventHandler::new(|_, _| {
+        post(Ev::TitleLayout);
+        Ok(())
+    }))?;
+    if let Ok(xr) = root.XamlRoot() {
+        let _ = xr.Changed(&TypedEventHandler::new(|_: Ref<XamlRoot>, _: Ref<XamlRootChangedEventArgs>| {
+            post(Ev::DpiChanged);
+            Ok(())
+        }));
+    }
+    Ok(())
+}
+
+fn wire_grid_page(page: PageId, root: &FrameworkElement, grid: &Grid) -> Result<()> {
+    let sv: ScrollViewer = grid.scroller().clone();
+    sv.ViewChanged(&EventHandler::<ScrollViewerViewChangedEventArgs>::new(move |_, _| {
+        post(Ev::Scroll(page));
+        Ok(())
+    }))?;
+    let content: UIElement = grid.content().cast()?;
+    let c2 = content.clone();
+    let pos = move |a: &PointerRoutedEventArgs| -> Option<(f32, f32)> {
+        let p = a.GetCurrentPoint(&c2).ok()?.Position().ok()?;
+        Some((p.X, p.Y))
+    };
+    let p1 = pos.clone();
+    content.PointerMoved(&PointerEventHandler::new(move |_: Ref<IInspectable>, a: Ref<PointerRoutedEventArgs>| {
+        if let Some((x, y)) = a.as_ref().and_then(&p1) {
+            post(Ev::Pointer(page, PtrKind::Moved, x, y));
+        }
+        Ok(())
+    }))?;
+    let p2 = pos.clone();
+    content.PointerPressed(&PointerEventHandler::new(move |_: Ref<IInspectable>, a: Ref<PointerRoutedEventArgs>| {
+        if let Some((x, y)) = a.as_ref().and_then(&p2) {
+            post(Ev::Pointer(page, PtrKind::Pressed, x, y));
+        }
+        Ok(())
+    }))?;
+    content.PointerExited(&PointerEventHandler::new(move |_: Ref<IInspectable>, _: Ref<PointerRoutedEventArgs>| {
+        post(Ev::Pointer(page, PtrKind::Exited, 0.0, 0.0));
+        Ok(())
+    }))?;
+    let c3 = content.clone();
+    content.DoubleTapped(&DoubleTappedEventHandler::new(move |_: Ref<IInspectable>, a: Ref<DoubleTappedRoutedEventArgs>| {
+        if let Some(p) = a.as_ref().and_then(|a| a.GetPosition(&c3).ok()) {
+            post(Ev::Pointer(page, PtrKind::DoubleTap, p.X, p.Y));
+        }
+        Ok(())
+    }))?;
+    sv.KeyDown(&KeyEventHandler::new(move |_: Ref<IInspectable>, a: Ref<KeyRoutedEventArgs>| {
+        if let Some(a) = a.as_ref() {
+            let k = a.Key()?.0 as u16;
+            use windows::Win32::UI::Input::KeyboardAndMouse::*;
+            if [VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_HOME, VK_END, VK_PRIOR, VK_NEXT].iter().any(|v| v.0 == k) {
+                a.SetHandled(true)?;
+                post(Ev::Key(page, k));
+            }
+        }
+        Ok(())
+    }))?;
+    let host: FrameworkElement = find(root, "GridHost")?;
+    host.SizeChanged(&SizeChangedEventHandler::new(move |_, _| {
+        post(Ev::Resize(page));
+        Ok(())
+    }))?;
+    if let Ok(b) = find::<ButtonBase>(root, "ResetFilter") {
+        b.Click(&RoutedEventHandler::new(|_, _| {
+            post(Ev::ResetFilter);
+            Ok(())
+        }))?;
+    }
+    Ok(())
+}
+
+fn wire_common(root: &FrameworkElement) -> Result<()> {
+    if let Ok(b) = find::<ButtonBase>(root, "TaskManager_RunNewTaskButton") {
+        b.Click(&RoutedEventHandler::new(|_, _| {
+            post(Ev::RunNewTask);
+            Ok(())
+        }))?;
+    }
+    Ok(())
+}
+
+impl Shell {
+    fn load_page(&mut self, p: PageId) -> Result<()> {
+        if self.pages.contains_key(&p) {
+            return Ok(());
+        }
+        let t0 = log::since_start_ms();
+        let root: FrameworkElement = XamlReader::Load(&HSTRING::from(tm_res::localize(p.xaml())))?.cast()?;
+        root.SetDataContext(&if p == PageId::Settings { self.settings_vm.as_inspectable() } else { self.page_vm.as_inspectable() })?;
+        root.SetVisibility(Visibility::Collapsed)?;
+        self.page_host.Children()?.Append(&root)?;
+        wire_common(&root)?;
+        let content = match p {
+            PageId::Processes | PageId::Details => {
+                let g = Grid::new(&self.gfx, &root, if p == PageId::Processes { GridKind::Processes } else { GridKind::Details })?;
+                wire_grid_page(p, &root, &g)?;
+                if p == PageId::Processes {
+                    let group: ToggleMenuFlyoutItem = find(&root, "ProcessesPage_View_GroupByTypeOption")?;
+                    group.SetIsChecked(self.settings.get_bool(keys::GROUPING_ON).unwrap_or(true))?;
+                    group.Click(&RoutedEventHandler::new(|_, _| {
+                        post(Ev::GroupByType);
+                        Ok(())
+                    }))?;
+                    find::<MenuFlyoutItem>(&root, "ProcessesPage_View_ExpandAllOption")?.Click(&RoutedEventHandler::new(|_, _| {
+                        post(Ev::ExpandAll(true));
+                        Ok(())
+                    }))?;
+                    find::<MenuFlyoutItem>(&root, "ProcessesPage_View_CollapseAllOption")?.Click(&RoutedEventHandler::new(|_, _| {
+                        post(Ev::ExpandAll(false));
+                        Ok(())
+                    }))?;
+                }
+                let mut g = g;
+                if p == PageId::Processes {
+                    g.set_grouped(self.settings.get_bool(keys::GROUPING_ON).unwrap_or(true));
+                }
+                Content::Grid(g)
+            }
+            PageId::Performance => {
+                let host: FrameworkElement = find(&root, "GridHost")?;
+                let host_el: UIElement = host.cast()?;
+                let h2 = host_el.clone();
+                // A transparent background makes the host hit-testable.
+                let hg: XGrid = host.cast()?;
+                hg.SetBackground(&tm_xaml::Windows::UI::Xaml::Media::SolidColorBrush::CreateInstanceWithColor(windows::UI::Color { A: 0, R: 0, G: 0, B: 0 })?)?;
+                host_el.PointerPressed(&PointerEventHandler::new(move |_: Ref<IInspectable>, a: Ref<PointerRoutedEventArgs>| {
+                    if let Some(p) = a.as_ref().and_then(|a| a.GetCurrentPoint(&h2).ok()).and_then(|p| p.Position().ok()) {
+                        post(Ev::Pointer(PageId::Performance, PtrKind::Pressed, p.X, p.Y));
+                    }
+                    Ok(())
+                }))?;
+                host.SizeChanged(&SizeChangedEventHandler::new(|_, _| {
+                    post(Ev::Resize(PageId::Performance));
+                    Ok(())
+                }))?;
+                Content::Perf(PerfPage::new(&self.gfx, &host)?)
+            }
+            _ => Content::Plain,
+        };
+        self.pages.insert(p, Page { root, content });
+        log!("page {:?} loaded in {:.1} ms", p, log::since_start_ms() - t0);
+        Ok(())
+    }
+
+    fn navigate(&mut self, p: PageId) -> Result<()> {
+        if self.current == Some(p) {
+            return Ok(());
+        }
+        self.load_page(p)?;
+        for (id, page) in &self.pages {
+            page.root.SetVisibility(if *id == p { Visibility::Visible } else { Visibility::Collapsed })?;
+        }
+        self.current = Some(p);
+        if let Some(d) = self.data.clone() {
+            self.feed(p, d);
+        }
+        self.apply_filter();
+        self.update_commands();
+        Ok(())
+    }
+
+    fn feed(&mut self, p: PageId, d: Arc<UiData>) {
+        if let Some(page) = self.pages.get_mut(&p) {
+            match &mut page.content {
+                Content::Grid(g) => g.set_data(d),
+                Content::Perf(pp) => pp.set_data(d),
+                Content::Plain => {}
+            }
+        }
+    }
+
+    fn on_data(&mut self) {
+        let Some(d) = self.pump.take() else { return };
+        self.data_count += 1;
+        if self.data_count <= 2 {
+            log!("data #{} (sample {} ms wall, views {} us)", self.data_count, d.snap.collect_wall_us / 1000, d.build_us);
+        }
+        self.data = Some(d.clone());
+        if let Some(p) = self.current {
+            self.feed(p, d);
+        }
+        self.update_commands();
+    }
+
+    fn filter_text(&self) -> String {
+        self.filter.Text().map(|t| t.to_string()).unwrap_or_default()
+    }
+
+    fn apply_filter(&mut self) {
+        let f = self.filter_text();
+        if let Some(p) = self.current {
+            if let Some(Page { content: Content::Grid(g), .. }) = self.pages.get_mut(&p) {
+                g.set_filter(&f);
+            }
+        }
+    }
+
+    fn grid_mut(&mut self, p: PageId) -> Option<&mut Grid> {
+        match self.pages.get_mut(&p) {
+            Some(Page { content: Content::Grid(g), .. }) => Some(g),
+            _ => None,
+        }
+    }
+
+    fn update_commands(&mut self) {
+        let Some(p) = self.current else { return };
+        let (sel, proc_sel) = match self.grid_mut(p) {
+            Some(g) => (g.has_selection(), g.selection_is_process()),
+            None => (false, false),
+        };
+        // End task and Efficiency mode act on processes; the actions themselves are phase 6.
+        self.page_vm.set_bool("CanEndTask", proc_sel);
+        self.page_vm.set_bool("CanEfficiencyMode", proc_sel && p == PageId::Processes);
+        self.page_vm.set_bool("HasSelection", sel);
+    }
+
+    fn render(&mut self) {
+        if !self.title_icon_drawn {
+            let px = (16.0 * window::scale_for(self.hwnd)).round() as u32;
+            let path = format!(r"{}\System32\Taskmgr.exe", std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into()));
+            if let Some(bmp) = self.icons.get(&path, px) {
+                let r = self.title_icon.draw(&self.gfx, |dc, w, h| unsafe {
+                    dc.Clear(None);
+                    dc.DrawBitmap(&bmp, Some(&crate::gfx::rect(0.0, 0.0, w, h)), 1.0, windows::Win32::Graphics::Direct2D::D2D1_INTERPOLATION_MODE_LINEAR, None, None);
+                    Ok(())
+                });
+                self.title_icon_drawn = matches!(r, Ok(true));
+            }
+        }
+        let Some(p) = self.current else { return };
+        let pal = self.palette.clone();
+        let gfx = &self.gfx;
+        let icons = &mut self.icons;
+        if let Some(page) = self.pages.get_mut(&p) {
+            let r = match &mut page.content {
+                Content::Grid(g) if g.needs_redraw() => g.render(gfx, &pal, icons),
+                Content::Perf(pp) if pp.needs_redraw() => pp.render(gfx, &pal),
+                _ => Ok(()),
+            };
+            if let Err(e) = r {
+                log!("render {:?} failed: {e:?}", p);
+            }
+        }
+        if self.populated_ms.is_none() && self.data.is_some() {
+            if let Some(f) = self.first_frame_ms {
+                let now = log::since_start_ms();
+                self.populated_ms = Some(now);
+                log!("STARTUP first_frame_ms={f:.1} populated_ms={now:.1}");
+                log::flush();
+            }
+        }
+    }
+
+    fn invalidate_all(&mut self) {
+        for page in self.pages.values_mut() {
+            match &mut page.content {
+                Content::Grid(g) => g.invalidate(),
+                Content::Perf(pp) => pp.invalidate(),
+                Content::Plain => {}
+            }
+        }
+    }
+
+    fn apply_theme(&mut self) {
+        let mode = theme::resolve(self.app_theme);
+        // Rebuild the palette even when the mode is unchanged: the accent may have changed.
+        self.mode = mode;
+        self.palette = Palette::new(mode);
+        let _ = self.root.SetRequestedTheme(element_theme(mode));
+        window::set_dark(self.hwnd, mode == Mode::Dark);
+        self.caption_visuals();
+        self.invalidate_all();
+        log!("theme {:?}", mode);
+    }
+
+    /// Caption button backgrounds and glyphs for the hover/pressed/active state and theme.
+    /// Colors are the Windows 11 caption button colors (close: #C42B1C).
+    fn caption_visuals(&mut self) {
+        use tm_xaml::Windows::UI::Xaml::Media::SolidColorBrush;
+        let c = |a: u8, r: u8, g: u8, b: u8| SolidColorBrush::CreateInstanceWithColor(windows::UI::Color { A: a, R: r, G: g, B: b }).ok();
+        let dark = self.mode != Mode::Light;
+        let fg = if dark { 255 } else { 0 };
+        let codes = [HTMINBUTTON, HTMAXBUTTON, HTCLOSE];
+        for (i, code) in codes.iter().enumerate() {
+            let hover = self.caption.hover == Some(*code);
+            let pressed = hover && self.caption.pressed == Some(*code);
+            let bg = if *code == HTCLOSE && hover {
+                c(if pressed { 0xE6 } else { 0xFF }, 0xC4, 0x2B, 0x1C)
+            } else if pressed {
+                c(if dark { 0x0A } else { 0x06 }, fg, fg, fg)
+            } else if hover {
+                c(if dark { 0x0F } else { 0x09 }, fg, fg, fg)
+            } else {
+                c(0, 0, 0, 0)
+            };
+            if let Some(bg) = bg {
+                let _ = self.caption.borders[i].SetBackground(&bg);
+            }
+            let glyph = if *code == HTCLOSE && hover {
+                c(0xFF, 255, 255, 255)
+            } else if !self.caption.active {
+                c(0x5D, fg, fg, fg)
+            } else {
+                c(if dark { 0xFF } else { 0xE4 }, fg, fg, fg)
+            };
+            if let Some(g) = glyph {
+                let _ = self.caption.glyphs[i].SetForeground(&g);
+            }
+        }
+        let max = window::is_maximized(self.hwnd);
+        if self.caption.maximized != Some(max) {
+            self.caption.maximized = Some(max);
+            let _ = self.caption.glyphs[1].SetGlyph(&HSTRING::from(if max { "\u{E923}" } else { "\u{E922}" }));
+        }
+        if let Ok(t) = find::<tm_xaml::Windows::UI::Xaml::Controls::TextBlock>(&self.root, "FilterControl_AppTitleTextBlock") {
+            let b = if self.caption.active { c(if dark { 0xFF } else { 0xE4 }, fg, fg, fg) } else { c(0x5D, fg, fg, fg) };
+            if let Some(b) = b {
+                let _ = t.SetForeground(&b);
+            }
+        }
+    }
+
+    fn update_title_layout(&mut self) {
+        // FilterControl_LayoutUpdated 0x1401007d8: the box is centred in the space right of the
+        // title: middle = (grid width - title width - left padding - box width) / 2. The grid
+        // ends 163 DIPs before the window edge (observed at 860 px: box at x 269-559).
+        let width = self.title_bar.ActualWidth().unwrap_or(0.0);
+        let title_w = find::<FrameworkElement>(&self.root, "FilterControl_AppTitleTextBlock").and_then(|t| t.ActualWidth()).unwrap_or(0.0);
+        let pad = 57.0;
+        let avail = (width - 163.0).max(0.0);
+        let box_w = 290f64.min((avail - title_w - pad - 16.0).max(120.0));
+        let middle = ((avail - title_w - pad - box_w) / 2.0).max(8.0);
+        if let Ok(fe) = self.filter.cast::<FrameworkElement>() {
+            let _ = fe.SetWidth(box_w);
+        }
+        if let Ok(col) = find::<ColumnDefinition>(&self.root, "FilterControl_MiddleColumn") {
+            let _ = col.SetWidth(GridLength { Value: middle, GridUnitType: GridUnitType::Pixel });
+        }
+        self.update_filter_rect();
+    }
+
+    fn update_filter_rect(&self) {
+        let Ok(fe) = self.filter.cast::<UIElement>() else { return };
+        let Ok(t) = fe.TransformToVisual(None) else { return };
+        let Ok(p) = t.TransformPoint(windows::Foundation::Point { X: 0.0, Y: 0.0 }) else { return };
+        let w = self.filter.cast::<FrameworkElement>().and_then(|f| f.ActualWidth()).unwrap_or(0.0) as f32;
+        let h = self.filter.cast::<FrameworkElement>().and_then(|f| f.ActualHeight()).unwrap_or(0.0) as f32;
+        let s = window::scale_for(self.hwnd);
+        window::set_filter_rect(RECT {
+            left: (p.X * s) as i32,
+            top: (p.Y * s) as i32,
+            right: ((p.X + w) * s).ceil() as i32,
+            bottom: ((p.Y + h) * s).ceil() as i32,
+        });
+    }
+
+    fn save_settings(&mut self) {
+        if let Some(r) = window::normal_rect(self.hwnd) {
+            self.settings.set_full_position(tm_settings::Rect { left: r.left, top: r.top, right: r.right, bottom: r.bottom });
+        }
+        if let Err(e) = self.settings.save(&self.settings_path) {
+            log!("saving settings failed: {e}");
+        }
+    }
+
+    fn on_vm_set(&mut self, name: &str, v: &IInspectable) {
+        match name {
+            "UpdateSpeedIndex" => {
+                let r = match vm::as_i32(v).unwrap_or(1) {
+                    0 => RefreshRate::High,
+                    2 => RefreshRate::Low,
+                    3 => RefreshRate::Paused,
+                    _ => RefreshRate::Normal,
+                };
+                self.rate = r;
+                self.pump.set_rate(r);
+                self.settings.set_refresh_rate(r);
+                log!("update speed {:?}", r);
+            }
+            "AppThemeIndex" => {
+                self.app_theme = AppTheme::from_index(vm::as_i32(v).unwrap_or(0));
+                self.settings.set_u64(keys::APP_THEME, self.app_theme.index() as u64);
+                self.apply_theme();
+            }
+            "DefaultStartPageIndex" => {
+                self.settings.set_u64(keys::DEFAULT_START_PAGE, vm::as_i32(v).unwrap_or(0).max(0) as u64);
+            }
+            "AlwaysOnTop" => {
+                let on = vm::as_bool(v).unwrap_or(false);
+                self.settings.set_bool(keys::ALWAYS_ON_TOP, on);
+                unsafe {
+                    let _ = SetWindowPos(self.hwnd, Some(if on { HWND_TOPMOST } else { HWND_NOTOPMOST }), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                }
+            }
+            "MinimizeOnUse" => self.settings.set_bool(keys::MINIMIZE_ON_USE, vm::as_bool(v).unwrap_or(true)),
+            "HideWhenMinimized" => self.settings.set_bool(keys::HIDE_WHEN_MIN, vm::as_bool(v).unwrap_or(false)),
+            "ShowFullAccountName" => self.settings.set_bool(keys::SHOW_FULL_ACCOUNT_NAME, vm::as_bool(v).unwrap_or(false)),
+            "ShowHistory" => self.settings.set_bool(keys::APP_HISTORY_SHOW_ALL, vm::as_bool(v).unwrap_or(false)),
+            "ShowEcoModeDialog" => self.settings.set_bool(keys::SHOW_ECO_MODE_DIALOG, vm::as_bool(v).unwrap_or(true)),
+            _ => {}
+        }
+        self.save_settings();
+    }
+
+    fn handle(&mut self, ev: Ev) {
+        match ev {
+            Ev::Navigate(p) => {
+                if let Err(e) = self.navigate(p) {
+                    log!("navigate {:?} failed: {e:?}", p);
+                }
+            }
+            Ev::Invoked(tag) => {
+                if tag == "RunAsAdmin" {
+                    self.run_as_admin();
+                }
+            }
+            Ev::PaneOpened(open) => {
+                self.settings.set_bool(keys::IS_NAVIGATION_MENU_OPENED, open);
+                self.save_settings();
+            }
+            Ev::FilterChanged => self.apply_filter(),
+            Ev::ResetFilter => {
+                let _ = self.filter.SetText(&HSTRING::new());
+                self.apply_filter();
+            }
+            Ev::FocusFilter => {
+                let _ = self.filter.cast::<tm_xaml::Windows::UI::Xaml::Controls::Control>().and_then(|c| c.Focus(FocusState::Keyboard));
+                let _ = self.filter.SelectAll();
+            }
+            Ev::Scroll(p) => {
+                if let Some(g) = self.grid_mut(p) {
+                    g.sync_scroll();
+                }
+            }
+            Ev::Resize(p) => match self.pages.get_mut(&p).map(|pg| &mut pg.content) {
+                Some(Content::Grid(g)) => g.on_resize(),
+                Some(Content::Perf(pp)) => pp.invalidate(),
+                _ => {}
+            },
+            Ev::Pointer(p, kind, x, y) => {
+                if p == PageId::Performance {
+                    if let Some(Page { content: Content::Perf(pp), .. }) = self.pages.get_mut(&p) {
+                        if let PtrKind::Pressed = kind {
+                            pp.pointer_pressed(x, y);
+                        }
+                    }
+                    return;
+                }
+                if let Some(g) = self.grid_mut(p) {
+                    match kind {
+                        PtrKind::Moved => g.pointer_moved(x, y),
+                        PtrKind::Exited => g.pointer_exited(),
+                        PtrKind::Pressed => {
+                            g.pointer_pressed(x, y);
+                            let sv = g.scroller().clone();
+                            let _ = sv.cast::<tm_xaml::Windows::UI::Xaml::Controls::Control>().and_then(|c| c.Focus(FocusState::Pointer));
+                        }
+                        PtrKind::DoubleTap => g.double_tapped(x, y),
+                    }
+                }
+                self.update_commands();
+            }
+            Ev::Key(p, vk) => {
+                if let Some(g) = self.grid_mut(p) {
+                    g.key(vk);
+                }
+                self.update_commands();
+            }
+            Ev::GroupByType => {
+                let on = self
+                    .pages
+                    .get(&PageId::Processes)
+                    .and_then(|pg| find::<ToggleMenuFlyoutItem>(&pg.root, "ProcessesPage_View_GroupByTypeOption").ok())
+                    .and_then(|t| t.IsChecked().ok())
+                    .unwrap_or(true);
+                if let Some(g) = self.grid_mut(PageId::Processes) {
+                    g.set_grouped(on);
+                }
+                self.settings.set_bool(keys::GROUPING_ON, on);
+                self.save_settings();
+            }
+            Ev::ExpandAll(e) => {
+                if let Some(g) = self.grid_mut(PageId::Processes) {
+                    g.expand_all(e);
+                }
+            }
+            Ev::VmSet(name, v) => self.on_vm_set(&name, &v),
+            Ev::TitleLayout => self.update_title_layout(),
+            Ev::DpiChanged => {
+                self.icons.clear();
+                self.title_icon_drawn = false;
+                self.invalidate_all();
+                self.update_filter_rect();
+            }
+            Ev::RunNewTask => run_file_dialog(self.hwnd),
+            Ev::Rendering => {
+                if self.first_frame_ms.is_none() {
+                    let t = log::since_start_ms();
+                    self.first_frame_ms = Some(t);
+                    log!("first XAML frame");
+                }
+                // Only the first frames are needed; per-frame callbacks would cost CPU.
+                if self.populated_ms.is_some() {
+                    if let Some(tok) = self.rendering_token.take() {
+                        let _ = CompositionTarget::RemoveRendering(tok);
+                    }
+                }
+            }
+        }
+    }
+
+    fn run_as_admin(&mut self) {
+        // The original relaunches itself elevated through the shell ("runas") and exits.
+        let exe = std::env::current_exe().unwrap_or_default();
+        let exe_h = HSTRING::from(exe.as_os_str());
+        let args = HSTRING::from(format!("--relaunch-from {}", std::process::id()));
+        let mut info = windows::Win32::UI::Shell::SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<windows::Win32::UI::Shell::SHELLEXECUTEINFOW>() as u32,
+            hwnd: self.hwnd,
+            lpVerb: windows::core::w!("runas"),
+            lpFile: windows::core::PCWSTR(exe_h.as_ptr()),
+            lpParameters: windows::core::PCWSTR(args.as_ptr()),
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
+        self.save_settings();
+        let ok = unsafe { windows::Win32::UI::Shell::ShellExecuteExW(&mut info).is_ok() };
+        log!("run as administrator: {}", if ok { "launched" } else { "cancelled or failed" });
+        if ok {
+            unsafe {
+                let _ = DestroyWindow(self.hwnd);
+            }
+        }
+    }
+}
+
+/// Run new task: the shell's Run dialog (RunFileDlg, shell32 ordinal 61) until phase 6 adds
+/// the original's own "Create new task" dialog.
+fn run_file_dialog(hwnd: HWND) {
+    type RunFileDlg = unsafe extern "system" fn(HWND, HICON, *const u16, *const u16, *const u16, u32);
+    unsafe {
+        let Ok(m) = windows::Win32::System::LibraryLoader::LoadLibraryW(windows::core::w!("shell32.dll")) else { return };
+        if let Some(f) = windows::Win32::System::LibraryLoader::GetProcAddress(m, windows::core::PCSTR(61 as *const u8)) {
+            let f: RunFileDlg = std::mem::transmute(f);
+            let title = HSTRING::from(tm_res::s("TaskManager_RunNewTaskButton/Label"));
+            f(hwnd, HICON::default(), std::ptr::null(), title.as_ptr(), std::ptr::null(), 0);
+        }
+    }
+}
+
+fn with_shell<R>(f: impl FnOnce(&mut Shell) -> R) -> Option<R> {
+    SHELL.with(|s| match s.try_borrow_mut() {
+        Ok(mut g) => g.as_mut().map(f),
+        Err(_) => None,
+    })
+}
+
+fn drain_events() {
+    loop {
+        let ev = EVENTS.with(|q| q.borrow_mut().pop_front());
+        let Some(ev) = ev else { break };
+        if with_shell(|sh| sh.handle(ev)).is_none() {
+            break;
+        }
+    }
+    with_shell(|sh| sh.render());
+}
+
+fn message_loop() -> i32 {
+    unsafe {
+        let mut msg = MSG::default();
+        loop {
+            let r = GetMessageW(&mut msg, None, 0, 0);
+            if r.0 == 0 || r.0 == -1 {
+                break;
+            }
+            if msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN {
+                if handle_accelerator(&msg) {
+                    continue;
+                }
+            }
+            let handled = with_shell(|sh| {
+                let mut h = windows_core::BOOL(0);
+                sh.native2.PreTranslateMessage(&msg, &mut h).is_ok() && h.as_bool()
+            })
+            .unwrap_or(false);
+            if !handled {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        msg.wParam.0 as i32
+    }
+}
+
+/// Ctrl+F focuses the filter box (`TaskManager_SearchBoxButtonHotKey`, Key F). The original's
+/// accelerator table (Taskmgr.exe.mui RT_ACCELERATOR 26100) maps F5 to refresh now (0x98BC)
+/// and Delete to End task (0x76F3); End task is phase 6.
+fn handle_accelerator(msg: &MSG) -> bool {
+    let down = |vk: u16| unsafe { (GetKeyState(vk as i32) as u16 & 0x8000) != 0 };
+    let ctrl = down(VK_CONTROL.0);
+    let vk = msg.wParam.0 as u16;
+    if ctrl && !down(VK_MENU.0) && !down(VK_SHIFT.0) && vk == VK_F.0 {
+        post(Ev::FocusFilter);
+        return true;
+    }
+    if vk == VK_F5.0 && !ctrl {
+        with_shell(|sh| sh.pump.refresh_now());
+        return true;
+    }
+    let _ = VK_ESCAPE;
+    false
+}
+
+extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_NCCALCSIZE => window::nc_calc_size(hwnd, wp, lp),
+            WM_NCHITTEST => window::nc_hit_test(hwnd, wp, lp),
+            WM_SIZE => {
+                with_shell(|sh| sh.caption_visuals());
+                let w = (lp.0 & 0xffff) as i32;
+                let h = ((lp.0 >> 16) & 0xffff) as i32;
+                let dy: i32 = std::env::var("TM_DEBUG_ISLAND_TOP").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+                with_shell(|sh| {
+                    let _ = SetWindowPos(sh.island, None, 0, dy, w, h - dy, SWP_NOZORDER | SWP_NOACTIVATE);
+                });
+                LRESULT(0)
+            }
+            WM_DPICHANGED => {
+                let r = &*(lp.0 as *const RECT);
+                let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+                post(Ev::DpiChanged);
+                LRESULT(0)
+            }
+            WM_SETFOCUS => {
+                with_shell(|sh| {
+                    let _ = SetFocus(Some(sh.island));
+                });
+                LRESULT(0)
+            }
+            WM_ACTIVATE => {
+                let active = (wp.0 & 0xffff) as u32 != WA_INACTIVE;
+                with_shell(|sh| {
+                    sh.caption.active = active;
+                    sh.caption_visuals();
+                });
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+            WM_NCMOUSEMOVE => {
+                let hit = wp.0 as u32;
+                let btn = matches!(hit, HTMINBUTTON | HTMAXBUTTON | HTCLOSE).then_some(hit);
+                with_shell(|sh| {
+                    if sh.caption.hover != btn {
+                        sh.caption.hover = btn;
+                        if btn.is_none() {
+                            sh.caption.pressed = None;
+                        }
+                        sh.caption_visuals();
+                    }
+                });
+                let mut tme = windows::Win32::UI::Input::KeyboardAndMouse::TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<windows::Win32::UI::Input::KeyboardAndMouse::TRACKMOUSEEVENT>() as u32,
+                    dwFlags: windows::Win32::UI::Input::KeyboardAndMouse::TME_LEAVE | windows::Win32::UI::Input::KeyboardAndMouse::TME_NONCLIENT,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                let _ = windows::Win32::UI::Input::KeyboardAndMouse::TrackMouseEvent(&mut tme);
+                if btn.is_some() {
+                    LRESULT(0)
+                } else {
+                    DefWindowProcW(hwnd, msg, wp, lp)
+                }
+            }
+            WM_NCMOUSELEAVE => {
+                with_shell(|sh| {
+                    sh.caption.hover = None;
+                    sh.caption.pressed = None;
+                    sh.caption_visuals();
+                });
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+            WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK if matches!(wp.0 as u32, HTMINBUTTON | HTMAXBUTTON | HTCLOSE) => {
+                with_shell(|sh| {
+                    sh.caption.pressed = Some(wp.0 as u32);
+                    sh.caption_visuals();
+                });
+                LRESULT(0)
+            }
+            WM_NCLBUTTONUP if matches!(wp.0 as u32, HTMINBUTTON | HTMAXBUTTON | HTCLOSE) => {
+                let hit = wp.0 as u32;
+                let pressed = with_shell(|sh| {
+                    let p = sh.caption.pressed.take();
+                    sh.caption_visuals();
+                    p
+                })
+                .flatten();
+                if pressed == Some(hit) {
+                    let cmd = match hit {
+                        HTMINBUTTON => SC_MINIMIZE,
+                        HTMAXBUTTON if window::is_maximized(hwnd) => SC_RESTORE,
+                        HTMAXBUTTON => SC_MAXIMIZE,
+                        _ => SC_CLOSE,
+                    };
+                    let _ = PostMessageW(Some(hwnd), WM_SYSCOMMAND, WPARAM(cmd as usize), LPARAM(0));
+                }
+                LRESULT(0)
+            }
+            WM_SETTINGCHANGE => {
+                let area = if lp.0 != 0 { windows::core::PCWSTR(lp.0 as *const u16).to_string().unwrap_or_default() } else { String::new() };
+                if area == "ImmersiveColorSet" || wp.0 as u32 == SPI_SETHIGHCONTRAST.0 {
+                    with_shell(|sh| sh.apply_theme());
+                    with_shell(|sh| sh.render());
+                }
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+            WM_SYSCOLORCHANGE | WM_THEMECHANGED => {
+                with_shell(|sh| sh.apply_theme());
+                with_shell(|sh| sh.render());
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+            WM_APP_EVENTS => {
+                drain_events();
+                LRESULT(0)
+            }
+            WM_APP_DATA => {
+                with_shell(|sh| sh.on_data());
+                drain_events();
+                LRESULT(0)
+            }
+            WM_APP_ICONS => {
+                with_shell(|sh| {
+                    if sh.icons.pump(&sh.gfx) {
+                        sh.invalidate_all();
+                    }
+                });
+                drain_events();
+                LRESULT(0)
+            }
+            WM_TM_ACTIVATE => {
+                if IsIconic(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                }
+                let _ = SetForegroundWindow(hwnd);
+                if let Some(p) = PageId::NAV.get(wp.0) {
+                    let p = *p;
+                    with_shell(|sh| {
+                        let _ = select_nav_item(&sh.root, &sh.nav, p);
+                    });
+                }
+                LRESULT(WM_TM_ACTIVATE as isize)
+            }
+            WM_TIMER if wp.0 == 1 => {
+                let _ = KillTimer(Some(hwnd), 1);
+                log!("exit-after reached");
+                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                LRESULT(0)
+            }
+            WM_CLOSE => {
+                with_shell(|sh| sh.save_settings());
+                let _ = DestroyWindow(hwnd);
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                PostQuitMessage(0);
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wp, lp),
+        }
+    }
+}
+
+#[allow(dead_code)]
+fn unused(_: &XGrid) {}

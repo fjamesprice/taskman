@@ -1,0 +1,46 @@
+<!-- UsersPage: command bar glyphs and string keys from UsersPage.xbf (re/xbf/*-UsersPage.txt). -->
+<Grid xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+      xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+      x:Name="UsersPage">
+  <Grid.Resources>
+    <x:String x:Key="AppBarButtonHasFlyoutChevronVisibility">Visible</x:String>
+    <x:String x:Key="AppBarButtonFlyoutGlyph">&#xE972;</x:String>
+  </Grid.Resources>
+  <Grid.RowDefinitions>
+    <RowDefinition Height="Auto" />
+    <RowDefinition Height="*" />
+  </Grid.RowDefinitions>
+  <Grid Style="{StaticResource PageCommandBarFrameStyle}">
+    <Grid.ColumnDefinitions>
+      <ColumnDefinition Width="Auto" />
+      <ColumnDefinition Width="*" />
+    </Grid.ColumnDefinitions>
+    <TextBlock x:Name="UsersPage_CommandBarTitle" Text="@{UsersPage_TitleString/Text}" Style="{StaticResource PageCommandBarTitleStyle}" />
+    <CommandBar x:Name="CommandBar" Grid.Column="1" Style="{StaticResource PageCommandBarCommandsStyle}">
+      <AppBarButton x:Name="TaskManager_RunNewTaskButton" Label="@{TaskManager_RunNewTaskButton/Label}" AccessKey="@{TaskManager_RunNewTaskButton/AccessKey}"
+                    ToolTipService.ToolTip="@{TaskManager_RunNewTaskButton/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip}">
+        <AppBarButton.Icon><FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xEFDA;" /></AppBarButton.Icon>
+      </AppBarButton>
+      <AppBarSeparator />
+      <AppBarButton x:Name="UsersPage_DisconnectUserButton" Label="@{UsersPage_DisconnectUserButton/Label}" AccessKey="@{UsersPage_DisconnectUserButton/AccessKey}" IsEnabled="False"
+                    ToolTipService.ToolTip="@{UsersPage_DisconnectUserButton/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip}">
+        <AppBarButton.Icon><FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xF69B;" /></AppBarButton.Icon>
+      </AppBarButton>
+      <AppBarButton x:Name="UsersPage_ManageUserAccountsButton" Label="@{UsersPage_ManageUserAccountsButton/Label}" AccessKey="@{UsersPage_ManageUserAccountsButton/AccessKey}"
+                    ToolTipService.ToolTip="@{UsersPage_ManageUserAccountsButton/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip}">
+        <AppBarButton.Icon><FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE716;" /></AppBarButton.Icon>
+      </AppBarButton>
+      <AppBarButton x:Name="TaskManager_OpenFileLocationButton" Label="@{TaskManager_OpenFileLocationButton/Label}" AccessKey="@{TaskManager_OpenFileLocationButton/AccessKey}" IsEnabled="False"
+                    ToolTipService.ToolTip="@{TaskManager_OpenFileLocationButton/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip}">
+        <AppBarButton.Icon><FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xED25;" /></AppBarButton.Icon>
+      </AppBarButton>
+      <AppBarButton x:Name="TaskManager_SearchOnlineButton" Label="@{TaskManager_SearchOnlineButton/Label}" AccessKey="@{TaskManager_SearchOnlineButton/AccessKey}" IsEnabled="False"
+                    ToolTipService.ToolTip="@{TaskManager_SearchOnlineButton/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip}">
+        <AppBarButton.Icon><FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xF78B;" /></AppBarButton.Icon>
+      </AppBarButton>
+    </CommandBar>
+  </Grid>
+  <Grid x:Name="ContentArea" Grid.Row="1">
+    <Grid x:Name="GridHost" />
+  </Grid>
+</Grid>

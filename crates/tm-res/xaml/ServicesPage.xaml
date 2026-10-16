@@ -1,0 +1,54 @@
+<!-- ServicesPage: command bar glyphs and string keys from ServicesPage.xbf (re/xbf/*-ServicesPage.txt). -->
+<Grid xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+      xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+      x:Name="ServicesPage">
+  <Grid.Resources>
+    <x:String x:Key="AppBarButtonHasFlyoutChevronVisibility">Visible</x:String>
+    <x:String x:Key="AppBarButtonFlyoutGlyph">&#xE972;</x:String>
+  </Grid.Resources>
+  <Grid.RowDefinitions>
+    <RowDefinition Height="Auto" />
+    <RowDefinition Height="*" />
+  </Grid.RowDefinitions>
+  <Grid Style="{StaticResource PageCommandBarFrameStyle}">
+    <Grid.ColumnDefinitions>
+      <ColumnDefinition Width="Auto" />
+      <ColumnDefinition Width="*" />
+    </Grid.ColumnDefinitions>
+    <TextBlock x:Name="ServicesPage_CommandBarTitle" Text="@{ServicesPage_TitleString/Text}" Style="{StaticResource PageCommandBarTitleStyle}" />
+    <CommandBar x:Name="CommandBar" Grid.Column="1" Style="{StaticResource PageCommandBarCommandsStyle}">
+      <AppBarButton x:Name="TaskManager_RunNewTaskButton" Label="@{TaskManager_RunNewTaskButton/Label}" AccessKey="@{TaskManager_RunNewTaskButton/AccessKey}"
+                    ToolTipService.ToolTip="@{TaskManager_RunNewTaskButton/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip}">
+        <AppBarButton.Icon><FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xEFDA;" /></AppBarButton.Icon>
+      </AppBarButton>
+      <AppBarSeparator />
+      <AppBarButton x:Name="ServicesPage_StartButton" Label="@{ServicesPage_StartButton/Label}" AccessKey="@{ServicesPage_StartButton/AccessKey}" IsEnabled="False"
+                    ToolTipService.ToolTip="@{ServicesPage_StartButton/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip}">
+        <AppBarButton.Icon><FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE768;" /></AppBarButton.Icon>
+      </AppBarButton>
+      <AppBarButton x:Name="ServicesPage_StopButton" Label="@{ServicesPage_StopButton/Label}" AccessKey="@{ServicesPage_StopButton/AccessKey}" IsEnabled="False"
+                    ToolTipService.ToolTip="@{ServicesPage_StopButton/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip}">
+        <AppBarButton.Icon><FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE71A;" /></AppBarButton.Icon>
+      </AppBarButton>
+      <AppBarButton x:Name="ServicesPage_RestartButton" Label="@{ServicesPage_RestartButton/Label}" AccessKey="@{ServicesPage_RestartButton/AccessKey}" IsEnabled="False"
+                    ToolTipService.ToolTip="@{ServicesPage_RestartButton/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip}">
+        <AppBarButton.Icon><FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE777;" /></AppBarButton.Icon>
+      </AppBarButton>
+      <AppBarButton x:Name="ServicesPage_OpenServicesAppButton" Label="@{ServicesPage_OpenServicesAppButton/Label}" AccessKey="@{ServicesPage_OpenServicesAppButton/AccessKey}"
+                    ToolTipService.ToolTip="@{ServicesPage_OpenServicesAppButton/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip}">
+        <AppBarButton.Icon><FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE7C5;" /></AppBarButton.Icon>
+      </AppBarButton>
+      <AppBarButton x:Name="ServicesPage_SeeDetailsButton" Label="@{ServicesPage_SeeDetailsButton/Label}" AccessKey="@{ServicesPage_SeeDetailsButton/AccessKey}" IsEnabled="False"
+                    ToolTipService.ToolTip="@{ServicesPage_SeeDetailsButton/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip}">
+        <AppBarButton.Icon><FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE8FD;" /></AppBarButton.Icon>
+      </AppBarButton>
+      <AppBarButton x:Name="TaskManager_SearchOnlineButton" Label="@{TaskManager_SearchOnlineButton/Label}" AccessKey="@{TaskManager_SearchOnlineButton/AccessKey}" IsEnabled="False"
+                    ToolTipService.ToolTip="@{TaskManager_SearchOnlineButton/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip}">
+        <AppBarButton.Icon><FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xF78B;" /></AppBarButton.Icon>
+      </AppBarButton>
+    </CommandBar>
+  </Grid>
+  <Grid x:Name="ContentArea" Grid.Row="1">
+    <Grid x:Name="GridHost" />
+  </Grid>
+</Grid>

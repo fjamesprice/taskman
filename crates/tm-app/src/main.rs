@@ -1,0 +1,97 @@
+//! taskman.exe: command line (taskmgr-exe.md section 7), single instance, then the shell.
+#![windows_subsystem = "windows"]
+
+mod args;
+
+use std::path::PathBuf;
+use tm_shell::{PageId, WM_TM_ACTIVATE};
+use windows::core::{w, HSTRING};
+use windows::Win32::Foundation::*;
+use windows::Win32::System::Threading::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+/// The clone's own instance mutex. The original uses `Local\TM.750ce7b0-...`; a different
+/// GUID keeps the two from activating each other.
+const MUTEX: &str = r"Local\Taskman.5b1e7c2a-93d4-4f0e-b8a6-2c71d9e04f53";
+
+fn main() {
+    let exe = std::env::current_exe().unwrap_or_default();
+    let a = match args::parse(std::env::args().skip(1)) {
+        Ok(a) => a,
+        Err(msg) => {
+            unsafe {
+                MessageBoxW(None, &HSTRING::from(msg), &HSTRING::from(tm_res::mui(32420)), MB_OK | MB_ICONERROR);
+            }
+            std::process::exit(1);
+        }
+    };
+    tm_shell::log::init(&a.log.clone().unwrap_or_else(|| exe.with_file_name("taskman.log")));
+    tm_shell::log!("taskman {} args {:?}", env!("CARGO_PKG_VERSION"), std::env::args().skip(1).collect::<Vec<_>>());
+
+    // Run as administrator: the old instance exits right after launching this one; wait for
+    // it so the single-instance check below doesn't hand the activation back to it.
+    if let Some(pid) = a.relaunch_from {
+        unsafe {
+            if let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+                let _ = WaitForSingleObject(h, 10_000);
+                let _ = CloseHandle(h);
+            }
+        }
+    }
+
+    let _mutex = match single_instance(a.start_page) {
+        Some(m) => m,
+        None => {
+            tm_shell::log!("another instance took over");
+            std::process::exit(0);
+        }
+    };
+
+    let settings_path = a.settings.clone().or_else(tm_settings::Settings::clone_path).unwrap_or_else(|| PathBuf::from("settings.json"));
+    let cfg = tm_shell::Config {
+        settings_path,
+        start_page: a.start_page,
+        always_on_top: a.always_on_top,
+        exit_after: a.exit_after,
+        self_pid: std::process::id(),
+        show_cmd: SW_SHOWDEFAULT,
+    };
+    let code = match tm_shell::run(cfg) {
+        Ok(c) => c,
+        Err(e) => {
+            tm_shell::log!("FAILED: {e:?} (0x{:08X}) {}", e.code().0, e.message());
+            tm_shell::log::flush();
+            1
+        }
+    };
+    tm_shell::log!("exit {code}");
+    tm_shell::log::flush();
+    // Skip XAML teardown ordering issues at process exit.
+    std::process::exit(code);
+}
+
+/// `SingleInstance::CheckForOtherInstance`: if the mutex already exists, activate the running
+/// window with 0x4D3 (wParam = page to show) and exit when it answers 0x4D3.
+fn single_instance(page: Option<PageId>) -> Option<HANDLE> {
+    unsafe {
+        let m = CreateMutexW(None, false, &HSTRING::from(MUTEX)).ok()?;
+        if GetLastError() != ERROR_ALREADY_EXISTS {
+            return Some(m);
+        }
+        let other = FindWindowW(tm_shell::window::CLASS_NAME, None).ok();
+        if let Some(h) = other {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(h, Some(&mut pid));
+            let _ = AllowSetForegroundWindow(pid);
+            let wp = page.map(|p| p.index() as usize).unwrap_or(usize::MAX);
+            let mut res = 0usize;
+            let r = SendMessageTimeoutW(h, WM_TM_ACTIVATE, WPARAM(wp), LPARAM(0), SMTO_ABORTIFHUNG, 10_000, Some(&mut res));
+            if r.0 != 0 && res == WM_TM_ACTIVATE as usize {
+                return None;
+            }
+        }
+        // No answer: run anyway (the other instance is starting up or hung).
+        let _ = w!("");
+        Some(m)
+    }
+}

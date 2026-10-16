@@ -1,0 +1,291 @@
+//! The top-level Win32 window: custom title bar (client area extended over the caption,
+//! DWM-drawn caption buttons), Mica, dark-mode attributes, DPI-aware default size, and the
+//! hit-testing that lets the XAML island pass title-bar drags through to the frame.
+//!
+//! Observed in the original (`InitInstance` 0x1400c1fc8): class `TaskManagerWindow`, style
+//! WS_OVERLAPPEDWINDOW, title string 32420, `DWMWA_CAPTION_COLOR = DWMWA_COLOR_NONE` in the
+//! XAML UI, and in dark mode `SetWindowTheme(L"DarkMode_Explorer")` plus
+//! `DWMWA_USE_IMMERSIVE_DARK_MODE = 1`. Default size (`PersistentSettings::SetDefaultSizes`
+//! 0x1400b9610): 780 x 590 DIPs scaled by the DPI, at CW_USEDEFAULT. The original puts
+//! "glass" child windows over the caption for hit-testing (`CreateGlassWindows`,
+//! `FilterControlGlassWindow`); the clone subclasses the island's windows instead.
+
+use std::cell::Cell;
+use windows::core::{w, Result, PCWSTR};
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Dwm::*;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::UI::Controls::MARGINS;
+use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow, GetSystemMetricsForDpi};
+use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+pub const CLASS_NAME: PCWSTR = w!("TaskmanWindow");
+
+/// Title bar height in DIPs (observed: content starts at y = 52 at 100 %).
+pub const TITLE_BAR_DIP: f32 = 52.0;
+
+thread_local! {
+    /// Filter box rectangle in parent client pixels; title-bar hits outside it are drag area.
+    static FILTER_RECT: Cell<RECT> = const { Cell::new(RECT { left: 0, top: 0, right: 0, bottom: 0 }) };
+    static MAIN: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
+}
+
+pub fn set_filter_rect(r: RECT) {
+    FILTER_RECT.with(|c| c.set(r));
+}
+
+pub fn scale_for(hwnd: HWND) -> f32 {
+    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    if dpi == 0 {
+        1.0
+    } else {
+        dpi as f32 / 96.0
+    }
+}
+
+pub fn register_class(wndproc: WNDPROC) -> Result<()> {
+    unsafe {
+        let hinst = windows::Win32::System::LibraryLoader::GetModuleHandleW(None)?;
+        let icon = app_icon(32);
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: wndproc,
+            hInstance: hinst.into(),
+            lpszClassName: CLASS_NAME,
+            hCursor: LoadCursorW(None, IDC_ARROW)?,
+            // Black, as the original's XAML UI uses (GetStockObject(BLACK_BRUSH)); with the frame
+            // extended it is the "glass" color that lets Mica show.
+            hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
+            hIcon: icon,
+            hIconSm: app_icon(16),
+            ..Default::default()
+        };
+        if RegisterClassExW(&wc) == 0 {
+            return Err(windows::core::Error::from_thread());
+        }
+    }
+    Ok(())
+}
+
+/// The Task Manager icon, loaded from the system's Taskmgr.exe (its resources are not
+/// redistributed; see PLAN.md "Microsoft's assets").
+pub fn app_icon(size: i32) -> HICON {
+    unsafe {
+        let path: Vec<u16> = format!(r"{}\System32\Taskmgr.exe", std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into())).encode_utf16().collect();
+        let mut icon = HICON::default();
+        let n = PrivateExtractIconsW(
+            &{
+                let mut buf = [0u16; 260];
+                for (i, c) in path.iter().take(259).enumerate() {
+                    buf[i] = *c;
+                }
+                buf
+            },
+            0,
+            size,
+            size,
+            Some(std::slice::from_mut(&mut icon)),
+            None,
+            0,
+        );
+        if n == 0 || icon.is_invalid() {
+            LoadIconW(None, IDI_APPLICATION).unwrap_or_default()
+        } else {
+            icon
+        }
+    }
+}
+
+pub struct Placement {
+    /// Saved window rectangle (FullPosition), screen coordinates.
+    pub rect: Option<RECT>,
+    pub topmost: bool,
+}
+
+pub fn create(p: &Placement, title: &str) -> Result<HWND> {
+    unsafe {
+        let hinst = windows::Win32::System::LibraryLoader::GetModuleHandleW(None)?;
+        let (x, y, w, h) = match p.rect.filter(|r| on_screen(r)) {
+            Some(r) => (r.left, r.top, r.right - r.left, r.bottom - r.top),
+            None => {
+                let dpi = GetDpiForSystem() as i32;
+                (CW_USEDEFAULT, CW_USEDEFAULT, 780 * dpi / 96, 590 * dpi / 96)
+            }
+        };
+        let ex = if p.topmost { WS_EX_TOPMOST } else { WINDOW_EX_STYLE(0) };
+        let hwnd = CreateWindowExW(
+            ex,
+            CLASS_NAME,
+            &windows::core::HSTRING::from(title),
+            WS_OVERLAPPEDWINDOW,
+            x,
+            y,
+            w,
+            h,
+            None,
+            None,
+            Some(hinst.into()),
+            None,
+        )?;
+        MAIN.with(|c| c.set(hwnd));
+        let none: u32 = 0xFFFF_FFFE; // DWMWA_COLOR_NONE
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, &none as *const _ as *const _, 4);
+        // No system backdrop: the original sets none and paints the solid base fill.
+        let m = MARGINS { cxLeftWidth: 0, cxRightWidth: 0, cyTopHeight: 1, cyBottomHeight: 0 };
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &m);
+        // Recompute the frame now that WM_NCCALCSIZE removes the caption.
+        let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        Ok(hwnd)
+    }
+}
+
+/// `EnsureWindowIsOnScreen`: a saved rectangle that no longer intersects a monitor is dropped.
+fn on_screen(r: &RECT) -> bool {
+    unsafe { !MonitorFromRect(r, MONITOR_DEFAULTTONULL).is_invalid() }
+}
+
+pub fn set_dark(hwnd: HWND, dark: bool) {
+    unsafe {
+        let v: i32 = dark as i32;
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &v as *const _ as *const _, 4);
+        let _ = windows::Win32::UI::Controls::SetWindowTheme(hwnd, if dark { w!("DarkMode_Explorer") } else { PCWSTR::null() }, PCWSTR::null());
+    }
+}
+
+fn frame_thickness(hwnd: HWND) -> i32 {
+    unsafe {
+        let dpi = GetDpiForWindow(hwnd);
+        GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi)
+    }
+}
+
+pub fn is_maximized(hwnd: HWND) -> bool {
+    unsafe { IsZoomed(hwnd).as_bool() }
+}
+
+/// WM_NCCALCSIZE: keep the standard left/right/bottom frame, remove the caption and top
+/// border so the client area (and the island) reaches the top edge.
+pub unsafe fn nc_calc_size(hwnd: HWND, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        if wp.0 == 0 {
+            return DefWindowProcW(hwnd, WM_NCCALCSIZE, wp, lp);
+        }
+        let params = &mut *(lp.0 as *mut NCCALCSIZE_PARAMS);
+        let top = params.rgrc[0].top;
+        let r = DefWindowProcW(hwnd, WM_NCCALCSIZE, wp, lp);
+        params.rgrc[0].top = top;
+        if is_maximized(hwnd) {
+            params.rgrc[0].top += frame_thickness(hwnd);
+        }
+        r
+    }
+}
+
+/// Caption buttons drawn in XAML (Shell.xaml `CaptionButtons`): 46 x 30 DIPs each at the
+/// top right (observed glyph centres 45-46 px apart, ending 1-2 px from the frame edge).
+pub const CAPTION_W_DIP: f32 = 46.0;
+pub const CAPTION_H_DIP: f32 = 30.0;
+
+/// HTMINBUTTON, HTMAXBUTTON or HTCLOSE for a point in client pixels.
+pub fn caption_hit(hwnd: HWND, pt: POINT) -> Option<u32> {
+    let s = scale_for(hwnd);
+    let mut rc = RECT::default();
+    unsafe {
+        let _ = GetClientRect(hwnd, &mut rc);
+    }
+    if pt.y < 0 || (pt.y as f32) >= CAPTION_H_DIP * s {
+        return None;
+    }
+    let from_right = (rc.right - pt.x) as f32 / (CAPTION_W_DIP * s);
+    match from_right {
+        f if (0.0..1.0).contains(&f) => Some(HTCLOSE),
+        f if (1.0..2.0).contains(&f) => Some(HTMAXBUTTON),
+        f if (2.0..3.0).contains(&f) => Some(HTMINBUTTON),
+        _ => None,
+    }
+}
+
+/// WM_NCHITTEST for the frame: the standard side borders, then the top resize band, the
+/// caption buttons and the title bar.
+pub unsafe fn nc_hit_test(hwnd: HWND, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        let dfl = DefWindowProcW(hwnd, WM_NCHITTEST, wp, lp);
+        if dfl.0 as u32 != HTCLIENT {
+            return dfl;
+        }
+        let mut pt = POINT { x: (lp.0 & 0xffff) as i16 as i32, y: ((lp.0 >> 16) & 0xffff) as i16 as i32 };
+        let _ = ScreenToClient(hwnd, &mut pt);
+        let scale = scale_for(hwnd);
+        let border = frame_thickness(hwnd);
+        if !is_maximized(hwnd) && pt.y < border {
+            let mut rc = RECT::default();
+            let _ = GetClientRect(hwnd, &mut rc);
+            return LRESULT(if pt.x < border * 2 {
+                HTTOPLEFT
+            } else if pt.x > rc.right - border * 2 {
+                HTTOPRIGHT
+            } else {
+                HTTOP
+            } as isize);
+        }
+        if let Some(h) = caption_hit(hwnd, pt) {
+            return LRESULT(h as isize);
+        }
+        if (pt.y as f32) < TITLE_BAR_DIP * scale {
+            return LRESULT(HTCAPTION as isize);
+        }
+        LRESULT(HTCLIENT as isize)
+    }
+}
+
+/// Subclasses every window of the island so title-bar hits outside the filter box return
+/// HTTRANSPARENT and reach the frame (drag, caption buttons, snap layouts, system menu).
+pub fn subclass_island(island: HWND) {
+    unsafe {
+        let _ = SetWindowSubclass(island, Some(island_proc), 1, 0);
+        let _ = EnumChildWindows(Some(island), Some(enum_child), LPARAM(0));
+    }
+}
+
+unsafe extern "system" fn enum_child(h: HWND, _: LPARAM) -> windows_core::BOOL {
+    unsafe {
+        let _ = SetWindowSubclass(h, Some(island_proc), 1, 0);
+    }
+    windows_core::BOOL(1)
+}
+
+unsafe extern "system" fn island_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _id: usize, _data: usize) -> LRESULT {
+    unsafe {
+        if msg == WM_NCHITTEST {
+            let main = MAIN.with(|c| c.get());
+            if !main.is_invalid() {
+                let mut pt = POINT { x: (lp.0 & 0xffff) as i16 as i32, y: ((lp.0 >> 16) & 0xffff) as i16 as i32 };
+                let _ = ScreenToClient(main, &mut pt);
+                let scale = scale_for(main);
+                let in_title = (pt.y as f32) < TITLE_BAR_DIP * scale;
+                let fr = FILTER_RECT.with(|c| c.get());
+                let in_filter = pt.x >= fr.left && pt.x < fr.right && pt.y >= fr.top && pt.y < fr.bottom;
+                // The top resize band takes precedence over the filter box too.
+                let border = frame_thickness(main);
+                let in_border = !is_maximized(main) && pt.y < border;
+                if in_border || (in_title && !in_filter) {
+                    return LRESULT(HTTRANSPARENT as isize);
+                }
+            }
+        }
+        DefSubclassProc(hwnd, msg, wp, lp)
+    }
+}
+
+/// The restored window rectangle when the window is neither minimized nor maximized.
+pub fn normal_rect(hwnd: HWND) -> Option<RECT> {
+    unsafe {
+        if IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool() {
+            return None;
+        }
+        let mut r = RECT::default();
+        GetWindowRect(hwnd, &mut r).ok()?;
+        Some(r)
+    }
+}

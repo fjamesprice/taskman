@@ -28,6 +28,9 @@ pub struct Options {
     /// Refresh priority, GDI/USER objects and power throttling every sample.
     pub dynamic_info: bool,
     pub gpu: bool,
+    /// Open the GPU query at the second sample instead of in `new` (the UI uses this so the
+    /// first snapshot arrives ~140 ms sooner; GPU values then start one sample later).
+    pub defer_gpu: bool,
     pub windows: bool,
     pub network: bool,
     pub disks: bool,
@@ -35,7 +38,7 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Options { static_info: true, dynamic_info: true, gpu: true, windows: true, network: true, disks: true }
+        Options { static_info: true, dynamic_info: true, gpu: true, defer_gpu: false, windows: true, network: true, disks: true }
     }
 }
 
@@ -86,6 +89,7 @@ pub struct Collector {
     adapters: AdapterCollector,
     srum: Option<SrumThread>,
     gpu: Option<GpuCollector>,
+    gpu_pending: bool,
     times_buf: Vec<ProcTimes>,
     /// (service name -> pid) at the previous sample; None before the first sample.
     service_pids: Option<HashMap<String, u32>>,
@@ -142,6 +146,42 @@ fn thread_cpu_100ns() -> i64 {
     f(k) + f(u)
 }
 
+/// Opens and queries new processes on up to 8 threads (each with COM initialized, as the app
+/// name lookups need it). Small batches stay on the calling thread.
+fn query_static_parallel(keys: &[(u32, i64)]) -> HashMap<(u32, i64), (Option<procinfo::ProcHandle>, StaticInfo)> {
+    let one = |&(pid, ct): &(u32, i64)| {
+        let handle = if pid > 4 { procinfo::open_process(pid) } else { None };
+        let info = procinfo::query_static(handle.as_ref());
+        ((pid, ct), (handle, info))
+    };
+    if keys.len() < 16 {
+        return keys.iter().map(one).collect();
+    }
+    let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(2, 8);
+    // Work-stealing over a shared index: a few packaged apps cost far more than the rest.
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                s.spawn(|| {
+                    unsafe {
+                        let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+                    }
+                    let mut r = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(k) = keys.get(i) else { break };
+                        r.push(one(k));
+                    }
+                    unsafe { windows::Win32::System::Com::CoUninitialize() };
+                    r
+                })
+            })
+            .collect();
+        handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+    })
+}
+
 impl Collector {
     pub fn new(features: Features, opts: Options) -> Self {
         unsafe {
@@ -153,6 +193,13 @@ impl Collector {
             enable_debug_privilege();
         }
         let boot_time = kuser::system_time() - unsafe { windows::Win32::System::SystemInformation::GetTickCount64() } as i64 * 10_000;
+        let pcw = ProcessorPcw::new();
+        let memory = MemoryCollector::new();
+        let disks = if opts.disks { Some(DiskCollector::new()) } else { None };
+        let srum = if opts.network { Some(SrumThread::start(is_admin)) } else { None };
+        // The GPU collector (PDH "GPU Engine" query, ~140 ms to open) is created at the start of
+        // the second sample, so the first snapshot, which the UI waits for, doesn't pay for it.
+        let gpu = if opts.gpu && !opts.defer_gpu { GpuCollector::new() } else { None };
         Collector {
             features,
             opts,
@@ -160,7 +207,7 @@ impl Collector {
             is_admin,
             seq: 0,
             spi: ProcessBuffer::new(),
-            pcw: ProcessorPcw::new(),
+            pcw,
             procs: HashMap::with_capacity(512),
             prev_start: 0,
             prev_t0: 0,
@@ -172,11 +219,12 @@ impl Collector {
             sys_net_bps: 0.0,
             sppi_buf: Vec::new(),
             sys_prev: None,
-            memory: MemoryCollector::new(),
-            disks: if opts.disks { Some(DiskCollector::new()) } else { None },
+            memory,
+            disks,
             adapters: AdapterCollector::new(),
-            srum: if opts.network { Some(SrumThread::start(is_admin)) } else { None },
-            gpu: if opts.gpu { GpuCollector::new() } else { None },
+            srum,
+            gpu,
+            gpu_pending: opts.gpu && opts.defer_gpu,
             times_buf: Vec::new(),
             service_pids: None,
             services_started: Default::default(),
@@ -260,6 +308,19 @@ impl Collector {
         let mut out: Vec<Process> = Vec::with_capacity(self.procs.len() + 2);
         let (mut thread_count, mut handle_count) = (0u32, 0u32);
         let opts = self.opts;
+        // Static info (open the process, image path, version resource, package, token) is the
+        // slow part of a sample for new processes: ~0.8 ms each, ~330 ms for the first sample.
+        // Query the new ones on worker threads first; the merge below then only inserts.
+        let mut fresh: HashMap<(u32, i64), (Option<procinfo::ProcHandle>, StaticInfo)> = HashMap::new();
+        if opts.static_info {
+            let new: Vec<(u32, i64)> = self
+                .spi
+                .iter()
+                .map(|e| (e.pid(), e.spi.create_time))
+                .filter(|k| k.0 < 0xFFFF_FFFE && !self.procs.contains_key(k))
+                .collect();
+            fresh = query_static_parallel(&new);
+        }
         for e in self.spi.iter() {
             let spi = e.spi;
             let pid = e.pid();
@@ -269,8 +330,7 @@ impl Collector {
             let key = (pid, spi.create_time);
             let time = spi.kernel_time + spi.user_time;
             let st = self.procs.entry(key).or_insert_with(|| {
-                let handle = if opts.static_info && pid > 4 { procinfo::open_process(pid) } else { None };
-                let info = if opts.static_info { procinfo::query_static(handle.as_ref()) } else { StaticInfo::default() };
+                let (handle, info) = fresh.remove(&key).unwrap_or_default();
                 ProcState {
                     seen: 0,
                     prev_time: None,
@@ -478,6 +538,10 @@ impl Collector {
 
         phase("disks");
         // GPU
+        if self.gpu_pending && seq > 1 {
+            self.gpu_pending = false;
+            self.gpu = GpuCollector::new();
+        }
         let gpu = if let Some(g) = self.gpu.as_mut() {
             let (per_pid, sys) = g.sample();
             for p in out.iter_mut() {

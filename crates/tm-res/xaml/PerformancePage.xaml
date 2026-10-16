@@ -1,0 +1,38 @@
+<!-- PerformancePage: command bar glyphs and string keys from PerformancePage.xbf (re/xbf/*-PerformancePage.txt). -->
+<Grid xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+      xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+      x:Name="PerformancePage">
+  <Grid.Resources>
+    <x:String x:Key="AppBarButtonHasFlyoutChevronVisibility">Visible</x:String>
+    <x:String x:Key="AppBarButtonFlyoutGlyph">&#xE972;</x:String>
+  </Grid.Resources>
+  <Grid.RowDefinitions>
+    <RowDefinition Height="Auto" />
+    <RowDefinition Height="*" />
+  </Grid.RowDefinitions>
+  <Grid Style="{StaticResource PageCommandBarFrameStyle}">
+    <Grid.ColumnDefinitions>
+      <ColumnDefinition Width="Auto" />
+      <ColumnDefinition Width="*" />
+    </Grid.ColumnDefinitions>
+    <TextBlock x:Name="PerformancePage_CommandBarTitle" Text="@{PerformancePage_TitleString/Text}" Style="{StaticResource PageCommandBarTitleStyle}" />
+    <CommandBar x:Name="CommandBar" Grid.Column="1" Style="{StaticResource PageCommandBarCommandsStyle}">
+      <AppBarButton x:Name="TaskManager_RunNewTaskButton" Label="@{TaskManager_RunNewTaskButton/Label}" AccessKey="@{TaskManager_RunNewTaskButton/AccessKey}"
+                    ToolTipService.ToolTip="@{TaskManager_RunNewTaskButton/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip}">
+        <AppBarButton.Icon><FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xEFDA;" /></AppBarButton.Icon>
+      </AppBarButton>
+      <AppBarSeparator />
+      <AppBarButton x:Name="PerformancePage_CopyReportButton" Label="@{PerformancePage_CopyReportButton/Label}" AccessKey="@{PerformancePage_CopyReportButton/AccessKey}"
+                    ToolTipService.ToolTip="@{PerformancePage_CopyReportButton/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip}">
+        <AppBarButton.Icon><FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE8C8;" /></AppBarButton.Icon>
+      </AppBarButton>
+      <AppBarButton x:Name="PerformancePage_LaunchResourceMonitorButton" Label="@{PerformancePage_LaunchResourceMonitorButton/Label}" AccessKey="@{PerformancePage_LaunchResourceMonitorButton/AccessKey}"
+                    ToolTipService.ToolTip="@{PerformancePage_LaunchResourceMonitorButton/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip}">
+        <AppBarButton.Icon><FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xEC48;" /></AppBarButton.Icon>
+      </AppBarButton>
+    </CommandBar>
+  </Grid>
+  <Grid x:Name="ContentArea" Grid.Row="1">
+    <Grid x:Name="GridHost" />
+  </Grid>
+</Grid>

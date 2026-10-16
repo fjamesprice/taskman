@@ -1,0 +1,8 @@
+[package]
+name = "tm-res"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "UI strings (XAML resources and Taskmgr.exe.mui, en-US) and the XAML sources of the shell and pages"
+
+[dependencies]

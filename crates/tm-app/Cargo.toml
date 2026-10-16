@@ -1,0 +1,25 @@
+[package]
+name = "tm-app"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "taskman.exe: entry point, command line, single instance"
+build = "build.rs"
+
+[[bin]]
+name = "taskman"
+path = "src/main.rs"
+
+[dependencies]
+tm-shell = { path = "../tm-shell" }
+tm-settings = { path = "../tm-settings" }
+tm-res = { path = "../tm-res" }
+
+[dependencies.windows]
+workspace = true
+features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+]

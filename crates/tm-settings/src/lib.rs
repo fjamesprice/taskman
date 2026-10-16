@@ -73,6 +73,30 @@ pub enum Error {
     Json(serde_json::Error),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+/// Key names from Taskmgr.exe's settings key table (UTF-16 strings next to `ListSettings`).
+pub mod keys {
+    pub const IS_NAVIGATION_MENU_OPENED: &str = "IsNavigationMenuOpened";
+    pub const DEFAULT_START_PAGE: &str = "DefaultStartPage";
+    pub const ALWAYS_ON_TOP: &str = "AlwaysOnTop";
+    pub const MINIMIZE_ON_USE: &str = "MinimizeOnUse";
+    pub const HIDE_WHEN_MIN: &str = "HideWhenMin";
+    pub const SHOW_FULL_ACCOUNT_NAME: &str = "ShowFullAccountName";
+    pub const APP_HISTORY_SHOW_ALL: &str = "AppHistoryShowAllProcesses";
+    pub const SHOW_ECO_MODE_DIALOG: &str = "ShowEcoModeDialog";
+    pub const GROUPING_ON: &str = "GroupingOn";
+    /// Not seen in a settings.json yet; the string sits in the binary next to the theme
+    /// enum (inferred key, 0 system / 1 light / 2 dark).
+    pub const APP_THEME: &str = "AppTheme";
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Settings {
     /// The whole document; typed accessors read from it.
@@ -114,6 +138,51 @@ impl Settings {
 
     pub fn set_refresh_rate(&mut self, r: RefreshRate) {
         self.doc.insert("RefreshRate".into(), Value::from(r.to_json()));
+    }
+
+    /// Writes the file (creating its folder), through a temporary file so a crash mid-write
+    /// can't leave a truncated settings.json.
+    pub fn save(&self, path: &Path) -> Result<(), Error> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(Error::Io)?;
+        }
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, self.to_bytes()).map_err(Error::Io)?;
+        std::fs::rename(&tmp, path).map_err(Error::Io)
+    }
+
+    pub fn get_bool(&self, key: &str) -> Option<bool> {
+        self.doc.get(key).and_then(Value::as_bool)
+    }
+
+    pub fn set_bool(&mut self, key: &str, v: bool) {
+        self.doc.insert(key.into(), Value::from(v));
+    }
+
+    pub fn get_u64(&self, key: &str) -> Option<u64> {
+        self.doc.get(key).and_then(Value::as_u64)
+    }
+
+    pub fn set_u64(&mut self, key: &str, v: u64) {
+        self.doc.insert(key.into(), Value::from(v));
+    }
+
+    /// `FullPosition`: the restored window rectangle in screen coordinates, including the
+    /// invisible resize borders (observed: Left/Right are 7 px outside the DWM frame bounds).
+    pub fn full_position(&self) -> Option<Rect> {
+        let o = self.doc.get("FullPosition")?.as_object()?;
+        let g = |k: &str| o.get(k).and_then(Value::as_i64).map(|v| v as i32);
+        let r = Rect { left: g("Left")?, top: g("Top")?, right: g("Right")?, bottom: g("Bottom")? };
+        (r.right > r.left && r.bottom > r.top).then_some(r)
+    }
+
+    pub fn set_full_position(&mut self, r: Rect) {
+        let mut o = Map::new();
+        o.insert("Left".into(), Value::from(r.left));
+        o.insert("Top".into(), Value::from(r.top));
+        o.insert("Right".into(), Value::from(r.right));
+        o.insert("Bottom".into(), Value::from(r.bottom));
+        self.doc.insert("FullPosition".into(), Value::Object(o));
     }
 
     /// Serializes without a BOM. Task Manager writes plain UTF-8 and its
