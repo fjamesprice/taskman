@@ -120,10 +120,21 @@ dependencies = [
 [[package]]
 name = "tm-data"
 version = "0.1.0"
+dependencies = [
+ "serde",
+ "tm-settings",
+ "tm-sys",
+ "windows",
+]
 
 [[package]]
 name = "tm-model"
 version = "0.1.0"
+dependencies = [
+ "serde",
+ "tm-data",
+ "windows",
+]
 
 [[package]]
 name = "tm-parity"
@@ -148,6 +159,12 @@ dependencies = [
 [[package]]
 name = "tmcli"
 version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tm-data",
+ "tm-model",
+ "tm-settings",
+]
 
 [[package]]
 name = "unicode-ident"

@@ -3,5 +3,10 @@ name = "tmcli"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+description = "Prints the clone's Processes, Details and Performance numbers as JSON"
 
 [dependencies]
+tm-data = { path = "../tm-data" }
+tm-model = { path = "../tm-model" }
+tm-settings = { path = "../tm-settings" }
+serde_json.workspace = true

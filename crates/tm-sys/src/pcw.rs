@@ -273,3 +273,17 @@ mod tests {
         assert!(total.counter(PROCESSOR_UTILITY_BASE).unwrap() > 0);
     }
 }
+
+#[cfg(test)]
+mod probe {
+    #[test]
+    #[ignore]
+    fn fs_disk_activity_instances() {
+        use super::filesystem_disk_activity::*;
+        let mut q = super::Query::new(SET, "*", MASK).expect("query");
+        q.collect().expect("collect");
+        for i in q.instances() {
+            println!("instance {:?} {:?}", i.name(), i.counters().collect::<Vec<_>>());
+        }
+    }
+}

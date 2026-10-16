@@ -58,8 +58,12 @@ impl RefreshRate {
     }
 }
 
-/// JSON values of `RefreshRate` for High, Normal, Low, Paused.
-pub const REFRESH_JSON: [u64; 4] = [0, 1, 2, 3];
+/// JSON values of `RefreshRate` for High, Normal, Low, Paused. `_tagTMREFRESH_RATE` is the
+/// interval in milliseconds, with 501 for Paused: `AtmBaseView::RefreshRateToStringID`
+/// 0x1401cfd24 maps 500 -> 0x8430, 501 -> 0x842D "Paused", 4000 -> 0x842E, anything else
+/// -> 0x842F (observed, dumpbin disassembly). That the JSON key stores the same enum value
+/// is inferred.
+pub const REFRESH_JSON: [u64; 4] = [500, 1000, 4000, 501];
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

@@ -3,5 +3,12 @@ name = "tm-model"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+description = "Process tree, Apps/Background/Windows grouping, friendly names, column formatting, filter and sort"
 
 [dependencies]
+tm-data = { path = "../tm-data" }
+serde.workspace = true
+
+[dependencies.windows]
+workspace = true
+features = ["Win32_Foundation", "Win32_Globalization"]

@@ -1,0 +1,9 @@
+tmcli: the Task Manager clone's numbers as JSON
+
+  tmcli [show] [--rate high|normal|low] [--samples N] [--self-pid PID] [--tab processes|details|performance|raw]...
+  tmcli serve [--self-pid PID]        one JSON line per "sample" line on stdin; "quit" ends
+  tmcli bench [--rate R] [--seconds S] [--minimal]
+  tmcli features                      WIL feature states and the CPU path they select
+
+  --feature ID=on|off   override a WIL feature (dependencies still apply)
+  --no-gpu --no-network --no-static --no-windows --minimal --compact

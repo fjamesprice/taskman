@@ -1,0 +1,351 @@
+//! Processes and Details tab rows with every column formatted as `columns.md` specifies.
+//! Each cell carries the display string and, for numeric columns, the value it came from,
+//! so the parity harness can apply numeric tolerances.
+
+use crate::format::{cpu2, cpu_time, NumberFormat};
+use crate::names::friendly_name;
+use crate::tree::{Grouping, ItemGroup, Node, PathTables, Tree};
+use serde::Serialize;
+use std::collections::BTreeMap;
+use tm_data::snapshot::{Process, Snapshot};
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct Cell {
+    pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value: Option<f64>,
+    /// What the original app would show, when it differs because of a Known bug fix.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub original: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub original_value: Option<f64>,
+}
+
+impl Cell {
+    fn text(s: impl Into<String>) -> Self {
+        Cell { text: s.into(), ..Default::default() }
+    }
+    fn num(s: String, v: f64) -> Self {
+        Cell { text: s, value: Some(v), ..Default::default() }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct Row {
+    /// 0 = top-level row, 1 = member of a group.
+    pub depth: u8,
+    pub pid: Option<u32>,
+    /// Member PIDs when this is a group row.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub members: Vec<u32>,
+    pub cells: BTreeMap<&'static str, Cell>,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct Section {
+    pub group: &'static str,
+    /// Header text, for example "Apps (5)".
+    pub header: String,
+    pub rows: Vec<Row>,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct ProcessesView {
+    pub headers: BTreeMap<&'static str, Cell>,
+    pub sections: Vec<Section>,
+}
+
+/// Processes tab column ids in default order (`columns.md` 5, Processes).
+pub const PROCESSES_COLUMNS: [&str; 18] = [
+    "Name", "Type", "Status", "Publisher", "PID", "Process name", "Command line", "CPU", "Memory", "Disk", "Network", "GPU",
+    "GPU engine", "NPU", "NPU engine", "Power usage", "Power usage trend", "Isolation",
+];
+
+fn status_text(p: &Process) -> &'static str {
+    // TmGetStatusStringFromItemStatus: Suspended 36005, Efficiency mode 36016, empty when running.
+    if p.suspended && !(1..=4).contains(&p.classification) && !p.synthetic {
+        "Suspended"
+    } else if p.dynamic.power_throttled {
+        "Efficiency mode"
+    } else {
+        ""
+    }
+}
+
+fn power_level(v: f64) -> &'static str {
+    match v {
+        v if v < 10.0 => "Very low",
+        v if v < 30.0 => "Low",
+        v if v < 60.0 => "Moderate",
+        v if v < 90.0 => "High",
+        _ => "Very high",
+    }
+}
+
+struct Sums {
+    cpu: f64,
+    cpu_orig: f64,
+    mem: f64,
+    disk: f64,
+    disk_orig: f64,
+    net: f64,
+    net_orig: f64,
+    gpu: f64,
+    cpu_time: i64,
+}
+
+fn sums(procs: &[&Process]) -> Sums {
+    let mut s = Sums { cpu: 0.0, cpu_orig: 0.0, mem: 0.0, disk: 0.0, disk_orig: 0.0, net: 0.0, net_orig: 0.0, gpu: 0.0, cpu_time: 0 };
+    for p in procs {
+        let suspended_immersive = p.suspended && p.info.ui_context.is_some_and(|c| c != 0);
+        s.cpu += p.cpu;
+        s.cpu_orig += p.cpu_original;
+        if !suspended_immersive {
+            s.mem += p.private_working_set as f64 / 1048576.0;
+        }
+        s.disk += p.disk_bps / 1048576.0;
+        s.disk_orig += p.disk_bps_original / 1048576.0;
+        s.net += p.net_bps / 1048576.0 * 8.0;
+        s.net_orig += p.net_bps_original / 1048576.0 * 8.0;
+        s.gpu = s.gpu.max(p.gpu.as_ref().map(|g| g.pct).unwrap_or(0.0));
+        s.cpu_time += p.cpu_time;
+    }
+    s
+}
+
+fn with_original(mut c: Cell, orig_text: String, orig_value: f64) -> Cell {
+    if orig_text != c.text {
+        c.original = Some(orig_text);
+        c.original_value = Some(orig_value);
+    }
+    c
+}
+
+fn resource_cells(row: &mut Row, nf: &NumberFormat, s: &Sums, logical: u32, group: ItemGroup) {
+    let _ = group;
+    row.cells.insert("CPU", with_original(Cell::num(format!("{}%", nf.one_decimal(s.cpu)), s.cpu), format!("{}%", nf.one_decimal(s.cpu_orig)), s.cpu_orig));
+    row.cells.insert("Memory", Cell::num(format!("{} MB", nf.one_decimal(s.mem)), s.mem));
+    row.cells.insert("Disk", with_original(Cell::num(format!("{} MB/s", nf.one_decimal(s.disk)), s.disk), format!("{} MB/s", nf.one_decimal(s.disk_orig)), s.disk_orig));
+    row.cells.insert("Network", with_original(Cell::num(format!("{} Mbps", nf.one_decimal(s.net)), s.net), format!("{} Mbps", nf.one_decimal(s.net_orig)), s.net_orig));
+    row.cells.insert("GPU", Cell::num(format!("{}%", nf.one_decimal(s.gpu)), s.gpu));
+    let n = if logical == 0 { 1.0 } else { logical as f64 };
+    let usage = (n * s.cpu + s.disk * 0.1 + s.gpu * 0.1).clamp(0.0, 100.0);
+    let trend = (1.0 + s.gpu * 0.1 + s.cpu + s.disk * 0.1).clamp(0.0, 100.0);
+    row.cells.insert("Power usage", Cell::num(power_level(usage).into(), usage));
+    row.cells.insert("Power usage trend", Cell::num(power_level(trend).into(), trend));
+    row.cells.insert("NPU", Cell::num("0%".into(), 0.0));
+}
+
+fn process_row(snap: &Snapshot, nf: &NumberFormat, p: &Process, group: ItemGroup, depth: u8) -> Row {
+    let mut row = Row { depth, pid: Some(p.pid), ..Default::default() };
+    row.cells.insert("Name", Cell::text(friendly_name(p, &snap.windows)));
+    row.cells.insert("Type", Cell::text(group.type_name()));
+    row.cells.insert("Status", Cell::text(status_text(p)));
+    row.cells.insert("Publisher", Cell::text(p.info.company.clone()));
+    row.cells.insert("PID", Cell::num(if p.pid == tm_data::cpu::PID_TRANSIENT { "-".into() } else { p.pid.to_string() }, p.pid as f64));
+    row.cells.insert("Process name", Cell::text(p.name.clone()));
+    row.cells.insert("Command line", Cell::text(p.info.command_line.clone()));
+    row.cells.insert("GPU engine", Cell::text(p.gpu.as_ref().map(|g| g.engine.clone()).unwrap_or_default()));
+    row.cells.insert("NPU engine", Cell::text(""));
+    row.cells.insert("Isolation", Cell::text(""));
+    resource_cells(&mut row, nf, &sums(&[p]), snap.logical_processors, group);
+    row
+}
+
+pub fn processes_view(snap: &Snapshot, tree: &Tree, nf: &NumberFormat) -> ProcessesView {
+    let mut v = ProcessesView::default();
+    let t = &snap.totals;
+    v.headers.insert("CPU", with_original(Cell::num(nf.header_percent(t.cpu), t.cpu), nf.header_percent(t.cpu_original), t.cpu_original));
+    v.headers.insert("Memory", Cell::num(nf.header_percent(t.memory), t.memory));
+    v.headers.insert("Disk", Cell::num(nf.header_percent(t.disk), t.disk));
+    v.headers.insert("Network", Cell::num(nf.header_percent(t.network), t.network));
+    v.headers.insert("GPU", Cell::num(nf.header_percent(t.gpu), t.gpu));
+    for (group, nodes) in &tree.sections {
+        let mut sec = Section { group: group.header(), header: format!("{} ({})", group.header(), nodes.len()), rows: Vec::new() };
+        for node in nodes {
+            push_node(snap, nf, node, &mut sec.rows);
+        }
+        v.sections.push(sec);
+    }
+    v
+}
+
+fn push_node(snap: &Snapshot, nf: &NumberFormat, node: &Node, out: &mut Vec<Row>) {
+    let root = &snap.processes[node.proc_index];
+    if node.members.is_empty() {
+        out.push(process_row(snap, nf, root, node.group, 0));
+        return;
+    }
+    let members: Vec<&Process> = node.members.iter().map(|&i| &snap.processes[i]).collect();
+    let mut row = Row { depth: 0, pid: None, members: members.iter().map(|p| p.pid).collect(), ..Default::default() };
+    // "%1 (%2!d!)" (37023)
+    row.cells.insert("Name", Cell::text(format!("{} ({})", friendly_name(root, &snap.windows), members.len())));
+    row.cells.insert("Type", Cell::text(node.group.type_name()));
+    let all_suspended = members.iter().all(|p| status_text(p) == "Suspended");
+    row.cells.insert("Status", Cell::text(if all_suspended { "Suspended" } else { "" }));
+    row.cells.insert("Publisher", Cell::text(root.info.company.clone()));
+    row.cells.insert("Process name", Cell::text(root.name.clone()));
+    resource_cells(&mut row, nf, &sums(&members), snap.logical_processors, node.group);
+    out.push(row);
+    for p in members {
+        out.push(process_row(snap, nf, p, node.group, 1));
+    }
+}
+
+/// Details columns in bit order (IsolationWithNpu layout, `columns.md` 5, Details).
+pub const DETAILS_COLUMNS: [&str; 56] = [
+    "Name", "Package name", "PID", "Status", "User name", "Session ID", "Job object ID", "CPU", "CPU utility", "CPU time", "Cycle",
+    "Working set (memory)", "Peak working set (memory)", "Working set delta (memory)", "Memory (active private working set)",
+    "Memory (private working set)", "Memory (shared working set)", "Commit size", "Paged pool", "NP pool", "Page faults", "PF Delta",
+    "Base priority", "Handles", "Threads", "User objects", "GDI objects", "I/O reads", "I/O writes", "I/O other", "I/O read bytes",
+    "I/O write bytes", "I/O other bytes", "Image path name", "Command line", "Operating system context", "Platform", "Architecture",
+    "Elevated", "UAC virtualization", "Description", "Data execution prevention", "Enterprise context", "DPI Awareness",
+    "Power throttling", "GPU", "GPU engine", "Dedicated GPU memory", "Shared GPU memory", "Hardware-enforced Stack Protection",
+    "Extended Control Flow Guard", "Isolation", "NPU", "NPU engine", "Dedicated NPU memory", "Shared NPU memory",
+];
+
+/// Default Details mask 0x1200000409D: Name, PID, Status, User name, CPU, Memory (active
+/// private working set), Architecture, Description.
+pub const DETAILS_DEFAULT_MASK: u64 = 0x1200000409D;
+
+fn base_priority(bp: i32) -> &'static str {
+    // ProcessDataUnit2+0x04 buckets -> 32255..32260
+    match bp {
+        b if b < 5 => "Low",
+        b if b < 7 => "Below normal",
+        b if b < 9 => "Normal",
+        b if b < 11 => "Above normal",
+        b if b <= 13 => "High",
+        _ => "Realtime",
+    }
+}
+
+fn arch(m: u16) -> &'static str {
+    match m {
+        0x8664 => "x64",
+        0x014c => "x86",
+        0xAA64 => "ARM64",
+        0x01c4 => "ARM",
+        _ => "",
+    }
+}
+
+pub fn details_rows(snap: &Snapshot, nf: &NumberFormat) -> Vec<Row> {
+    let mut rows = Vec::with_capacity(snap.processes.len());
+    for p in &snap.processes {
+        let mut r = Row { depth: 0, pid: Some(p.pid), ..Default::default() };
+        let c = &mut r.cells;
+        let i = &p.info;
+        let k = |b: u64| (b >> 10) as f64;
+        let kib = |b: u64| Cell::num(nf.kib(b >> 10), k(b));
+        let int = |v: f64| Cell::num(nf.grouped_int(v), v);
+        let dash0 = |v: f64| if v == 0.0 { Cell::num("-".into(), v) } else { int(v) };
+        c.insert("Name", Cell::text(p.name.clone()));
+        c.insert("Package name", Cell::text(i.package_full_name.clone()));
+        c.insert("PID", Cell::num(if p.pid == tm_data::cpu::PID_TRANSIENT { "-".into() } else { format!("{}", p.pid) }, p.pid as f64));
+        let status = if p.suspended && !(1..=4).contains(&p.classification) && !p.synthetic {
+            "Suspended"
+        } else if p.dynamic.power_throttled {
+            "Efficiency mode"
+        } else {
+            "Running"
+        };
+        c.insert("Status", Cell::text(status));
+        c.insert("User name", Cell::text(p.user.clone()));
+        c.insert("Session ID", int(p.session_id as f64));
+        c.insert("Job object ID", Cell::text(if p.job_object_id != 0 { p.job_object_id.to_string() } else { String::new() }));
+        c.insert("CPU", with_original(Cell::num(cpu2(p.cpu), p.cpu), cpu2(p.cpu_original), p.cpu_original));
+        c.insert("CPU utility", Cell::num(format!("{:.0}%", p.cpu_utility), p.cpu_utility));
+        c.insert("CPU time", Cell::num(cpu_time(p.cpu_time), p.cpu_time as f64 / 1e7));
+        c.insert("Cycle", int(p.cycle));
+        c.insert("Working set (memory)", kib(p.working_set));
+        c.insert("Peak working set (memory)", kib(p.peak_working_set));
+        c.insert("Working set delta (memory)", Cell::num(nf.kib(p.working_set_delta_kb.max(0) as u64).replace(" K", " K"), p.working_set_delta_kb as f64));
+        let suspended_uwp = p.suspended && i.ui_context.is_some_and(|c| c != 0);
+        c.insert("Memory (active private working set)", if suspended_uwp { kib(0) } else { kib(p.private_working_set) });
+        c.insert("Memory (private working set)", kib(p.private_working_set));
+        c.insert("Memory (shared working set)", Cell::num(nf.kib((p.working_set >> 10).saturating_sub(p.private_working_set >> 10)), 0.0));
+        c.insert("Commit size", kib(p.commit));
+        c.insert("Paged pool", kib(p.paged_pool));
+        c.insert("NP pool", kib(p.nonpaged_pool));
+        c.insert("Page faults", int(p.page_faults as f64));
+        c.insert("PF Delta", int(p.page_fault_delta as f64));
+        c.insert("Base priority", Cell::text(if p.synthetic { "N/A" } else { base_priority(p.base_priority) }));
+        c.insert("Handles", dash0(p.handles as f64));
+        c.insert("Threads", dash0(p.threads as f64));
+        c.insert("User objects", p.dynamic.user_objects.map(|v| int(v as f64)).unwrap_or(Cell::num("-".into(), -1.0)));
+        c.insert("GDI objects", p.dynamic.gdi_objects.map(|v| int(v as f64)).unwrap_or(Cell::num("-".into(), -1.0)));
+        c.insert("I/O reads", int(p.io_reads as f64));
+        c.insert("I/O writes", int(p.io_writes as f64));
+        c.insert("I/O other", int(p.io_other as f64));
+        c.insert("I/O read bytes", int(p.io_read_bytes as f64));
+        c.insert("I/O write bytes", int(p.io_write_bytes as f64));
+        c.insert("I/O other bytes", int(p.io_other_bytes as f64));
+        c.insert("Image path name", Cell::text(i.image_path.clone()));
+        c.insert("Command line", Cell::text(i.command_line.clone()));
+        c.insert("Operating system context", Cell::text(""));
+        let plat = match i.machine {
+            0 => "",
+            0x014c | 0x01c4 => "32 bit",
+            _ => "64 bit",
+        };
+        c.insert("Platform", Cell::text(plat));
+        c.insert("Architecture", Cell::text(arch(i.machine)));
+        c.insert("Elevated", Cell::text(match i.elevated {
+            Some(true) => "Yes",
+            Some(false) => "No",
+            None => "",
+        }));
+        c.insert("UAC virtualization", Cell::text(match i.uac_virtualization {
+            Some(None) => "Not allowed",
+            Some(Some(false)) => "Disabled",
+            Some(Some(true)) => "Enabled",
+            None => "",
+        }));
+        c.insert("Description", Cell::text(if p.synthetic || p.pid == 0 { String::new() } else { i.description.clone() }));
+        c.insert("Data execution prevention", Cell::text(if i.machine == 0x8664 || i.machine == 0xAA64 { "Enabled" } else { "" }));
+        c.insert("Enterprise context", Cell::text(""));
+        c.insert("DPI Awareness", Cell::text(match i.dpi_awareness {
+            Some(0) => "Unaware",
+            Some(1) => "System",
+            Some(2) => "Per-Monitor",
+            Some(3) => "Per-Monitor (v2)",
+            Some(4) => "Unaware (GDI Scaled)",
+            _ => "Unavailable",
+        }));
+        c.insert("Power throttling", Cell::text(if p.dynamic.power_throttled { "Enabled" } else { "Disabled" }));
+        let g = p.gpu.clone().unwrap_or_default();
+        c.insert("GPU", Cell::num(cpu2(g.pct), g.pct));
+        c.insert("GPU engine", Cell::text(g.engine.clone()));
+        c.insert("Dedicated GPU memory", kib(g.dedicated));
+        c.insert("Shared GPU memory", kib(g.shared));
+        c.insert("Hardware-enforced Stack Protection", Cell::text(match i.shadow_stack {
+            Some((true, true, false)) => "All modules",
+            Some((true, false, false)) => "Compatible modules only",
+            Some((true, true, true)) => "All modules (audit mode)",
+            Some((true, false, true)) => "Compatible modules only (audit mode)",
+            Some((false, _, _)) => "Disabled",
+            None => "",
+        }));
+        c.insert("Extended Control Flow Guard", Cell::text(match i.xfg {
+            Some((true, false)) => "Enabled",
+            Some((true, true)) | Some((false, true)) => "Enabled (audit mode)",
+            Some((false, false)) => "Disabled",
+            None => "",
+        }));
+        c.insert("Isolation", Cell::text(if i.is_app_container { "AppContainer" } else { "" }));
+        c.insert("NPU", Cell::num(cpu2(0.0), 0.0));
+        c.insert("NPU engine", Cell::text(""));
+        c.insert("Dedicated NPU memory", kib(0));
+        c.insert("Shared NPU memory", kib(0));
+        let _ = PathTables::new;
+        rows.push(r);
+    }
+    rows
+}
+
+/// Builds the Processes tree for a snapshot.
+pub fn build_tree(snap: &Snapshot, self_pid: u32) -> Tree {
+    let g = Grouping { procs: &snap.processes, windows: &snap.windows, features: snap.features, self_pid };
+    g.build(&PathTables::new(&snap.features))
+}
