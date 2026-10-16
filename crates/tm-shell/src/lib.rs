@@ -7,6 +7,7 @@ pub mod listview;
 
 pub mod data;
 pub mod gfx;
+pub mod immersive_menu;
 pub mod grid;
 pub mod mdd;
 pub mod menus;

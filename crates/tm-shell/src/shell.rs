@@ -313,6 +313,7 @@ pub fn run(cfg: Config) -> Result<i32> {
 
     let app_theme = AppTheme::from_index(settings.get_u64(keys::APP_THEME).unwrap_or(0) as i32);
     let mode = theme::resolve(app_theme);
+    menus::set_immersive(mode == Mode::Dark);
     window::set_preferred_app_mode(app_theme.index());
     window::set_dark(hwnd, mode == Mode::Dark);
 
@@ -886,6 +887,16 @@ impl Shell {
     fn on_data(&mut self) {
         let Some(d) = self.pump.take() else { return };
         self.data_count += 1;
+        // TM_TEST_MENU=row|header: open that menu once the second sample is in (screenshot
+        // checks of the menus, which synthetic input can't open while an elevated window has
+        // the foreground).
+        if self.data_count == 2 {
+            if let Ok(which) = std::env::var("TM_TEST_MENU") {
+                unsafe {
+                    SetTimer(Some(self.hwnd), if which == "header" { 3 } else { 2 }, 300, None);
+                }
+            }
+        }
         if self.data_count <= 2 {
             log!("data #{} (sample {} ms wall, views {} us)", self.data_count, d.snap.collect_wall_us / 1000, d.build_us);
         }
@@ -996,6 +1007,7 @@ impl Shell {
         window::set_preferred_app_mode(self.app_theme.index());
         window::set_dark(self.hwnd, mode == Mode::Dark);
         self.caption_visuals();
+        menus::set_immersive(mode == Mode::Dark);
         for page in self.pages.values_mut() {
             match &mut page.content {
                 Content::Grid(g) => g.set_theme(mode == Mode::Dark),
@@ -1929,6 +1941,20 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 });
                 LRESULT(0)
             }
+            WM_MEASUREITEM if wp.0 == 0 => {
+                let mis = &mut *(lp.0 as *mut windows::Win32::UI::Controls::MEASUREITEMSTRUCT);
+                if mis.CtlType == windows::Win32::UI::Controls::ODT_MENU && crate::immersive_menu::measure(mis) {
+                    return LRESULT(1);
+                }
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+            WM_DRAWITEM if wp.0 == 0 => {
+                let dis = &*(lp.0 as *const windows::Win32::UI::Controls::DRAWITEMSTRUCT);
+                if dis.CtlType == windows::Win32::UI::Controls::ODT_MENU && crate::immersive_menu::draw(dis) {
+                    return LRESULT(1);
+                }
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
             WM_GETMINMAXINFO => {
                 let mmi = &mut *(lp.0 as *mut MINMAXINFO);
                 let (w, h) = window::min_track_size(hwnd);
@@ -2130,6 +2156,25 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     post(Ev::SelectNav(p));
                 }
                 LRESULT(WM_TM_ACTIVATE as isize)
+            }
+            WM_TIMER if wp.0 == 2 || wp.0 == 3 => {
+                let _ = KillTimer(Some(hwnd), wp.0);
+                let header = wp.0 == 3;
+                with_shell(|sh| {
+                    let mut out = Outcome::default();
+                    if let Some(g) = sh.grid_mut(PageId::Processes) {
+                        if header {
+                            out.header_menu = true;
+                        } else {
+                            let _ = g.key(windows::Win32::UI::Input::KeyboardAndMouse::VK_DOWN.0);
+                            let _ = g.key(windows::Win32::UI::Input::KeyboardAndMouse::VK_DOWN.0);
+                            out.row_menu = true;
+                        }
+                    }
+                    sh.render();
+                    sh.grid_outcome(PageId::Processes, out);
+                });
+                LRESULT(0)
             }
             WM_TIMER if wp.0 == 1 => {
                 let _ = KillTimer(Some(hwnd), 1);

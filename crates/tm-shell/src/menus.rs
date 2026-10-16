@@ -342,14 +342,31 @@ pub fn build(item: &MenuItem, state: &dyn Fn(u32) -> State, submenu: &dyn Fn(u32
     }
 }
 
+thread_local! {
+    /// Dark mode: menus are owner-drawn like the original's ImmersiveContextMenuHelper.
+    static IMMERSIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Set by the shell when the theme changes (dark and not high contrast).
+pub fn set_immersive(on: bool) {
+    IMMERSIVE.with(|c| c.set(on));
+}
+
 /// Shows the menu at the cursor and returns the chosen command (0 when dismissed).
 pub fn track(hwnd: HWND, m: HMENU) -> u32 {
     unsafe {
         let mut pt = POINT::default();
         let _ = windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt);
         let _ = SetForegroundWindow(hwnd);
+        let immersive = IMMERSIVE.with(|c| c.get());
+        if immersive {
+            crate::immersive_menu::apply(m);
+        }
         let r = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, pt.x, pt.y, Some(0), hwnd, None);
         let _ = DestroyMenu(m);
+        if immersive {
+            crate::immersive_menu::release();
+        }
         r.0 as u32
     }
 }
