@@ -206,6 +206,7 @@ struct Shell {
     /// The filter box's tooltip, opened by the filter glass window on hover (the glass covers
     /// the box, so XAML's own pointer-driven tooltip never sees the pointer).
     filter_tip: Option<ToolTip>,
+    placeholder_trimmed: bool,
     title_bar: FrameworkElement,
     caption: Caption,
     glass: window::Glass,
@@ -368,6 +369,7 @@ pub fn run(cfg: Config) -> Result<i32> {
         nav: nav.clone(),
         page_host,
         filter_tip: filter_tooltip(&filter),
+        placeholder_trimmed: false,
         filter,
         title_bar,
         glass: window::Glass::create(hwnd)?,
@@ -417,7 +419,13 @@ pub fn run(cfg: Config) -> Result<i32> {
         let _ = ShowWindow(hwnd, cfg.show_cmd);
         let _ = SetForegroundWindow(hwnd);
     }
-    with_shell(|sh| sh.glass.layout(sh.hwnd));
+    with_shell(|sh| {
+        sh.glass.layout(sh.hwnd);
+        // WM_ACTIVATE only arrives if the window actually became active (it doesn't when an
+        // elevated window holds the foreground), so take the caption state from the foreground.
+        sh.caption.active = unsafe { GetForegroundWindow() } == sh.hwnd;
+        sh.caption_visuals();
+    });
     log!("window shown");
     if let Some(p) = profiler {
         p.finish();
@@ -438,6 +446,32 @@ pub fn run(cfg: Config) -> Result<i32> {
     });
     log::flush();
     Ok(code)
+}
+
+/// The original's box shows its placeholder with an ellipsis when it doesn't fit; the stock
+/// TextBox template clips it. Returns false until the template is applied.
+fn ellipsize_placeholder(filter: &TextBox) -> bool {
+    use tm_xaml::Windows::UI::Xaml::{DependencyObject, Media::VisualTreeHelper, TextTrimming};
+    fn walk(o: &DependencyObject) -> Option<tm_xaml::Windows::UI::Xaml::Controls::TextBlock> {
+        let n = VisualTreeHelper::GetChildrenCount(o).ok()?;
+        for i in 0..n {
+            let c = VisualTreeHelper::GetChild(o, i).ok()?;
+            if c.cast::<FrameworkElement>().ok().and_then(|f| f.Name().ok()).is_some_and(|n| n == "PlaceholderTextContentPresenter") {
+                if let Ok(t) = c.cast() {
+                    return Some(t);
+                }
+            }
+            if let Some(t) = walk(&c) {
+                return Some(t);
+            }
+        }
+        None
+    }
+    let Ok(root) = filter.cast::<DependencyObject>() else { return false };
+    match walk(&root) {
+        Some(t) => t.SetTextTrimming(TextTrimming::CharacterEllipsis).is_ok(),
+        None => false,
+    }
 }
 
 /// Replaces the filter box's string tooltip with a ToolTip object the shell can open.
@@ -690,7 +724,16 @@ impl Shell {
         for (id, page) in &self.pages {
             page.root.SetVisibility(if *id == p { Visibility::Visible } else { Visibility::Collapsed })?;
         }
+        let first = self.current.is_none();
         self.current = Some(p);
+        // The start page's list takes the initial focus. Otherwise XAML gives it to the first
+        // focusable element, the filter box, which the original leaves unfocused at start-up.
+        if first {
+            if let Some(g) = self.grid_mut(p) {
+                let sv = g.scroller().clone();
+                let _ = sv.cast::<tm_xaml::Windows::UI::Xaml::Controls::Control>().and_then(|c| c.Focus(FocusState::Programmatic));
+            }
+        }
         if let Some(d) = self.data.clone() {
             self.feed(p, d);
         }
@@ -869,8 +912,19 @@ impl Shell {
         let title_w = find::<FrameworkElement>(&self.root, "FilterControl_AppTitleTextBlock").and_then(|t| t.ActualWidth()).unwrap_or(0.0);
         let pad = 57.0;
         let avail = (width - 163.0).max(0.0);
-        let box_w = 290f64.min((avail - title_w - pad - 16.0).max(120.0));
+        // XamlHost::ResizeWindow 0x1400f2c70: SearchBoxMaxWidth = min(window width / 3, 600),
+        // the width being GetWindowRect's (invisible borders included) in DIPs, rounded.
+        let max_w = unsafe {
+            let mut r = RECT::default();
+            let _ = GetWindowRect(self.hwnd, &mut r);
+            ((r.right - r.left) as f64 / window::scale_for(self.hwnd) as f64).round() / 3.0
+        }
+        .min(600.0);
+        let box_w = max_w.min((avail - title_w - pad - 16.0).max(120.0));
         let middle = ((avail - title_w - pad - box_w) / 2.0).max(8.0);
+        if !self.placeholder_trimmed {
+            self.placeholder_trimmed = ellipsize_placeholder(&self.filter);
+        }
         if let Ok(fe) = self.filter.cast::<FrameworkElement>() {
             let _ = fe.SetWidth(box_w);
         }
@@ -879,6 +933,17 @@ impl Shell {
         }
         // The glass windows are placed from the box's laid-out position, so run layout now.
         let _ = self.root.UpdateLayout();
+        // Layout rounding of the fractional columns can leave the box a pixel left of where the
+        // original puts it (269 at an 860 px window, 325 at 1029, measured with the box width
+        // rounded as it renders): move it to that target.
+        let target = ((pad + title_w + avail - box_w.round()) / 2.0).round();
+        let x = self.filter.cast::<UIElement>().and_then(|e| e.TransformToVisual(None)).and_then(|t| t.TransformPoint(windows::Foundation::Point { X: 0.0, Y: 0.0 })).map(|p| p.X as f64);
+        if let (Ok(x), Ok(col)) = (x, find::<ColumnDefinition>(&self.root, "FilterControl_MiddleColumn")) {
+            if (x - target).abs() >= 0.5 && middle > 8.0 {
+                let _ = col.SetWidth(GridLength { Value: middle + target - x, GridUnitType: GridUnitType::Pixel });
+                let _ = self.root.UpdateLayout();
+            }
+        }
         self.update_filter_rect();
     }
 
@@ -1215,6 +1280,12 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     let _ = SetWindowPos(sh.island, None, 0, 0, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
                     sh.glass.layout(sh.hwnd);
                 });
+                LRESULT(0)
+            }
+            WM_GETMINMAXINFO => {
+                let mmi = &mut *(lp.0 as *mut MINMAXINFO);
+                let (w, h) = window::min_track_size(hwnd);
+                mmi.ptMinTrackSize = POINT { x: w, y: h };
                 LRESULT(0)
             }
             WM_DPICHANGED => {

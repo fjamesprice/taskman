@@ -87,4 +87,245 @@
     <Setter Property="Padding" Value="16,12,16,12" />
     <Setter Property="Margin" Value="0,0,0,4" />
   </Style>
+  <!-- SplitView without the pane open/close transitions. The original's NavigationControl.xbf
+       carries its own SplitView style (DefaultSplitViewStyle) whose display-mode states only
+       set values, so the pane opens and closes without animation. Otherwise the Windows SDK's
+       generic SplitView style (10.0.26100.0). -->
+  <Style TargetType="SplitView">
+      <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+      <Setter Property="VerticalContentAlignment" Value="Stretch" />
+      <Setter Property="OpenPaneLength" Value="{ThemeResource SplitViewOpenPaneThemeLength}" />
+      <Setter Property="CompactPaneLength" Value="{ThemeResource SplitViewCompactPaneThemeLength}" />
+      <Setter Property="PaneBackground" Value="{ThemeResource SystemControlPageBackgroundChromeLowBrush}" />
+      <Setter Property="Template">
+          <Setter.Value>
+              <ControlTemplate TargetType="SplitView">
+                  <Grid Background="{TemplateBinding Background}">
+                      <VisualStateManager.VisualStateGroups>
+                          <VisualStateGroup x:Name="DisplayModeStates">
+                              <VisualState x:Name="Closed" />
+                              <VisualState x:Name="ClosedCompactLeft">
+                                  <Storyboard>
+                                      <ObjectAnimationUsingKeyFrames Storyboard.TargetName="ColumnDefinition1" Storyboard.TargetProperty="Width">
+                                          <DiscreteObjectKeyFrame KeyTime="0:0:0" Value="{Binding RelativeSource={RelativeSource TemplatedParent}, Path=TemplateSettings.CompactPaneGridLength, FallbackValue=0}" />
+                                      </ObjectAnimationUsingKeyFrames>
+                                      <ObjectAnimationUsingKeyFrames Storyboard.TargetName="ContentRoot" Storyboard.TargetProperty="(Grid.Column)">
+                                          <DiscreteObjectKeyFrame KeyTime="0:0:0" Value="1" />
+                                      </ObjectAnimationUsingKeyFrames>
+                                      <ObjectAnimationUsingKeyFrames Storyboard.TargetName="ContentRoot" Storyboard.TargetProperty="(Grid.ColumnSpan)">
+                                          <DiscreteObjectKeyFrame KeyTime="0:0:0" Value="1" />
+                                      </ObjectAnimationUsingKeyFrames>
+                                      <ObjectAnimationUsingKeyFrames Storyboard.TargetName="PaneRoot" Storyboard.TargetProperty="Visibility">
+                                          <DiscreteObjectKeyFrame KeyTime="0:0:0" Value="Visible" />
+                                      </ObjectAnimationUsingKeyFrames>
+                                      <DoubleAnimation Storyboard.TargetName="PaneClipRectangleTransform"
+                      Storyboard.TargetProperty="TranslateX"
+                      To="{Binding RelativeSource={RelativeSource TemplatedParent}, Path=TemplateSettings.NegativeOpenPaneLengthMinusCompactLength}"
+                      Duration="0:0:0" />
+                                  </Storyboard>
+                              </VisualState>
+                              <VisualState x:Name="ClosedCompactRight">
+                                  <Storyboard>
+                                      <ObjectAnimationUsingKeyFrames Storyboard.TargetName="ColumnDefinition1" Storyboard.TargetProperty="Width">
+                                          <DiscreteObjectKeyFrame KeyTime="0:0:0" Value="*" />
+                                      </ObjectAnimationUsingKeyFrames>
+                                      <ObjectAnimationUsingKeyFrames Storyboard.TargetName="ColumnDefinition2" Storyboard.TargetProperty="Width">
+                                          <DiscreteObjectKeyFrame KeyTime="0:0:0" Value="{Binding RelativeSource={RelativeSource TemplatedParent}, Path=TemplateSettings.CompactPaneGridLength, FallbackValue=0}" />
+                                      </ObjectAnimationUsingKeyFrames>
+                                      <ObjectAnimationUsingKeyFrames Storyboard.TargetName="ContentRoot" Storyboard.TargetProperty="(Grid.ColumnSpan)">
+                                          <DiscreteObjectKeyFrame KeyTime="0:0:0" Value="1" />
+                                      </ObjectAnimationUsingKeyFrames>
+                                      <ObjectAnimationUsingKeyFrames Storyboard.TargetName="PaneRoot" Storyboard.TargetProperty="Visibility">
+                                          <DiscreteObjectKeyFrame KeyTime="0:0:0" Value="Visible" />
+                                      </ObjectAnimationUsingKeyFrames>
+                                      <ObjectAnimationUsingKeyFrames Storyboard.TargetName="PaneRoot" Storyboard.TargetProperty="(Grid.ColumnSpan)">
+                                          <DiscreteObjectKeyFrame KeyTime="0:0:0" Value="2" />
+                                      </ObjectAnimationUsingKeyFrames>
+                                      <ObjectAnimationUsingKeyFrames Storyboard.TargetName="PaneRoot" Storyboard.TargetProperty="HorizontalAlignment">
+                                          <DiscreteObjectKeyFrame KeyTime="0:0:0" Value="Right" />
+                                      </ObjectAnimationUsingKeyFrames>
+                                      <DoubleAnimation Storyboard.TargetName="PaneClipRectangleTransform"
+                      Storyboard.TargetProperty="TranslateX"
+                      To="{Binding RelativeSource={RelativeSource TemplatedParent}, Path=TemplateSettings.OpenPaneLengthMinusCompactLength}"
+                      Duration="0:0:0" />
+                                  </Storyboard>
+                              </VisualState>
+                              <VisualState x:Name="OpenOverlayLeft">
+                                  <Storyboard>
+                                      <ObjectAnimationUsingKeyFrames Storyboard.TargetName="PaneRoot" Storyboard.TargetProperty="Visibility">
+                                          <DiscreteObjectKeyFrame KeyTime="0:0:0" Value="Visible" />
+                                      </ObjectAnimationUsingKeyFrames>
+                                      <ObjectAnimationUsingKeyFrames Storyboard.TargetName="HCPaneBorder" Storyboard.TargetProperty="Visibility">
+                                          <DiscreteObjectKeyFrame KeyTime="0:0:0" Value="Visible" />
+                                      </ObjectAnimationUsingKeyFrames>
+                                      <ObjectAnimationUsingKeyFrames Storyboard.TargetName="LightDismissLayer" Storyboard.TargetProperty="Visibility">
+                                          <DiscreteObjectKeyFrame KeyTime="0:0:0" Value="Visible" />
+                                      </ObjectAnimationUsingKeyFrames>
+                                  </Storyboard>
+                              </VisualState>
+                              <VisualState x:Name="OpenOverlayRight">
+                                  <Storyboard>
+                                      <ObjectAnimationUsingKeyFrames Storyboard.TargetName="PaneRoot" Storyboard.TargetProperty="Visibility">
+                                          <DiscreteObjectKeyFrame KeyTime="0:0:0" Value="Visible" />
+                                      </ObjectAnimationUsingKeyFrames>
+                                      <ObjectAnimationUsingKeyFrames Storyboard.TargetName="PaneRoot" Storyboard.TargetProperty="HorizontalAlignment">
+                                          <DiscreteObjectKeyFrame KeyTime="0:0:0" Value="Right" />
+                                      </ObjectAnimationUsingKeyFrames>
+                                      <ObjectAnimationUsingKeyFrames Storyboard.TargetName="HCPaneBorder" Storyboard.TargetProperty="Visibility">
+                                          <DiscreteObjectKeyFrame KeyTime="0:0:0" Value="Visible" />
+                                      </ObjectAnimationUsingKeyFrames>
+                                      <ObjectAnimationUsingKeyFrames Storyboard.TargetName="HCPaneBorder" Storyboard.TargetProperty="HorizontalAlignment">
+                                          <DiscreteObjectKeyFrame KeyTime="0:0:0" Value="Left" />
+                                      </ObjectAnimationUsingKeyFrames>
+                                      <ObjectAnimationUsingKeyFrames Storyboard.TargetName="LightDismissLayer" Storyboard.TargetProperty="Visibility">
+                                          <DiscreteObjectKeyFrame KeyTime="0:0:0" Value="Visible" />
+                                      </ObjectAnimationUsingKeyFrames>
+                                  </Storyboard>
+                              </VisualState>
+                              <VisualState x:Name="OpenInlineLeft">
+                                  <VisualState.Setters>
+                                      <Setter Target="PaneRoot.Visibility" Value="Visible" />
+                                      <Setter Target="HCPaneBorder.Visibility" Value="Visible" />
+                                      <Setter Target="ContentRoot.Grid.ColumnSpan" Value="1" />
+                                      <Setter Target="ContentRoot.Grid.Column" Value="1" />
+                                      <Setter Target="PaneRoot.Grid.ColumnSpan" Value="1" />
+                                      <Setter Target="PaneTransform.TranslateX" Value="0" />
+                                      <Setter Target="ContentTransform.TranslateX" Value="0" />
+                                      <Setter Target="PaneClipRectangleTransform.TranslateX" Value="0" />
+                                  </VisualState.Setters>
+                              </VisualState>
+                              <VisualState x:Name="OpenInlineRight">
+                                  <Storyboard>
+                                      <ObjectAnimationUsingKeyFrames Storyboard.TargetName="ColumnDefinition1" Storyboard.TargetProperty="Width">
+                                          <DiscreteObjectKeyFrame KeyTime="0:0:0" Value="*" />
+                                      </ObjectAnimationUsingKeyFrames>
+                                      <ObjectAnimationUsingKeyFrames Storyboard.TargetName="ColumnDefinition2" Storyboard.TargetProperty="Width">
+                                          <DiscreteObjectKeyFrame KeyTime="0:0:0" Value="{Binding RelativeSource={RelativeSource TemplatedParent}, Path=TemplateSettings.OpenPaneGridLength, FallbackValue=0}" />
+                                      </ObjectAnimationUsingKeyFrames>
+                                      <ObjectAnimationUsingKeyFrames Storyboard.TargetName="ContentRoot" Storyboard.TargetProperty="(Grid.ColumnSpan)">
+                                          <DiscreteObjectKeyFrame KeyTime="0:0:0" Value="1" />
+                                      </ObjectAnimationUsingKeyFrames>
+                                      <ObjectAnimationUsingKeyFrames Storyboard.TargetName="PaneRoot" Storyboard.TargetProperty="Visibility">
+                                          <DiscreteObjectKeyFrame KeyTime="0:0:0" Value="Visible" />
+                                      </ObjectAnimationUsingKeyFrames>
+                                      <ObjectAnimationUsingKeyFrames Storyboard.TargetName="PaneRoot" Storyboard.TargetProperty="(Grid.Column)">
+                                          <DiscreteObjectKeyFrame KeyTime="0:0:0" Value="1" />
+                                      </ObjectAnimationUsingKeyFrames>
+                                      <ObjectAnimationUsingKeyFrames Storyboard.TargetName="PaneRoot" Storyboard.TargetProperty="(Grid.ColumnSpan)">
+                                          <DiscreteObjectKeyFrame KeyTime="0:0:0" Value="1" />
+                                      </ObjectAnimationUsingKeyFrames>
+                                      <ObjectAnimationUsingKeyFrames Storyboard.TargetName="HCPaneBorder" Storyboard.TargetProperty="HorizontalAlignment">
+                                          <DiscreteObjectKeyFrame KeyTime="0:0:0" Value="Left" />
+                                      </ObjectAnimationUsingKeyFrames>
+                                      <ObjectAnimationUsingKeyFrames Storyboard.TargetName="HCPaneBorder" Storyboard.TargetProperty="Visibility">
+                                          <DiscreteObjectKeyFrame KeyTime="0:0:0" Value="Visible" />
+                                      </ObjectAnimationUsingKeyFrames>
+                                  </Storyboard>
+                              </VisualState>
+                              <VisualState x:Name="OpenCompactOverlayLeft">
+                                  <Storyboard>
+                                      <ObjectAnimationUsingKeyFrames Storyboard.TargetName="ColumnDefinition1" Storyboard.TargetProperty="Width">
+                                          <DiscreteObjectKeyFrame KeyTime="0:0:0" Value="{Binding RelativeSource={RelativeSource TemplatedParent}, Path=TemplateSettings.CompactPaneGridLength, FallbackValue=0}" />
+                                      </ObjectAnimationUsingKeyFrames>
+                                      <ObjectAnimationUsingKeyFrames Storyboard.TargetName="ContentRoot" Storyboard.TargetProperty="(Grid.Column)">
+                                          <DiscreteObjectKeyFrame KeyTime="0:0:0" Value="1" />
+                                      </ObjectAnimationUsingKeyFrames>
+                                      <ObjectAnimationUsingKeyFrames Storyboard.TargetName="ContentRoot" Storyboard.TargetProperty="(Grid.ColumnSpan)">
+                                          <DiscreteObjectKeyFrame KeyTime="0:0:0" Value="1" />
+                                      </ObjectAnimationUsingKeyFrames>
+                                      <ObjectAnimationUsingKeyFrames Storyboard.TargetName="PaneRoot" Storyboard.TargetProperty="Visibility">
+                                          <DiscreteObjectKeyFrame KeyTime="0:0:0" Value="Visible" />
+                                      </ObjectAnimationUsingKeyFrames>
+                                      <ObjectAnimationUsingKeyFrames Storyboard.TargetName="HCPaneBorder" Storyboard.TargetProperty="Visibility">
+                                          <DiscreteObjectKeyFrame KeyTime="0:0:0" Value="Visible" />
+                                      </ObjectAnimationUsingKeyFrames>
+                                      <ObjectAnimationUsingKeyFrames Storyboard.TargetName="LightDismissLayer" Storyboard.TargetProperty="Visibility">
+                                          <DiscreteObjectKeyFrame KeyTime="0:0:0" Value="Visible" />
+                                      </ObjectAnimationUsingKeyFrames>
+                                  </Storyboard>
+                              </VisualState>
+                              <VisualState x:Name="OpenCompactOverlayRight">
+                                  <Storyboard>
+                                      <ObjectAnimationUsingKeyFrames Storyboard.TargetName="ColumnDefinition1" Storyboard.TargetProperty="Width">
+                                          <DiscreteObjectKeyFrame KeyTime="0:0:0" Value="*" />
+                                      </ObjectAnimationUsingKeyFrames>
+                                      <ObjectAnimationUsingKeyFrames Storyboard.TargetName="ColumnDefinition2" Storyboard.TargetProperty="Width">
+                                          <DiscreteObjectKeyFrame KeyTime="0:0:0" Value="{Binding RelativeSource={RelativeSource TemplatedParent}, Path=TemplateSettings.CompactPaneGridLength, FallbackValue=0}" />
+                                      </ObjectAnimationUsingKeyFrames>
+                                      <ObjectAnimationUsingKeyFrames Storyboard.TargetName="ContentRoot" Storyboard.TargetProperty="(Grid.ColumnSpan)">
+                                          <DiscreteObjectKeyFrame KeyTime="0:0:0" Value="1" />
+                                      </ObjectAnimationUsingKeyFrames>
+                                      <ObjectAnimationUsingKeyFrames Storyboard.TargetName="PaneRoot" Storyboard.TargetProperty="Visibility">
+                                          <DiscreteObjectKeyFrame KeyTime="0:0:0" Value="Visible" />
+                                      </ObjectAnimationUsingKeyFrames>
+                                      <ObjectAnimationUsingKeyFrames Storyboard.TargetName="PaneRoot" Storyboard.TargetProperty="HorizontalAlignment">
+                                          <DiscreteObjectKeyFrame KeyTime="0:0:0" Value="Right" />
+                                      </ObjectAnimationUsingKeyFrames>
+                                      <ObjectAnimationUsingKeyFrames Storyboard.TargetName="HCPaneBorder" Storyboard.TargetProperty="HorizontalAlignment">
+                                          <DiscreteObjectKeyFrame KeyTime="0:0:0" Value="Left" />
+                                      </ObjectAnimationUsingKeyFrames>
+                                      <ObjectAnimationUsingKeyFrames Storyboard.TargetName="HCPaneBorder" Storyboard.TargetProperty="Visibility">
+                                          <DiscreteObjectKeyFrame KeyTime="0:0:0" Value="Visible" />
+                                      </ObjectAnimationUsingKeyFrames>
+                                      <ObjectAnimationUsingKeyFrames Storyboard.TargetName="LightDismissLayer" Storyboard.TargetProperty="Visibility">
+                                          <DiscreteObjectKeyFrame KeyTime="0:0:0" Value="Visible" />
+                                      </ObjectAnimationUsingKeyFrames>
+                                  </Storyboard>
+                              </VisualState>
+                          </VisualStateGroup>
+                          <VisualStateGroup x:Name="OverlayVisibilityStates">
+                              <VisualState x:Name="OverlayNotVisible" />
+                              <VisualState x:Name="OverlayVisible">
+                                  <Storyboard>
+                                      <ObjectAnimationUsingKeyFrames Storyboard.TargetName="LightDismissLayer" Storyboard.TargetProperty="Fill">
+                                          <DiscreteObjectKeyFrame KeyTime="0:0:0" Value="{ThemeResource SplitViewLightDismissOverlayBackground}" />
+                                      </ObjectAnimationUsingKeyFrames>
+                                  </Storyboard>
+                              </VisualState>
+                          </VisualStateGroup>
+                      </VisualStateManager.VisualStateGroups>
+                      <Grid.ColumnDefinitions>
+                          <ColumnDefinition x:Name="ColumnDefinition1" Width="{Binding RelativeSource={RelativeSource TemplatedParent}, Path=TemplateSettings.OpenPaneGridLength, FallbackValue=0}" />
+                          <ColumnDefinition x:Name="ColumnDefinition2" Width="*" />
+                      </Grid.ColumnDefinitions>
+                      <Grid x:Name="PaneRoot"
+              Grid.ColumnSpan="2"
+              HorizontalAlignment="Left"
+              Visibility="Collapsed"
+              Background="{TemplateBinding PaneBackground}"
+              Width="{Binding RelativeSource={RelativeSource TemplatedParent}, Path=TemplateSettings.OpenPaneLength}"
+              Canvas.ZIndex="1">
+                          <Grid.BackgroundTransition>
+                              <BrushTransition />
+                          </Grid.BackgroundTransition>
+                          <Grid.Clip>
+                              <RectangleGeometry x:Name="PaneClipRectangle">
+                                  <RectangleGeometry.Transform>
+                                      <CompositeTransform x:Name="PaneClipRectangleTransform" />
+                                  </RectangleGeometry.Transform>
+                              </RectangleGeometry>
+                          </Grid.Clip>
+                          <Grid.RenderTransform>
+                              <CompositeTransform x:Name="PaneTransform" />
+                          </Grid.RenderTransform>
+                          <Border Child="{TemplateBinding Pane}" />
+                          <Rectangle x:Name="HCPaneBorder"
+                x:DeferLoadStrategy="Lazy"
+                Visibility="Collapsed"
+                Fill="{ThemeResource SystemControlForegroundTransparentBrush}"
+                Width="1"
+                HorizontalAlignment="Right" />
+                      </Grid>
+                      <Grid x:Name="ContentRoot" Grid.ColumnSpan="2">
+                          <Grid.RenderTransform>
+                              <CompositeTransform x:Name="ContentTransform" />
+                          </Grid.RenderTransform>
+                          <Border Child="{TemplateBinding Content}" />
+                          <Rectangle x:Name="LightDismissLayer" Fill="Transparent" Visibility="Collapsed" />
+                      </Grid>
+                  </Grid>
+              </ControlTemplate>
+          </Setter.Value>
+      </Setter>
+  </Style>
 </ResourceDictionary>

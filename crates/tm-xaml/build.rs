@@ -87,6 +87,7 @@ const FILTER: &[&str] = &[
     "Windows.UI.Xaml.Data.ICustomProperty",
     // Controls
     "Windows.UI.Xaml.Controls.TextBlock",
+    "Windows.UI.Xaml.TextTrimming",
     "Windows.UI.Xaml.Controls.TextBox",
     "Windows.UI.Xaml.Controls.AutoSuggestBox",
     "Windows.UI.Xaml.Controls.AutoSuggestBoxTextChangedEventArgs",

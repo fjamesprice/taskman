@@ -259,6 +259,28 @@ fn frame_thickness(hwnd: HWND) -> i32 {
     }
 }
 
+/// WM_GETMINMAXINFO (`TmWindowProc` 0x1400c2ab0): the minimum track size is 516 x 328 DIPs,
+/// the width growing by 60 DIPs per 1.25 of text scale above 1.0, scaled by the window's DPI.
+pub fn min_track_size(hwnd: HWND) -> (i32, i32) {
+    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as f64;
+    let extra = ((text_scale_factor() - 1.0) / 1.25 * 60.0) as i32;
+    (((516 + extra) as f64 * dpi / 96.0).round() as i32, (328.0 * dpi / 96.0).round() as i32)
+}
+
+/// Settings > Accessibility > Text size (HKCU\Software\Microsoft\Accessibility
+/// TextScaleFactor, percent; absent means 100).
+fn text_scale_factor() -> f64 {
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+    let mut v: u32 = 0;
+    let mut n = 4u32;
+    let r = unsafe { RegGetValueW(HKEY_CURRENT_USER, w!(r"Software\Microsoft\Accessibility"), w!("TextScaleFactor"), RRF_RT_REG_DWORD, None, Some(&mut v as *mut u32 as *mut _), Some(&mut n)) };
+    if r.is_ok() && v >= 100 {
+        v as f64 / 100.0
+    } else {
+        1.0
+    }
+}
+
 pub fn is_maximized(hwnd: HWND) -> bool {
     unsafe { IsZoomed(hwnd).as_bool() }
 }
