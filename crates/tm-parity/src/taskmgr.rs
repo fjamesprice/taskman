@@ -49,6 +49,12 @@ impl Proc {
     }
 
     /// Kernel + user time, 100 ns.
+    pub fn exit_code(&self) -> Option<u32> {
+        let mut c = 0u32;
+        unsafe { windows::Win32::System::Threading::GetExitCodeProcess(self.handle, &mut c) }.ok()?;
+        Some(c)
+    }
+
     pub fn cpu_time(&self) -> i64 {
         use windows::Win32::Foundation::FILETIME;
         let (mut a, mut b, mut k, mut u) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
@@ -233,6 +239,39 @@ pub fn wait_window(pid: u32, timeout: Duration) -> Option<HWND> {
             if unsafe { IsWindowVisible(h) }.as_bool() {
                 return Some(h);
             }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    None
+}
+
+/// Like `wait_window` for any top-level window class (the clone's is "TaskmanWindow").
+pub fn wait_window_class(pid: u32, class: &str, timeout: Duration) -> Option<HWND> {
+    struct S<'a> {
+        pid: u32,
+        class: &'a str,
+        found: Option<HWND>,
+    }
+    unsafe extern "system" fn cb(h: HWND, l: LPARAM) -> windows::core::BOOL {
+        let st = &mut *(l.0 as *mut S);
+        let mut cls = [0u16; 64];
+        let n = GetClassNameW(h, &mut cls);
+        let mut p = 0;
+        GetWindowThreadProcessId(h, Some(&mut p));
+        if p == st.pid && String::from_utf16_lossy(&cls[..n.max(0) as usize]) == st.class && IsWindowVisible(h).as_bool() {
+            st.found = Some(h);
+            return false.into();
+        }
+        true.into()
+    }
+    let t0 = Instant::now();
+    while t0.elapsed() < timeout {
+        let mut st = S { pid, class, found: None };
+        unsafe {
+            let _ = EnumWindows(Some(cb), LPARAM(&mut st as *mut S as isize));
+        }
+        if st.found.is_some() {
+            return st.found;
         }
         std::thread::sleep(Duration::from_millis(5));
     }

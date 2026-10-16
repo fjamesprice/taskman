@@ -5,7 +5,6 @@
 
 use crate::log;
 use std::collections::HashMap;
-use std::sync::mpsc;
 use tm_xaml::Windows::UI::Xaml::FrameworkElement;
 use tm_xaml::Windows::UI::Xaml::Hosting::ElementCompositionPreview;
 use windows::core::{w, Interface, Result, HSTRING};
@@ -43,7 +42,9 @@ impl Gfx {
     pub fn new(any_element: &FrameworkElement) -> Result<Self> {
         unsafe {
             let mut d3d: Option<ID3D11Device> = None;
-            let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+            // No driver worker threads: the NVIDIA driver otherwise starts ~25 threads per device
+            // for this small 2D workload (observed: 51 of 77 threads in nvwgf2umx.dll).
+            let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_SINGLETHREADED | D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS;
             let hw = D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, HMODULE::default(), flags, None, D3D11_SDK_VERSION, Some(&mut d3d), None, None);
             if hw.is_err() {
                 log!("hardware D3D11 device failed ({hw:?}); using WARP");
@@ -214,7 +215,7 @@ pub fn utf16(s: &str, buf: &mut Vec<u16>) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Process icons: extracted on a background thread (file I/O), turned into D2D bitmaps on the UI
+// Process icons: extracted on a thread-pool thread (file I/O), turned into D2D bitmaps on the UI
 // thread when the result arrives.
 
 pub struct IconResult {
@@ -224,38 +225,75 @@ pub struct IconResult {
 }
 
 pub struct IconCache {
-    tx: mpsc::Sender<(String, u32)>,
-    rx: mpsc::Receiver<IconResult>,
+    shared: std::sync::Arc<IconShared>,
     bitmaps: HashMap<(String, u32), Option<ID2D1Bitmap1>>,
 }
 
+struct IconShared {
+    /// Pending requests and whether a thread-pool callback is draining them.
+    queue: std::sync::Mutex<(std::collections::VecDeque<(String, u32)>, bool)>,
+    results: std::sync::Mutex<Vec<IconResult>>,
+    notify: Box<dyn Fn() + Send + Sync>,
+}
+
+/// Drains the request queue on a system thread-pool thread (no dedicated thread).
+unsafe extern "system" fn icon_worker(_: windows::Win32::System::Threading::PTP_CALLBACK_INSTANCE, ctx: *mut core::ffi::c_void) {
+    let shared = unsafe { std::sync::Arc::from_raw(ctx as *const IconShared) };
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
+    let wic: Option<IWICImagingFactory> = unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok() };
+    let fallback = stock_application_icon();
+    loop {
+        let next = {
+            let mut q = shared.queue.lock().unwrap();
+            let n = q.0.pop_front();
+            if n.is_none() {
+                q.1 = false;
+            }
+            n
+        };
+        let Some((key, size)) = next else { break };
+        let path = if key.is_empty() { fallback.clone() } else { key.clone() };
+        let mut pixels = wic.as_ref().and_then(|w| extract(w, &path, size));
+        if pixels.is_none() && !fallback.is_empty() && path != fallback {
+            pixels = wic.as_ref().and_then(|w| extract(w, &fallback, size));
+        }
+        shared.results.lock().unwrap().push(IconResult { key, size, pixels });
+        (shared.notify)();
+    }
+    drop(wic);
+    unsafe { windows::Win32::System::Com::CoUninitialize() };
+}
+
 impl IconCache {
-    /// `notify` runs on the loader thread after each result (it posts a window message).
-    pub fn new(notify: impl Fn() + Send + 'static) -> Self {
-        let (tx, req_rx) = mpsc::channel::<(String, u32)>();
-        let (res_tx, rx) = mpsc::channel::<IconResult>();
-        std::thread::Builder::new()
-            .name("tm-icons".into())
-            .spawn(move || {
-                unsafe {
-                    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    /// `notify` runs on a pool thread after each result (it posts a window message).
+    pub fn new(notify: impl Fn() + Send + Sync + 'static) -> Self {
+        let shared = std::sync::Arc::new(IconShared {
+            queue: std::sync::Mutex::new((std::collections::VecDeque::new(), false)),
+            results: std::sync::Mutex::new(Vec::new()),
+            notify: Box::new(notify),
+        });
+        IconCache { shared, bitmaps: HashMap::new() }
+    }
+
+    fn request(&self, key: String, size: u32) {
+        let start = {
+            let mut q = self.shared.queue.lock().unwrap();
+            q.0.push_back((key, size));
+            let start = !q.1;
+            q.1 = true;
+            start
+        };
+        if start {
+            let ctx = std::sync::Arc::into_raw(self.shared.clone()) as *mut core::ffi::c_void;
+            unsafe {
+                if windows::Win32::System::Threading::TrySubmitThreadpoolCallback(Some(icon_worker), Some(ctx), None).is_err() {
+                    drop(std::sync::Arc::from_raw(ctx as *const IconShared));
+                    self.shared.queue.lock().unwrap().1 = false;
                 }
-                let wic: Option<IWICImagingFactory> = unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok() };
-                let fallback = stock_application_icon();
-                while let Ok((key, size)) = req_rx.recv() {
-                    let path = if key.is_empty() { fallback.clone() } else { key.clone() };
-                    let mut pixels = wic.as_ref().and_then(|w| extract(w, &path, size));
-                    if pixels.is_none() && !fallback.is_empty() && path != fallback {
-                        pixels = wic.as_ref().and_then(|w| extract(w, &fallback, size));
-                    }
-                    if res_tx.send(IconResult { key, size, pixels }).is_err() {
-                        break;
-                    }
-                    notify();
-                }
-            })
-            .expect("spawn icon thread");
-        IconCache { tx, rx, bitmaps: HashMap::new() }
+            }
+        }
     }
 
     /// The bitmap for an image path at `size` pixels, or None while it is loading. An empty
@@ -266,7 +304,7 @@ impl IconCache {
             Some(b) => b.clone(),
             None => {
                 self.bitmaps.insert(k, None);
-                let _ = self.tx.send((path.to_string(), size));
+                self.request(path.to_string(), size);
                 None
             }
         }
@@ -275,7 +313,8 @@ impl IconCache {
     /// Takes finished extractions; returns true if any arrived.
     pub fn pump(&mut self, gfx: &Gfx) -> bool {
         let mut any = false;
-        while let Ok(r) = self.rx.try_recv() {
+        let results = std::mem::take(&mut *self.shared.results.lock().unwrap());
+        for r in results {
             any = true;
             let bmp = r.pixels.as_ref().and_then(|p| gfx.bitmap_from_pbgra(r.size, r.size, p));
             self.bitmaps.insert((r.key, r.size), bmp);

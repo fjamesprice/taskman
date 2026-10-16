@@ -21,11 +21,20 @@ pub struct Sampler {
 }
 
 impl Sampler {
-    /// Starts the thread. Each published snapshot is also sent to `on_sample`'s channel.
+    /// Starts the thread. Each published snapshot is also sent to the returned channel.
     pub fn start(features: Features, opts: Options, rate: RefreshRate) -> (Self, Receiver<Arc<Snapshot>>) {
+        let (stx, srx) = mpsc::channel::<Arc<Snapshot>>();
+        let s = Self::start_with(features, opts, rate, move |snap| {
+            let _ = stx.send(snap);
+        });
+        (s, srx)
+    }
+
+    /// Starts the thread and calls `on_sample` on it with each snapshot (the UI builds its
+    /// views there instead of on a thread of its own).
+    pub fn start_with(features: Features, opts: Options, rate: RefreshRate, mut on_sample: impl FnMut(Arc<Snapshot>) + Send + 'static) -> Self {
         let latest = Arc::new(RwLock::new(None));
         let (tx, rx) = mpsc::channel::<Cmd>();
-        let (stx, srx) = mpsc::channel::<Arc<Snapshot>>();
         let l2 = latest.clone();
         let thread = std::thread::Builder::new()
             .name("tm-sampler".into())
@@ -56,9 +65,7 @@ impl Sampler {
                     if take {
                         let s = Arc::new(c.sample());
                         *l2.write().unwrap() = Some(s.clone());
-                        if stx.send(s).is_err() {
-                            // nobody listening; keep publishing to `latest`
-                        }
+                        on_sample(s);
                         if let Some(iv) = rate.interval() {
                             next += iv;
                             let now = Instant::now();
@@ -70,7 +77,7 @@ impl Sampler {
                 }
             })
             .expect("spawn sampler");
-        (Sampler { latest, tx, thread: Some(thread) }, srx)
+        Sampler { latest, tx, thread: Some(thread) }
     }
 
     pub fn latest(&self) -> Option<Arc<Snapshot>> {

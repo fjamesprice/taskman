@@ -9,6 +9,7 @@ pub mod gfx;
 pub mod grid;
 pub mod mdd;
 pub mod perf;
+pub mod profile;
 pub mod shell;
 pub mod theme;
 pub mod vm;

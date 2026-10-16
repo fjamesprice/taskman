@@ -146,7 +146,7 @@ fn thread_cpu_100ns() -> i64 {
     f(k) + f(u)
 }
 
-/// Opens and queries new processes on up to 8 threads (each with COM initialized, as the app
+/// Opens and queries new processes on up to 4 threads (each with COM initialized, as the app
 /// name lookups need it). Small batches stay on the calling thread.
 fn query_static_parallel(keys: &[(u32, i64)]) -> HashMap<(u32, i64), (Option<procinfo::ProcHandle>, StaticInfo)> {
     let one = |&(pid, ct): &(u32, i64)| {
@@ -157,7 +157,9 @@ fn query_static_parallel(keys: &[(u32, i64)]) -> HashMap<(u32, i64), (Option<pro
     if keys.len() < 16 {
         return keys.iter().map(one).collect();
     }
-    let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(2, 8);
+    // Four workers: most of the gain (330 -> ~190 ms for the first sample here) without the
+    // extra shell and thread-pool threads that wider fan-out leaves behind for a minute.
+    let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(2, 4);
     // Work-stealing over a shared index: a few packaged apps cost far more than the rest.
     let next = std::sync::atomic::AtomicUsize::new(0);
     std::thread::scope(|s| {

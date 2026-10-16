@@ -16,14 +16,25 @@ pub fn has_package_identity() -> bool {
     unsafe { GetCurrentPackageFullName(&mut len, None) != windows::Win32::Foundation::APPMODEL_ERROR_NO_PACKAGE }
 }
 
-/// Adds the WinUI 2.8 framework to the package graph and makes sure `resources.pri` next to the
-/// exe matches the resolved framework. Returns the framework's package full name.
+/// Adds a WinUI 2 framework to the package graph (CBS, else the Store 2.8 package) and makes
+/// sure `resources.pri` next to the exe matches it. Returns the framework's package full name.
 pub fn add_winui() -> Result<String> {
+    let force_store = std::env::var_os("TM_WINUI_STORE").is_some();
+    if !force_store {
+        match add(w!("Microsoft.UI.Xaml.CBS_8wekyb3d8bbwe"), 9u64 << 48) {
+            Ok(n) => return Ok(n),
+            Err(e) => log!("Microsoft.UI.Xaml.CBS unavailable ({e:?}); using Microsoft.UI.Xaml.2.8"),
+        }
+    }
+    add(w!("Microsoft.UI.Xaml.2.8_8wekyb3d8bbwe"), MIN_VERSION)
+}
+
+fn add(family: PCWSTR, min_version: u64) -> Result<String> {
     unsafe {
         let id = TryCreatePackageDependency(
             windows::Win32::Security::PSID::default(),
-            w!("Microsoft.UI.Xaml.2.8_8wekyb3d8bbwe"),
-            PACKAGE_VERSION { Anonymous: PACKAGE_VERSION_0 { Version: MIN_VERSION } },
+            family,
+            PACKAGE_VERSION { Anonymous: PACKAGE_VERSION_0 { Version: min_version } },
             PackageDependencyProcessorArchitectures_X64,
             PackageDependencyLifetimeKind_Process,
             PCWSTR::null(),
@@ -47,6 +58,9 @@ pub fn add_winui() -> Result<String> {
 }
 
 fn sync_resources_pri(src: &std::path::Path) {
+    if std::env::var_os("TM_NO_PRI_SYNC").is_some() {
+        return;
+    }
     let Ok(exe) = std::env::current_exe() else { return };
     let dst = exe.with_file_name("resources.pri");
     let same = match (std::fs::metadata(src), std::fs::metadata(&dst)) {

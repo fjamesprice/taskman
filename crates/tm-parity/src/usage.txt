@@ -5,6 +5,8 @@ tm-parity: compare the Task Manager clone with the real Task Manager (run elevat
   tm-parity numbers [--rate low|normal|high] [--ticks N] [--tabs processes,details] [--attach] [--disk-load MBPS] [--out DIR]
   tm-parity perf    [--rate normal] [--seconds 60] [--out DIR]
   tm-parity dump    [--out DIR]
+  tm-parity perf-clone [--rate normal] [--seconds 60] [--out DIR]
+      the clone (taskman.exe next to tm-parity.exe): 5 startups, then steady state maximized; no elevation needed
   tm-parity compare DIR      re-run the comparison on saved capture-*.json files (no elevation needed)
 
 The real settings.json is backed up into the output folder and restored when the run ends.

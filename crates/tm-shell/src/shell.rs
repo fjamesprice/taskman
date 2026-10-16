@@ -257,6 +257,7 @@ fn find<T: Interface>(root: &FrameworkElement, name: &str) -> Result<T> {
 /// Runs the shell until the window closes. Returns the process exit code.
 pub fn run(cfg: Config) -> Result<i32> {
     log!("shell start");
+    let profiler = crate::profile::Profiler::start();
     unsafe { RoInitialize(RO_INIT_SINGLETHREADED)? };
     let mut settings = Settings::load(&cfg.settings_path).unwrap_or_default();
     let rate = settings.refresh_rate();
@@ -412,6 +413,9 @@ pub fn run(cfg: Config) -> Result<i32> {
     }
     with_shell(|sh| sh.glass.layout(sh.hwnd));
     log!("window shown");
+    if let Some(p) = profiler {
+        p.finish();
+    }
     if let Some(s) = cfg.exit_after {
         unsafe {
             SetTimer(Some(hwnd), 1, (s * 1000.0) as u32, None);

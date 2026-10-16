@@ -60,32 +60,29 @@ pub struct DataPump {
 impl DataPump {
     pub fn start(rate: RefreshRate, self_pid: u32) -> Self {
         let opts = Options { defer_gpu: true, ..Options::default() };
-        let (sampler, rx) = Sampler::start(Features::read(), opts, rate);
         let latest: Arc<Mutex<Option<Arc<UiData>>>> = Arc::new(Mutex::new(None));
         let hwnd = Arc::new(AtomicIsize::new(0));
         let (l2, h2) = (latest.clone(), hwnd.clone());
-        std::thread::Builder::new()
-            .name("tm-model".into())
-            .spawn(move || {
-                let nf = NumberFormat::from_user_locale();
-                let mut history = History::default();
-                while let Ok(snap) = rx.recv() {
-                    let t0 = std::time::Instant::now();
-                    let tree = views::build_tree(&snap, self_pid);
-                    let processes = views::processes_view(&snap, &tree, &nf);
-                    let details = views::details_rows(&snap, &nf);
-                    record(&mut history, &snap);
-                    let data = UiData { snap: snap.clone(), processes, details, history: history.clone(), build_us: t0.elapsed().as_micros() as u64 };
-                    *l2.lock().unwrap() = Some(Arc::new(data));
-                    let h = h2.load(Ordering::Acquire);
-                    if h != 0 {
-                        unsafe {
-                            let _ = PostMessageW(Some(HWND(h as *mut _)), WM_APP_DATA, WPARAM(0), LPARAM(0));
-                        }
-                    }
+        let mut nf: Option<NumberFormat> = None;
+        let mut history = History::default();
+        // Views are built on the sampler thread right after each sample (one thread fewer than a
+        // separate model thread; the UI thread only swaps the Arc).
+        let sampler = Sampler::start_with(Features::read(), opts, rate, move |snap| {
+            let t0 = std::time::Instant::now();
+            let nf = nf.get_or_insert_with(NumberFormat::from_user_locale);
+            let tree = views::build_tree(&snap, self_pid);
+            let processes = views::processes_view(&snap, &tree, nf);
+            let details = views::details_rows(&snap, nf);
+            record(&mut history, &snap);
+            let data = UiData { snap: snap.clone(), processes, details, history: history.clone(), build_us: t0.elapsed().as_micros() as u64 };
+            *l2.lock().unwrap() = Some(Arc::new(data));
+            let h = h2.load(Ordering::Acquire);
+            if h != 0 {
+                unsafe {
+                    let _ = PostMessageW(Some(HWND(h as *mut _)), WM_APP_DATA, WPARAM(0), LPARAM(0));
                 }
-            })
-            .expect("spawn model thread");
+            }
+        });
         DataPump { sampler, latest, hwnd }
     }
 

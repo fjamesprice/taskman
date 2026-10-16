@@ -670,6 +670,85 @@ fn cmd_perf(a: &Args, log: &mut Log) -> Result<Value, String> {
     }))
 }
 
+/// The clone: startup (window visible, first XAML frame, populated grid from taskman.log's
+/// STARTUP line, all relative to process creation) over several launches, then steady-state
+/// cost on the maximized Processes page. Runs unelevated (the clone doesn't auto-elevate).
+fn cmd_perf_clone(a: &Args, log: &mut Log) -> Result<Value, String> {
+    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, ShowWindow, SW_MAXIMIZE, WM_CLOSE};
+    let rate_ms = tm_settings::RefreshRate::to_json(a.rate);
+    let exe = exe_dir().join("taskman.exe");
+    let dir = a.out.join("clone");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let settings = dir.join("settings.json");
+    let rate_json = serde_json::json!({ "RefreshRate": rate_ms });
+    std::fs::write(&settings, serde_json::to_vec(&rate_json).unwrap()).map_err(|e| e.to_string())?;
+    let launch = |logf: &Path| -> Result<(taskmgr::Proc, Instant), String> {
+        let mut cmd: Vec<u16> = format!("\"{}\" --settings \"{}\" --log \"{}\"", exe.display(), settings.display(), logf.display()).encode_utf16().chain(Some(0)).collect();
+        let si = windows::Win32::System::Threading::STARTUPINFOW { cb: std::mem::size_of::<windows::Win32::System::Threading::STARTUPINFOW>() as u32, ..Default::default() };
+        let mut pi = windows::Win32::System::Threading::PROCESS_INFORMATION::default();
+        let t0 = Instant::now();
+        unsafe {
+            windows::Win32::System::Threading::CreateProcessW(
+                windows::core::PCWSTR::null(),
+                Some(windows::core::PWSTR(cmd.as_mut_ptr())),
+                None,
+                None,
+                false,
+                windows::Win32::System::Threading::PROCESS_CREATION_FLAGS(0),
+                None,
+                windows::core::PCWSTR::null(),
+                &si,
+                &mut pi,
+            )
+            .map_err(|e| e.to_string())?;
+            let _ = windows::Win32::Foundation::CloseHandle(pi.hThread);
+        }
+        Ok((taskmgr::Proc { pid: pi.dwProcessId, handle: pi.hProcess }, t0))
+    };
+    let close = |p: &taskmgr::Proc, h: windows::Win32::Foundation::HWND| {
+        unsafe {
+            let _ = PostMessageW(Some(h), WM_CLOSE, windows::Win32::Foundation::WPARAM(0), windows::Win32::Foundation::LPARAM(0));
+        }
+        p.wait(10_000);
+    };
+    let mut startups = Vec::new();
+    for run in 0..5 {
+        let logf = dir.join(format!("startup-{run}.log"));
+        let _ = std::fs::remove_file(&logf);
+        let (p, t0) = launch(&logf)?;
+        let h = taskmgr::wait_window_class(p.pid, "TaskmanWindow", Duration::from_secs(20)).ok_or("taskman window did not appear")?;
+        let window_ms = t0.elapsed().as_secs_f64() * 1e3;
+        let mut line = None;
+        let tw = Instant::now();
+        while tw.elapsed() < Duration::from_secs(20) && line.is_none() {
+            line = std::fs::read_to_string(&logf).ok().and_then(|t| t.lines().find(|l| l.contains("STARTUP")).map(str::to_string));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let num = |k: &str| line.as_deref().and_then(|l| l.split(k).nth(1)).and_then(|r| r.split_whitespace().next()).and_then(|v| v.parse::<f64>().ok());
+        let (ff, pop) = (num("first_frame_ms="), num("populated_ms="));
+        log.line(format!("perf-clone: run {run}: window {window_ms:.0} ms, first frame {ff:?} ms, populated grid {pop:?} ms"));
+        startups.push(json!({ "run": run, "window_ms": window_ms, "first_frame_ms": ff, "populated_grid_ms": pop }));
+        close(&p, h);
+        std::thread::sleep(Duration::from_secs(2));
+    }
+    let logf = dir.join("steady.log");
+    let (p, _) = launch(&logf)?;
+    let h = taskmgr::wait_window_class(p.pid, "TaskmanWindow", Duration::from_secs(20)).ok_or("taskman window did not appear")?;
+    unsafe {
+        let _ = ShowWindow(h, SW_MAXIMIZE);
+    }
+    log.line(format!("perf-clone: measuring taskman for {} s at {rate_ms} ms", a.seconds));
+    let steady = measure(&p, Duration::from_secs(10), Duration::from_secs(a.seconds), rate_ms);
+    log.line(format!("perf-clone: taskman {steady}"));
+    close(&p, h);
+    let exit = p.exit_code();
+    Ok(json!({
+        "rate_ms": rate_ms,
+        "elevated": tm_data::collector::is_elevated(),
+        "taskman": { "startup": startups, "steady": steady, "exit_code": exit, "note": "clone on the Processes page, window maximized for the steady-state window" },
+    }))
+}
+
 fn read_grid_quick(u: &uia::Uia, hwnd: windows::Win32::Foundation::HWND) -> Result<(usize, ()), String> {
     let root = u.element_from_hwnd(hwnd).map_err(|e| e.to_string())?;
     let (n, _) = u.snapshot(&root).map_err(|e| e.to_string())?;
@@ -718,6 +797,18 @@ fn main() {
                 let _ = std::fs::write(dir.join(format!("report-{name}.md")), &md);
                 write_json(&dir.join(format!("report-{name}.json")), &serde_json::to_value(&reps).unwrap());
                 println!("{}", md);
+            }
+        }
+        return;
+    }
+    if a.cmd == "perf-clone" {
+        std::fs::create_dir_all(&a.out).expect("create output directory");
+        let mut log = Log { file: std::fs::File::create(a.out.join("log-clone.txt")).expect("log file") };
+        match cmd_perf_clone(&a, &mut log) {
+            Ok(v) => write_json(&a.out.join("perf-clone.json"), &v),
+            Err(e) => {
+                log.line(format!("perf-clone failed: {e}"));
+                std::process::exit(1);
             }
         }
         return;
