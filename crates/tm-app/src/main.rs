@@ -25,9 +25,6 @@ fn main() {
             std::process::exit(1);
         }
     };
-    tm_shell::log::init(&a.log.clone().unwrap_or_else(|| exe.with_file_name("taskman.log")));
-    tm_shell::log!("taskman {} args {:?}", env!("CARGO_PKG_VERSION"), std::env::args().skip(1).collect::<Vec<_>>());
-
     // Run as administrator: the old instance exits right after launching this one; wait for
     // it so the single-instance check below doesn't hand the activation back to it.
     if let Some(pid) = a.relaunch_from {
@@ -39,13 +36,13 @@ fn main() {
         }
     }
 
-    let _mutex = match single_instance(a.start_page) {
-        Some(m) => m,
-        None => {
-            tm_shell::log!("another instance took over");
-            std::process::exit(0);
-        }
+    let Some(_mutex) = single_instance(a.start_page) else {
+        std::process::exit(0);
     };
+    // After the single-instance check, so a second launch doesn't truncate the running
+    // instance's log.
+    tm_shell::log::init(&a.log.clone().unwrap_or_else(|| exe.with_file_name("taskman.log")));
+    tm_shell::log!("taskman {} args {:?}", env!("CARGO_PKG_VERSION"), std::env::args().skip(1).collect::<Vec<_>>());
 
     let settings_path = a.settings.clone().or_else(tm_settings::Settings::clone_path).unwrap_or_else(|| PathBuf::from("settings.json"));
     let cfg = tm_shell::Config {
@@ -83,7 +80,7 @@ fn single_instance(page: Option<PageId>) -> Option<HANDLE> {
             let mut pid = 0u32;
             GetWindowThreadProcessId(h, Some(&mut pid));
             let _ = AllowSetForegroundWindow(pid);
-            let wp = page.map(|p| p.index() as usize).unwrap_or(usize::MAX);
+            let wp = page.map(|p| p.activation_id()).unwrap_or(usize::MAX);
             let mut res = 0usize;
             let r = SendMessageTimeoutW(h, WM_TM_ACTIVATE, WPARAM(wp), LPARAM(0), SMTO_ABORTIFHUNG, 10_000, Some(&mut res));
             if r.0 != 0 && res == WM_TM_ACTIVATE as usize {

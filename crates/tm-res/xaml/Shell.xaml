@@ -67,8 +67,6 @@
     <muxc:NavigationView.Resources>
       <SolidColorBrush x:Key="NavigationViewExpandedPaneBackground" Color="Transparent" />
       <SolidColorBrush x:Key="NavigationViewDefaultPaneBackground" Color="Transparent" />
-      <StaticResource x:Key="NavigationViewContentBackground" ResourceKey="AppBackgroundFillColorBrush" />
-      <StaticResource x:Key="NavigationViewContentGridBorderBrush" ResourceKey="AppBackgroundBorderBrush" />
       <Thickness x:Key="NavigationViewContentGridBorderThickness">1,1,0,0</Thickness>
       <CornerRadius x:Key="NavigationViewContentGridCornerRadius">8,0,0,0</CornerRadius>
       <Thickness x:Key="NavigationViewContentMargin">0,0,0,0</Thickness>

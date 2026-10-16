@@ -4,7 +4,8 @@
 //! with 47033. Matching is case-insensitive (inferred).
 //!
 //! Clone-only flags (long form only, not in the original's table): `--exit-after <s>`,
-//! `--log <path>`, `--settings <path>`, `--relaunch-from <pid>`.
+//! `--log <path>`, `--settings <path>`, `--relaunch-from <pid>`, `--page <name>` (Processes,
+//! Performance, AppHistory, StartupApps, Users, Details, Services, Settings).
 
 use std::path::PathBuf;
 use tm_shell::PageId;
@@ -39,7 +40,7 @@ const FLAGS: &[(&str, &str)] = &[
     ("lm", "low-memory"),
 ];
 
-const CLONE_FLAGS: &[&str] = &["exit-after", "log", "settings", "relaunch-from"];
+const CLONE_FLAGS: &[&str] = &["exit-after", "log", "settings", "relaunch-from", "page"];
 
 pub fn parse(it: impl Iterator<Item = String>) -> Result<Args, String> {
     let tokens: Vec<String> = it.collect();
@@ -87,6 +88,7 @@ pub fn parse(it: impl Iterator<Item = String>) -> Result<Args, String> {
             "log" => a.log = first.map(PathBuf::from),
             "settings" => a.settings = first.map(PathBuf::from),
             "relaunch-from" => a.relaunch_from = first.and_then(|v| v.parse().ok()),
+            "page" => a.start_page = first.and_then(|v| PageId::from_name(&v)),
             n => a.entry_point = n.parse().ok(),
         }
         i = j;

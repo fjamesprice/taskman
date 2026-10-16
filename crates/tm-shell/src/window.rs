@@ -17,7 +17,6 @@ use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow, GetSystemMetricsForDpi};
-use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub const CLASS_NAME: PCWSTR = w!("TaskmanWindow");
@@ -239,42 +238,99 @@ pub unsafe fn nc_hit_test(hwnd: HWND, wp: WPARAM, lp: LPARAM) -> LRESULT {
     }
 }
 
-/// Subclasses every window of the island so title-bar hits outside the filter box return
-/// HTTRANSPARENT and reach the frame (drag, caption buttons, snap layouts, system menu).
-pub fn subclass_island(island: HWND) {
-    unsafe {
-        let _ = SetWindowSubclass(island, Some(island_proc), 1, 0);
-        let _ = EnumChildWindows(Some(island), Some(enum_child), LPARAM(0));
-    }
+/// "Glass" windows over the title bar (the original's `CreateGlassWindows` and
+/// `FilterControlGlassWindow`): invisible layered children above the island that answer
+/// WM_NCHITTEST with the frame's codes and forward non-client mouse messages to the main
+/// window, so the title bar drags, resizes, shows the system menu and drives the caption
+/// buttons while the filter box underneath stays a normal XAML control. Three of them: left
+/// of the filter box, right of it (including the caption buttons), and the top resize band
+/// above it. (Subclassing the island's own windows instead breaks its UI Automation tree.)
+pub struct Glass {
+    windows: [HWND; 3],
 }
 
-unsafe extern "system" fn enum_child(h: HWND, _: LPARAM) -> windows_core::BOOL {
-    unsafe {
-        let _ = SetWindowSubclass(h, Some(island_proc), 1, 0);
-    }
-    windows_core::BOOL(1)
-}
+const GLASS_CLASS: PCWSTR = w!("TaskmanGlassWindow");
 
-unsafe extern "system" fn island_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _id: usize, _data: usize) -> LRESULT {
-    unsafe {
-        if msg == WM_NCHITTEST {
-            let main = MAIN.with(|c| c.get());
-            if !main.is_invalid() {
-                let mut pt = POINT { x: (lp.0 & 0xffff) as i16 as i32, y: ((lp.0 >> 16) & 0xffff) as i16 as i32 };
-                let _ = ScreenToClient(main, &mut pt);
-                let scale = scale_for(main);
-                let in_title = (pt.y as f32) < TITLE_BAR_DIP * scale;
-                let fr = FILTER_RECT.with(|c| c.get());
-                let in_filter = pt.x >= fr.left && pt.x < fr.right && pt.y >= fr.top && pt.y < fr.bottom;
-                // The top resize band takes precedence over the filter box too.
-                let border = frame_thickness(main);
-                let in_border = !is_maximized(main) && pt.y < border;
-                if in_border || (in_title && !in_filter) {
-                    return LRESULT(HTTRANSPARENT as isize);
-                }
+impl Glass {
+    pub fn create(main: HWND) -> Result<Glass> {
+        unsafe {
+            let hinst = windows::Win32::System::LibraryLoader::GetModuleHandleW(None)?;
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                style: CS_DBLCLKS,
+                lpfnWndProc: Some(glass_proc),
+                hInstance: hinst.into(),
+                lpszClassName: GLASS_CLASS,
+                hCursor: LoadCursorW(None, IDC_ARROW)?,
+                ..Default::default()
+            };
+            RegisterClassExW(&wc);
+            let mut windows = [HWND::default(); 3];
+            for w in windows.iter_mut() {
+                *w = CreateWindowExW(
+                    WS_EX_LAYERED | WS_EX_NOREDIRECTIONBITMAP,
+                    GLASS_CLASS,
+                    PCWSTR::null(),
+                    WS_CHILD | WS_VISIBLE,
+                    0,
+                    0,
+                    0,
+                    0,
+                    Some(main),
+                    None,
+                    Some(hinst.into()),
+                    None,
+                )?;
+            }
+            Ok(Glass { windows })
+        }
+    }
+
+    /// Positions the windows around the filter box (client pixels of the main window).
+    pub fn layout(&self, main: HWND) {
+        unsafe {
+            let mut rc = RECT::default();
+            let _ = GetClientRect(main, &mut rc);
+            let title = (TITLE_BAR_DIP * scale_for(main)).round() as i32;
+            let fr = FILTER_RECT.with(|c| c.get());
+            let (l, r) = if fr.right > fr.left { (fr.left, fr.right) } else { (rc.right / 2, rc.right / 2) };
+            let border = if is_maximized(main) { 0 } else { frame_thickness(main) };
+            let rects = [(0, 0, l, title), (r, 0, rc.right - r, title), (l, 0, r - l, border.min(fr.top.max(0)))];
+            for (h, (x, y, w, hh)) in self.windows.iter().zip(rects) {
+                let _ = SetWindowPos(*h, Some(HWND_TOP), x, y, w.max(0), hh.max(0), SWP_NOACTIVATE | SWP_SHOWWINDOW);
             }
         }
-        DefSubclassProc(hwnd, msg, wp, lp)
+    }
+}
+
+unsafe extern "system" fn glass_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        let main = MAIN.with(|c| c.get());
+        match msg {
+            WM_NCHITTEST if !main.is_invalid() => {
+                let r = nc_hit_test(main, wp, lp);
+                // Inside the main window's client area the frame codes apply; anything else
+                // the frame would call "client" is still title bar here.
+                if r.0 as u32 == HTCLIENT {
+                    LRESULT(HTCAPTION as isize)
+                } else {
+                    r
+                }
+            }
+            WM_NCMOUSEMOVE => {
+                let mut tme = windows::Win32::UI::Input::KeyboardAndMouse::TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<windows::Win32::UI::Input::KeyboardAndMouse::TRACKMOUSEEVENT>() as u32,
+                    dwFlags: windows::Win32::UI::Input::KeyboardAndMouse::TME_LEAVE | windows::Win32::UI::Input::KeyboardAndMouse::TME_NONCLIENT,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                let _ = windows::Win32::UI::Input::KeyboardAndMouse::TrackMouseEvent(&mut tme);
+                SendMessageW(main, msg, Some(wp), Some(lp))
+            }
+            WM_NCMOUSELEAVE | WM_NCLBUTTONDOWN | WM_NCLBUTTONUP | WM_NCLBUTTONDBLCLK | WM_NCRBUTTONDOWN | WM_NCRBUTTONUP | WM_NCMBUTTONDOWN
+            | WM_NCMBUTTONUP | WM_NCXBUTTONDOWN | WM_NCXBUTTONUP => SendMessageW(main, msg, Some(wp), Some(lp)),
+            _ => DefWindowProcW(hwnd, msg, wp, lp),
+        }
     }
 }
 

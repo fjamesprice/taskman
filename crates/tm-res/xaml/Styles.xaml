@@ -11,17 +11,23 @@
       <!-- observed: content area and grid #FFFFFF in light -->
       <SolidColorBrush x:Key="AppBackgroundFillColorBrush" Color="#FFFFFFFF" />
       <SolidColorBrush x:Key="AppBackgroundBorderBrush" Color="#0F000000" />
+      <SolidColorBrush x:Key="NavigationViewContentBackground" Color="#FFFFFFFF" />
+      <SolidColorBrush x:Key="NavigationViewContentGridBorderBrush" Color="#0F000000" />
       <SolidColorBrush x:Key="TitleTextForeground" Color="#E4000000" />
     </ResourceDictionary>
     <ResourceDictionary x:Key="Dark">
       <!-- observed: content area and grid #191919, pane and title bar #202020, content border #1D1D1D -->
       <SolidColorBrush x:Key="AppBackgroundFillColorBrush" Color="#FF191919" />
       <SolidColorBrush x:Key="AppBackgroundBorderBrush" Color="#19000000" />
+      <SolidColorBrush x:Key="NavigationViewContentBackground" Color="#FF191919" />
+      <SolidColorBrush x:Key="NavigationViewContentGridBorderBrush" Color="#19000000" />
       <SolidColorBrush x:Key="TitleTextForeground" Color="#FFFFFFFF" />
     </ResourceDictionary>
     <ResourceDictionary x:Key="HighContrast">
       <SolidColorBrush x:Key="AppBackgroundFillColorBrush" Color="{ThemeResource SystemColorWindowColor}" />
       <SolidColorBrush x:Key="AppBackgroundBorderBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
+      <SolidColorBrush x:Key="NavigationViewContentBackground" Color="{ThemeResource SystemColorWindowColor}" />
+      <SolidColorBrush x:Key="NavigationViewContentGridBorderBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
       <SolidColorBrush x:Key="TitleTextForeground" Color="{ThemeResource SystemColorWindowTextColor}" />
     </ResourceDictionary>
   </ResourceDictionary.ThemeDictionaries>

@@ -74,6 +74,11 @@ impl PageId {
         }
     }
 
+    /// Case-insensitive tag lookup (`--page details`).
+    pub fn from_name(t: &str) -> Option<Self> {
+        PageId::NAV.into_iter().chain([PageId::Settings]).find(|p| p.tag().eq_ignore_ascii_case(t))
+    }
+
     fn from_tag(t: &str) -> Option<Self> {
         PageId::NAV.into_iter().chain([PageId::Settings]).find(|p| p.tag() == t)
     }
@@ -105,6 +110,15 @@ impl PageId {
         }
     }
 
+    /// wParam of the 0x4D3 activation message: the navigation index, 7 for Settings.
+    pub fn activation_id(self) -> usize {
+        if self == PageId::Settings {
+            7
+        } else {
+            self.index() as usize
+        }
+    }
+
     /// Index in the Default start page combo box and in the `DefaultStartPage` setting
     /// (`SettingsPage_DefaultPage_Option*Page2` order).
     pub fn from_index(i: u64) -> Option<Self> {
@@ -129,6 +143,7 @@ pub struct Config {
 #[derive(Debug)]
 enum Ev {
     Navigate(PageId),
+    SelectNav(PageId),
     Invoked(String),
     PaneOpened(bool),
     FilterChanged,
@@ -189,6 +204,7 @@ struct Shell {
     filter: TextBox,
     title_bar: FrameworkElement,
     caption: Caption,
+    glass: window::Glass,
     gfx: Gfx,
     icons: IconCache,
     title_icon: crate::gfx::Surface,
@@ -347,6 +363,7 @@ pub fn run(cfg: Config) -> Result<i32> {
         page_host,
         filter,
         title_bar,
+        glass: window::Glass::create(hwnd)?,
         caption: Caption {
             borders: [find(&root, "CaptionMin")?, find(&root, "CaptionMax")?, find(&root, "CaptionClose")?],
             glyphs: [find(&root, "CaptionMinGlyph")?, find(&root, "CaptionMaxGlyph")?, find(&root, "CaptionCloseGlyph")?],
@@ -378,8 +395,13 @@ pub fn run(cfg: Config) -> Result<i32> {
     };
     SHELL.with(|s| *s.borrow_mut() = Some(shell));
 
-    // Selecting the item fires SelectionChanged, which loads the page.
-    select_nav_item(&root, &nav, start)?;
+    // Selecting the item fires SelectionChanged, which loads the page. The Settings item only
+    // exists once the NavigationView template is applied, so that selection waits for Loaded.
+    if start == PageId::Settings {
+        post(Ev::SelectNav(start));
+    } else {
+        select_nav_item(&root, &nav, start)?;
+    }
 
     unsafe {
         let mut rc = RECT::default();
@@ -388,7 +410,7 @@ pub fn run(cfg: Config) -> Result<i32> {
         let _ = ShowWindow(hwnd, cfg.show_cmd);
         let _ = SetForegroundWindow(hwnd);
     }
-    window::subclass_island(island);
+    with_shell(|sh| sh.glass.layout(sh.hwnd));
     log!("window shown");
     if let Some(s) = cfg.exit_after {
         unsafe {
@@ -841,6 +863,7 @@ impl Shell {
             right: ((p.X + w) * s).ceil() as i32,
             bottom: ((p.Y + h) * s).ceil() as i32,
         });
+        self.glass.layout(self.hwnd);
     }
 
     fn save_settings(&mut self) {
@@ -896,6 +919,11 @@ impl Shell {
             Ev::Navigate(p) => {
                 if let Err(e) = self.navigate(p) {
                     log!("navigate {:?} failed: {e:?}", p);
+                }
+            }
+            Ev::SelectNav(p) => {
+                if select_nav_item(&self.root, &self.nav, p).is_err() {
+                    let _ = self.navigate(p);
                 }
             }
             Ev::Invoked(tag) => {
@@ -1110,9 +1138,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 with_shell(|sh| sh.caption_visuals());
                 let w = (lp.0 & 0xffff) as i32;
                 let h = ((lp.0 >> 16) & 0xffff) as i32;
-                let dy: i32 = std::env::var("TM_DEBUG_ISLAND_TOP").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
                 with_shell(|sh| {
-                    let _ = SetWindowPos(sh.island, None, 0, dy, w, h - dy, SWP_NOZORDER | SWP_NOACTIVATE);
+                    let _ = SetWindowPos(sh.island, None, 0, 0, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+                    sh.glass.layout(sh.hwnd);
                 });
                 LRESULT(0)
             }
@@ -1148,13 +1176,6 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                         sh.caption_visuals();
                     }
                 });
-                let mut tme = windows::Win32::UI::Input::KeyboardAndMouse::TRACKMOUSEEVENT {
-                    cbSize: std::mem::size_of::<windows::Win32::UI::Input::KeyboardAndMouse::TRACKMOUSEEVENT>() as u32,
-                    dwFlags: windows::Win32::UI::Input::KeyboardAndMouse::TME_LEAVE | windows::Win32::UI::Input::KeyboardAndMouse::TME_NONCLIENT,
-                    hwndTrack: hwnd,
-                    dwHoverTime: 0,
-                };
-                let _ = windows::Win32::UI::Input::KeyboardAndMouse::TrackMouseEvent(&mut tme);
                 if btn.is_some() {
                     LRESULT(0)
                 } else {
@@ -1231,11 +1252,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     let _ = ShowWindow(hwnd, SW_RESTORE);
                 }
                 let _ = SetForegroundWindow(hwnd);
-                if let Some(p) = PageId::NAV.get(wp.0) {
-                    let p = *p;
-                    with_shell(|sh| {
-                        let _ = select_nav_item(&sh.root, &sh.nav, p);
-                    });
+                let page = if wp.0 == 7 { Some(PageId::Settings) } else { PageId::NAV.get(wp.0).copied() };
+                if let Some(p) = page {
+                    post(Ev::SelectNav(p));
                 }
                 LRESULT(WM_TM_ACTIVATE as isize)
             }
