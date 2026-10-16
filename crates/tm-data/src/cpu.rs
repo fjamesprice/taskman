@@ -182,10 +182,12 @@ pub const PID_TRANSIENT: u32 = 0xFFFF_FFFE;
 /// the PID 1 result and the system total (`CpuDataSource+0xB8`).
 pub fn old_path(procs: &[ProcTimes], elapsed: i64, logical: u32, dpc_isr_ticks: Option<u64>, max_utility: f64, out: &mut Vec<CpuResult>) -> (Option<CpuResult>, f64) {
     out.clear();
+    // CalculateCpuTimeDeltaSum 0x18004c060: positive deltas of entries with PID != 0 and a
+    // non-zero previous time (ev_347546baa7b6489a3aac5d76cb66510df1d013534b0847e058abd8fd31938e0a).
     let mut delta_sum: i64 = 0;
     for p in procs {
         if p.pid != 0 {
-            if let Some(prev) = p.prev {
+            if let Some(prev) = p.prev.filter(|v| *v != 0) {
                 let d = p.time - prev;
                 if d > 0 {
                     delta_sum += d;

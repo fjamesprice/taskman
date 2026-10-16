@@ -46,7 +46,7 @@ fn parse() -> Args {
         out: PathBuf::new(),
         attach: false,
         seconds: 60,
-        threshold: 400_000,
+        threshold: 1_500_000,
         disk_load_mbps: 0,
         dir: None,
     };
@@ -322,22 +322,28 @@ fn cmd_numbers(a: &Args, log: &mut Log) -> Result<Value, String> {
             log.line(format!("tab {tab}: expanded {n} group rows"));
             std::thread::sleep(Duration::from_millis(500));
         }
-        let det = TickDetector::start(s.tm.pid, a.threshold, 120).ok_or("tick detector")?;
-        let mut warm = 0;
+        let quiet_ms = ((rate_ms as f64 * 0.6) as u64).min(400);
+        let det = TickDetector::start(s.tm.pid, a.threshold, quiet_ms).ok_or("tick detector")?;
         let mut got = 0;
-        let deadline = Instant::now() + Duration::from_secs(30 + a.ticks as u64 * 3 * (rate_ms / 1000).max(1));
-        let mut last_tick: Option<Instant> = None;
+        let deadline = Instant::now() + Duration::from_secs(30 + a.ticks as u64 * 4 * (rate_ms / 1000).max(1));
+        // tmcli is sampled only at detected ticks. A tick is captured when the previous
+        // detected tick, one interval earlier, was also sampled, so both sides measure the
+        // same interval.
+        let mut last_sampled: Option<Instant> = None;
+        let mut sampled_count = 0u32;
         while got < a.ticks && Instant::now() < deadline {
             let Ok(t) = det.rx.recv_timeout(Duration::from_secs(10)) else { continue };
-            if t.during_read {
+            if t.during_read || det.reading.load(std::sync::atomic::Ordering::Relaxed) {
+                last_sampled = None;
                 continue;
             }
-            let since = last_tick.map(|l| (t.at - l).as_secs_f64() * 1e3);
-            last_tick = Some(t.at);
             tick_log.push((t.at - t_start).as_secs_f64() * 1e3);
-            if warm < 2 {
+            let since = last_sampled.map(|l| (t.at - l).as_secs_f64() * 1e3);
+            let aligned = since.is_some_and(|ms| ms > rate_ms as f64 * 0.7 && ms < rate_ms as f64 * 1.3);
+            if !aligned || sampled_count < 2 {
                 let _ = cli.send("sample-silent");
-                warm += 1;
+                last_sampled = Some(t.at);
+                sampled_count += 1;
                 continue;
             }
             let lag_ms = t.at.elapsed().as_secs_f64() * 1e3;
@@ -346,7 +352,11 @@ fn cmd_numbers(a: &Args, log: &mut Log) -> Result<Value, String> {
             let r0 = Instant::now();
             let res = read_grid(&u, s.hwnd);
             let read_ms = r0.elapsed().as_secs_f64() * 1e3;
+            // Bursts the read itself causes must not count as ticks.
+            std::thread::sleep(Duration::from_millis(50));
+            while det.rx.try_recv().is_ok() {}
             det.reading.store(false, std::sync::atomic::Ordering::Relaxed);
+            last_sampled = None;
             // A read that runs past the next expected tick may mix two refreshes.
             let torn = read_ms + lag_ms > rate_ms as f64 * 0.9;
             match res {
@@ -358,12 +368,11 @@ fn cmd_numbers(a: &Args, log: &mut Log) -> Result<Value, String> {
                         g.rows.len(),
                         g.columns
                     ));
-                    captures.push(json!({ "tab": tab, "tick": got, "lag_ms": lag_ms, "read_ms": read_ms, "torn": torn, "grid": g, "pages": pages, "clone": clone }));
+                    captures.push(json!({ "tab": tab, "tick": got, "lag_ms": lag_ms, "read_ms": read_ms, "torn": torn, "interval_ms": since, "grid": g, "pages": pages, "clone": clone }));
                     got += 1;
                 }
                 Err(e) => log.line(format!("tab {tab}: UIA read failed: {e}")),
             }
-            let _ = cli.send("sample-silent");
         }
         let hist = det.finish();
         captures.push(json!({ "tab": format!("{tab}-detector"), "cycles_per_ms_first_20s": hist.iter().step_by(5).collect::<Vec<_>>() }));
@@ -465,6 +474,8 @@ fn measure(p: &Proc, warm: Duration, window: Duration, rate_ms: u64) -> Value {
         "private_ws_mb_peak": peak.0 as f64 / 1048576.0,
         "handles_avg": avg(&|m| m.1 as f64),
         "threads_avg": avg(&|m| m.2 as f64),
+        "handles_first_last": [samples.first().map(|m| m.1), samples.last().map(|m| m.1)],
+        "private_ws_mb_first_last": [samples.first().map(|m| m.0 as f64 / 1048576.0), samples.last().map(|m| m.0 as f64 / 1048576.0)],
     })
 }
 

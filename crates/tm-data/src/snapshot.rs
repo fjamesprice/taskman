@@ -30,6 +30,8 @@ pub struct Snapshot {
     /// CPU time the collector thread spent on this sample, 100 ns.
     pub collect_cpu_100ns: i64,
     pub collect_wall_us: u64,
+    /// Wall time per collection phase, microseconds.
+    pub phases_us: Vec<(&'static str, u32)>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]

@@ -143,6 +143,7 @@ fn render(s: &Snapshot, a: &Args, nf: &NumberFormat) -> Value {
         "logical_processors": s.logical_processors,
         "collect_cpu_ms": s.collect_cpu_100ns as f64 / 1e4,
         "collect_wall_ms": s.collect_wall_us as f64 / 1e3,
+        "phases_us": s.phases_us,
     });
     for t in &a.tabs {
         match t.as_str() {

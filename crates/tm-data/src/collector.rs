@@ -179,6 +179,13 @@ impl Collector {
 
     pub fn sample(&mut self) -> Snapshot {
         let wall0 = std::time::Instant::now();
+        let mut phases: Vec<(&'static str, u32)> = Vec::with_capacity(12);
+        let mut mark = wall0;
+        let mut phase = |name: &'static str| {
+            let now = std::time::Instant::now();
+            phases.push((name, (now - mark).as_micros() as u32));
+            mark = now;
+        };
         let cpu0 = thread_cpu_100ns();
         self.seq += 1;
         let seq = self.seq;
@@ -207,10 +214,12 @@ impl Collector {
         self.prev_t0 = start;
         self.prev_tsc0 = tsc0;
 
+        phase("spi");
         let pcw_ok = self.pcw.as_mut().map(|p| p.collect()).unwrap_or(false);
         let fs_bytes = self.disks.as_mut().map(|d| d.fs_bytes()).unwrap_or(0);
         let sys_now = if self.features.new_cpu_path.enabled { cpu::system_resource_usage(&mut self.sppi_buf) } else { None };
 
+        phase("pcw+fs+sppi");
         // Network: StartCycle under the RUM lock.
         let mut net_this_cycle = false;
         let mut net_snapshot: Option<HashMap<u32, u64>> = None;
@@ -359,6 +368,7 @@ impl Collector {
                 user: String::new(),
             });
         }
+        phase("parse+procinfo");
         // DataLayer merge: remember this sample's times for the next interval.
         for (k, t) in keys.iter().zip(times.iter()) {
             if let Some(st) = self.procs.get_mut(k) {
@@ -432,6 +442,7 @@ impl Collector {
             out.push(Process { pid: PID_TRANSIENT, name: "Transient processes".into(), synthetic: true, cpu: t, cpu_original: t, info: Arc::new(StaticInfo::default()), ..Default::default() });
         }
 
+        phase("cpu");
         // Disks and the System process's non-file-system disk traffic.
         let disks = self.disks.as_mut().map(|d| d.sample()).unwrap_or_default();
         let overall_bps = disk::overall_read_write_bps(&disks);
@@ -456,6 +467,7 @@ impl Collector {
             }
         }
 
+        phase("disks");
         // GPU
         let gpu = if let Some(g) = self.gpu.as_mut() {
             let (per_pid, sys) = g.sample();
@@ -469,6 +481,7 @@ impl Collector {
             GpuSystem::default()
         };
 
+        phase("gpu");
         // User names
         for p in out.iter_mut() {
             p.user = p.info.user.clone();
@@ -480,7 +493,9 @@ impl Collector {
         network.sys_bps = self.sys_net_bps;
         network.srum_callbacks = srum_callbacks;
         network.srum_error = srum_error;
+        phase("memory+adapters");
         let windows = if self.opts.windows { crate::windows::enumerate() } else { Vec::new() };
+        phase("windows");
 
         let mut sys_cpu = SystemCpu::default();
         if let Some(p) = &self.pcw {
@@ -531,6 +546,7 @@ impl Collector {
             totals,
             collect_cpu_100ns: thread_cpu_100ns() - cpu0,
             collect_wall_us: wall0.elapsed().as_micros() as u64,
+            phases_us: phases,
         }
     }
 }
