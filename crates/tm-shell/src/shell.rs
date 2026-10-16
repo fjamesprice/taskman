@@ -243,6 +243,8 @@ struct Shell {
     rendering_token: Option<i64>,
     /// Go to details: the PID to select once the Details page has data.
     pending_details_pid: Option<u32>,
+    /// The list's access window had the keyboard focus when the window was deactivated.
+    list_had_focus: bool,
     first_frame_ms: Option<f64>,
     populated_ms: Option<f64>,
     data_count: u64,
@@ -418,6 +420,7 @@ pub fn run(cfg: Config) -> Result<i32> {
         rate,
         rendering_token,
         pending_details_pid: None,
+        list_had_focus: true,
         first_frame_ms: None,
         populated_ms: None,
         data_count: 0,
@@ -849,8 +852,7 @@ impl Shell {
         // focusable element, the filter box, which the original leaves unfocused at start-up.
         if first {
             if let Some(g) = self.grid_mut(p) {
-                let sv = g.scroller().clone();
-                let _ = sv.cast::<tm_xaml::Windows::UI::Xaml::Controls::Control>().and_then(|c| c.Focus(FocusState::Programmatic));
+                g.focus();
             }
         }
         if let Some(d) = self.data.clone() {
@@ -1330,10 +1332,11 @@ impl Shell {
                 let requested = std::mem::take(&mut self.filter_focus_requested) || FILTER_TAB.with(|c| c.take());
                 if focused && !requested {
                     // The page's list, or on pages without one the selected navigation item.
-                    let target: Option<tm_xaml::Windows::UI::Xaml::Controls::Control> = match self.current.and_then(|p| self.grid_mut(p)) {
-                        Some(g) => g.scroller().cast().ok(),
-                        None => self.nav.SelectedItem().ok().and_then(|i| i.cast().ok()),
-                    };
+                    if let Some(g) = self.current.and_then(|p| self.grid_mut(p)) {
+                        g.focus();
+                        return;
+                    }
+                    let target: Option<tm_xaml::Windows::UI::Xaml::Controls::Control> = self.nav.SelectedItem().ok().and_then(|i| i.cast().ok());
                     if target.and_then(|c| c.Focus(FocusState::Programmatic).ok()).unwrap_or(false) {
                         return;
                     }
@@ -1371,8 +1374,7 @@ impl Shell {
                         PtrKind::Exited => g.pointer_exited(),
                         PtrKind::Pressed | PtrKind::RightTap => {
                             out = if matches!(kind, PtrKind::RightTap) { g.right_tapped(x, y) } else { g.pointer_pressed(x, y) };
-                            let sv = g.scroller().clone();
-                            let _ = sv.cast::<tm_xaml::Windows::UI::Xaml::Controls::Control>().and_then(|c| c.Focus(FocusState::Pointer));
+                            g.focus();
                         }
                         PtrKind::DoubleTap => g.double_tapped(x, y),
                         PtrKind::Released => {}
@@ -1408,8 +1410,12 @@ impl Shell {
             }
             Ev::List(e) => self.on_list(e),
             Ev::GridFocus(p, f) => {
-                if let Some(g) = self.grid_mut(p) {
-                    g.set_focused(f);
+                // XAML focus reached the list's ScrollViewer (Tab): the list's keyboard focus
+                // lives in its access window, as the original's lives in its DirectUI window.
+                if f {
+                    if let Some(g) = self.grid_mut(p) {
+                        g.focus();
+                    }
                 }
             }
             Ev::Key(p, vk) => {
@@ -1469,6 +1475,34 @@ impl Shell {
                     }
                 }
             }
+        }
+    }
+
+    /// Tab out of the list: into the XAML content, first element forward, the filter box back.
+    fn leave_list(&mut self, back: bool) {
+        self.list_had_focus = false;
+        if back {
+            self.filter_focus_requested = true;
+            let _ = self.filter.cast::<tm_xaml::Windows::UI::Xaml::Controls::Control>().and_then(|c| c.Focus(FocusState::Keyboard));
+        } else {
+            unsafe {
+                let _ = SetFocus(Some(self.island));
+            }
+            if let Ok(r) = tm_xaml::Windows::UI::Xaml::Hosting::XamlSourceFocusNavigationRequest::CreateInstance(tm_xaml::Windows::UI::Xaml::Hosting::XamlSourceFocusNavigationReason::First) {
+                let _ = self.source.NavigateFocus(&r);
+            }
+        }
+    }
+
+    /// Actions UI Automation clients asked for.
+    fn uia_actions(&mut self) {
+        for a in crate::uia::take_actions() {
+            let mut out = Outcome::default();
+            if let Some(g) = self.grid_mut(PageId::Processes) {
+                out = g.uia_action(a);
+            }
+            self.update_commands();
+            self.grid_outcome(PageId::Processes, out);
         }
     }
 
@@ -1615,44 +1649,7 @@ impl Shell {
 
     /// A row's `_tagTM_ITEMTYPE` (see `menus`).
     fn item_type(&self, kind: tm_model::views::RowKind, pid: Option<u32>, hwnd: Option<usize>) -> u32 {
-        use menus::item::*;
-        use tm_model::views::RowKind;
-        let self_pid = std::process::id();
-        let snap = self.data.as_ref().map(|d| &d.snap);
-        let proc_of = |pid: u32| snap.and_then(|s| s.processes.iter().find(|p| p.pid == pid));
-        match kind {
-            RowKind::Window => {
-                let mut owner = 0u32;
-                if let Some(h) = hwnd {
-                    unsafe { GetWindowThreadProcessId(HWND(h as *mut _), Some(&mut owner)) };
-                }
-                WINDOW | if owner == self_pid { SELF } else { 0 }
-            }
-            RowKind::Service => SERVICE | if pid.and_then(proc_of).is_some_and(|p| p.name.eq_ignore_ascii_case("svchost.exe")) { SERVICE_HOST } else { 0 },
-            RowKind::Group | RowKind::Process => {
-                let mut f = PROCESS | if kind == RowKind::Group { GROUP } else { 0 };
-                if let Some(p) = pid.and_then(proc_of) {
-                    if p.pid == 4 || p.synthetic || (1..=4).contains(&p.classification) {
-                        f |= KERNEL;
-                    }
-                    f |= match p.info.ui_context {
-                        Some(1) => IMMERSIVE,
-                        Some(2) => BROKER,
-                        _ => 0,
-                    };
-                    if p.name.eq_ignore_ascii_case("explorer.exe") {
-                        f |= RESTARTABLE;
-                    }
-                    if p.name.eq_ignore_ascii_case("svchost.exe") {
-                        f |= SERVICE_HOST;
-                    }
-                    if p.pid == self_pid {
-                        f |= SELF | SELF_PROCESS;
-                    }
-                }
-                f
-            }
-        }
+        menus::item_type(self.data.as_ref().map(|d| &*d.snap), kind, pid, hwnd)
     }
 
     /// The row context menu (`TmCommandBar::LoadPopupMenu`): 30208 for process and group rows,
@@ -1960,8 +1957,62 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
             WM_SETFOCUS => {
                 with_shell(|sh| {
-                    let _ = SetFocus(Some(sh.island));
+                    let to_list = sh.list_had_focus && sh.current.is_some_and(|p| sh.grid_mut(p).is_some());
+                    match sh.current.and_then(|p| sh.grid_mut(p)) {
+                        Some(g) if to_list => g.focus(),
+                        _ => {
+                            let _ = SetFocus(Some(sh.island));
+                        }
+                    }
                 });
+                LRESULT(0)
+            }
+            crate::uia::WM_APP_GRID_FOCUS => {
+                let on = wp.0 != 0;
+                with_shell(|sh| {
+                    if let Some(g) = sh.grid_mut(PageId::Processes) {
+                        g.set_focused(on);
+                    }
+                    // Remember across deactivation; a focus move to XAML clears it.
+                    if on {
+                        sh.list_had_focus = true;
+                    } else if GetForegroundWindow() == sh.hwnd {
+                        sh.list_had_focus = false;
+                    }
+                });
+                drain_events();
+                LRESULT(0)
+            }
+            crate::uia::WM_APP_GRID_KEY => {
+                let vk = wp.0 as u16;
+                use windows::Win32::UI::Input::KeyboardAndMouse::VK_TAB;
+                if vk == VK_TAB.0 {
+                    // Tab leaves the list for the XAML content.
+                    let back = GetKeyState(VK_SHIFT.0 as i32) < 0;
+                    with_shell(|sh| sh.leave_list(back));
+                } else {
+                    let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
+                    use windows::Win32::UI::Input::KeyboardAndMouse::*;
+                    if [VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_HOME, VK_END, VK_PRIOR, VK_NEXT, VK_RETURN, VK_SPACE, VK_APPS].iter().any(|v| v.0 == vk) || (vk == VK_F10.0 && shift) {
+                        post(Ev::Key(PageId::Processes, vk));
+                    }
+                }
+                drain_events();
+                LRESULT(0)
+            }
+            crate::uia::WM_APP_GRID_WHEEL => {
+                let delta = ((wp.0 >> 16) & 0xffff) as u16 as i16;
+                let horizontal = wp.0 & 0x8000 != 0;
+                with_shell(|sh| {
+                    if let Some(g) = sh.grid_mut(PageId::Processes) {
+                        g.wheel(delta, horizontal);
+                    }
+                });
+                LRESULT(0)
+            }
+            crate::uia::WM_APP_UIA => {
+                with_shell(|sh| sh.uia_actions());
+                drain_events();
                 LRESULT(0)
             }
             WM_ACTIVATE => {

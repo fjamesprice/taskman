@@ -64,6 +64,51 @@ pub mod cmd {
     pub const UAC_VIRTUALIZATION: u32 = 30454;
 }
 
+/// A row's `_tagTM_ITEMTYPE` from the snapshot (see the module comment).
+pub fn item_type(snap: Option<&tm_data::snapshot::Snapshot>, kind: tm_model::views::RowKind, pid: Option<u32>, hwnd: Option<usize>) -> u32 {
+    use item::*;
+    use tm_model::views::RowKind;
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+    let self_pid = std::process::id();
+    let proc_of = |pid: u32| snap.and_then(|s| s.processes.iter().find(|p| p.pid == pid));
+    match kind {
+        RowKind::Window => {
+            let mut owner = 0u32;
+            if let Some(h) = hwnd {
+                unsafe { GetWindowThreadProcessId(HWND(h as *mut _), Some(&mut owner)) };
+            }
+            WINDOW | if owner == self_pid { SELF } else { 0 }
+        }
+        RowKind::Service => SERVICE | if pid.and_then(proc_of).is_some_and(|p| p.name.eq_ignore_ascii_case("svchost.exe")) { SERVICE_HOST } else { 0 },
+        RowKind::Group | RowKind::Process => {
+            let mut f = PROCESS | if kind == RowKind::Group { GROUP } else { 0 };
+            if let Some(p) = pid.and_then(proc_of) {
+                if p.pid == 4 || p.synthetic || (1..=4).contains(&p.classification) {
+                    f |= KERNEL;
+                }
+                f |= match p.info.ui_context {
+                    Some(1) => IMMERSIVE,
+                    Some(2) => BROKER,
+                    _ => 0,
+                };
+                if kind == RowKind::Process && p.info.ui_context.is_none_or(|c| c == 0) && !p.synthetic && p.pid > 4 {
+                    f |= DESKTOP;
+                }
+                if p.name.eq_ignore_ascii_case("explorer.exe") {
+                    f |= RESTARTABLE;
+                }
+                if p.name.eq_ignore_ascii_case("svchost.exe") {
+                    f |= SERVICE_HOST;
+                }
+                if p.pid == self_pid {
+                    f |= SELF | SELF_PROCESS;
+                }
+            }
+            f
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct State {
     pub show: bool,

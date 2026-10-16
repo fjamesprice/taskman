@@ -15,6 +15,7 @@ pub mod profile;
 pub mod scrollbars;
 pub mod shell;
 pub mod theme;
+pub mod uia;
 pub mod vm;
 pub mod window;
 pub mod xamlapp;

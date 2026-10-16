@@ -13,6 +13,7 @@
 use crate::data::UiData;
 use crate::gfx::{rect, utf16, Gfx, IconCache, Surface};
 use crate::scrollbars::ScrollBars;
+use crate::uia::{self, Access};
 use crate::theme::{heat_level, Mode, Palette, Rgba};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
@@ -143,6 +144,10 @@ pub struct Grid {
     extent: (f32, f32),
     header_h: f32,
     bars: ScrollBars,
+    /// Keyboard focus holder and UI Automation provider (uia.rs).
+    access: Access,
+    /// Item types for the automation ids, from the last snapshot.
+    snap_types: HashMap<String, u32>,
     /// The page is the one shown (the scroll bars are windows and must hide with it).
     visible: bool,
     text: Vec<u16>,
@@ -189,6 +194,8 @@ impl Grid {
             extent: (0.0, 0.0),
             header_h: 0.0,
             bars: ScrollBars::new(parent, dark),
+            access: Access::new(parent)?,
+            snap_types: HashMap::new(),
             visible: false,
             text: Vec::with_capacity(128),
             dirty: true,
@@ -290,6 +297,12 @@ impl Grid {
             self.focused = f;
             self.set_header_height();
             self.dirty = true;
+            self.access.model.lock().unwrap().focused = f;
+            if f {
+                if let Some(k) = self.selected.clone() {
+                    self.access.selection_changed(&k, true);
+                }
+            }
         }
     }
 
@@ -458,6 +471,18 @@ impl Grid {
             y += if r.kind == VKind::Section { GROUP_H } else { ROW_H };
         }
         self.row_y.push(y);
+        self.snap_types = self
+            .rows
+            .iter()
+            .filter(|r| r.kind == VKind::Item)
+            .map(|r| {
+                let pid = match r.row_kind {
+                    RowKind::Group => r.members.first().copied(),
+                    _ => r.pid,
+                };
+                (r.key.clone(), crate::menus::item_type(Some(&*data.snap), r.row_kind, pid, r.hwnd))
+            })
+            .collect();
         let _ = self.empty_state.SetVisibility(if self.rows.is_empty() && !needle.is_empty() {
             tm_xaml::Windows::UI::Xaml::Visibility::Visible
         } else {
@@ -465,6 +490,7 @@ impl Grid {
         });
         self.hover = None;
         self.update_extent();
+        self.update_uia();
         self.dirty = true;
     }
 
@@ -589,6 +615,181 @@ impl Grid {
         let hi = hz.then(|| (self.scroll_x.round() as i32, view_w.max(1.0) as i32, content_w.ceil() as i32 - 1));
         let visible = self.visible;
         self.bars.layout(area, vi, hi, visible);
+        // The access window covers the list.
+        let full = windows::Win32::Foundation::RECT { left: px(origin.X), top: px(origin.Y), right: px(origin.X + w), bottom: px(origin.Y + h) };
+        self.access.place(full, visible);
+        let mut sc = windows::Win32::Foundation::POINT { x: full.left, y: full.top };
+        unsafe {
+            let parent = windows::Win32::UI::WindowsAndMessaging::GetParent(self.access.hwnd).unwrap_or_default();
+            let _ = windows::Win32::Graphics::Gdi::ClientToScreen(parent, &mut sc);
+        }
+        let mut m = self.access.model.lock().unwrap();
+        m.origin = (sc.x as f32, sc.y as f32);
+        m.scale = s;
+        m.size = (w, h);
+        m.header_h = self.header_h;
+        m.view = (view_w, view_h);
+        m.scroll = (self.scroll_x, self.scroll_y);
+        m.content = (content_w, content_h);
+    }
+
+    /// A wheel turn forwarded by the access window: 3 rows per notch vertically (the system's
+    /// wheel lines), 20 DIPs horizontally.
+    pub fn wheel(&mut self, delta: i16, horizontal: bool) {
+        let notches = delta as f32 / 120.0;
+        let (x, y) = if horizontal { (Some((self.scroll_x + notches * 20.0).max(0.0)), None) } else { (None, Some((self.scroll_y - notches * 3.0 * ROW_H).max(0.0))) };
+        let _ = self.uia_action(uia::Action::ScrollTo(x, y));
+    }
+
+    /// Gives the list the keyboard focus (its access window).
+    pub fn focus(&self) {
+        self.access.focus();
+    }
+
+    /// Rebuilds the automation snapshot from the rows.
+    fn update_uia(&mut self) {
+        let xs = self.xs();
+        let sorted = self.sorted_col();
+        let columns: Vec<uia::Col> = self
+            .vis
+            .iter()
+            .enumerate()
+            .map(|(v, &ci)| {
+                let d = &self.defs[ci];
+                let label = tm_res::mui(d.header).to_string();
+                let total = if d.heat() { self.header_totals.get(d.cell).cloned() } else { None };
+                // _UpdateColumnHeaderAccName: "%1 %2" / "%1 %2 %3" with the total and the sort
+                // state, then "Press Enter to change sorting."
+                let mut name = label.clone();
+                if let Some(t) = &total {
+                    name = format!("{name} {t}");
+                }
+                if ci == sorted {
+                    name = format!("{name} {}", tm_res::mui(if cols::is_ascending(&self.cols[ci]) { 37150 } else { 37151 }));
+                }
+                let name = format!("{name}. {}", tm_res::mui(48128));
+                uia::Col { id: d.element_id.to_string(), label, name, total, x0: xs[v], x1: xs[v + 1] }
+            })
+            .collect();
+        let mut items: Vec<uia::Item> = Vec::new();
+        let mut groups: Vec<uia::Group> = Vec::new();
+        let mut top = Vec::new();
+        let mut shown = Vec::new();
+        let mut last_top: Option<usize> = None;
+        for (i, r) in self.rows.iter().enumerate() {
+            if r.kind == VKind::Section {
+                let id = match groups.len() {
+                    0 => "TmGroupHeader_Apps",
+                    1 => "TmGroupHeader_Background",
+                    _ => "TmGroupHeader_Windows",
+                };
+                let name = r.cells[0].rsplit_once(" (").map(|(b, _)| b.to_string()).unwrap_or_else(|| r.cells[0].clone());
+                groups.push(uia::Group { id, name, items: Vec::new() });
+                continue;
+            }
+            let idx = items.len();
+            // "Name (N)" -> "Name. N instances." (48352).
+            let name = match r.cells[0].rsplit_once(" (") {
+                Some((b, n)) if n.ends_with(')') && n[..n.len() - 1].chars().all(|c| c.is_ascii_digit()) => format!("{b}. {}{}", &n[..n.len() - 1], tm_res::mui(48352)),
+                _ => r.cells[0].clone(),
+            };
+            let flags = self.snap_types.get(&r.key).copied().unwrap_or(0);
+            let id = match r.row_kind {
+                RowKind::Window => r.hwnd.unwrap_or(0) as u64,
+                RowKind::Group => r.members.first().copied().unwrap_or(0) as u64,
+                _ => r.pid.unwrap_or(0) as u64,
+            };
+            let parent = if r.depth > 0 { last_top } else { None };
+            let group = if self.grouped && !groups.is_empty() { Some(groups.len() - 1) } else { None };
+            items.push(uia::Item {
+                key: r.key.clone(),
+                name,
+                aid: format!("{flags}:{id}"),
+                cells: self.vis.iter().map(|&ci| r.cells[ci].clone()).collect(),
+                children: Vec::new(),
+                parent,
+                group,
+                expandable: r.expandable,
+                expanded: r.expanded,
+                y: self.row_y[i],
+                h: self.row_y[i + 1] - self.row_y[i],
+            });
+            shown.push(idx);
+            if r.depth == 0 {
+                last_top = Some(idx);
+                match group {
+                    Some(g) => groups[g].items.push(idx),
+                    None => top.push(idx),
+                }
+            } else if let Some(p) = parent {
+                items[p].children.push(idx);
+            }
+        }
+        let index = items.iter().enumerate().map(|(i, it)| (it.key.clone(), i)).collect();
+        let selected = self.selected.as_ref().and_then(|k| items.iter().position(|it| &it.key == k));
+        {
+            let mut m = self.access.model.lock().unwrap();
+            m.columns = columns;
+            m.grouped = self.grouped;
+            m.groups = groups;
+            m.items = items;
+            m.top = top;
+            m.index = index;
+            m.selected = selected;
+            m.focused = self.focused;
+            m.shown = shown;
+            m.scroll = (self.scroll_x, self.scroll_y);
+        }
+        self.access.structure_changed();
+    }
+
+    /// The selection changed: tell automation clients.
+    fn selection_event(&mut self) {
+        let key = self.selected.clone();
+        {
+            let mut m = self.access.model.lock().unwrap();
+            m.selected = key.as_ref().and_then(|k| m.index.get(k).copied());
+            m.focused = self.focused;
+        }
+        if let Some(k) = key {
+            self.access.selection_changed(&k, self.focused);
+        }
+    }
+
+    /// Applies an action a UI Automation client asked for.
+    pub fn uia_action(&mut self, a: uia::Action) -> Outcome {
+        let mut o = Outcome::default();
+        match a {
+            uia::Action::Select(k) => {
+                if let Some(i) = self.rows.iter().position(|r| r.key == k) {
+                    o.selection_changed = self.selected.as_deref() != Some(&k);
+                    self.selected = Some(k);
+                    self.ensure_visible(i);
+                    self.dirty = true;
+                    self.selection_event();
+                }
+            }
+            uia::Action::Expand(k, want) => {
+                if let Some(i) = self.rows.iter().position(|r| r.key == k) {
+                    if self.rows[i].expandable && self.rows[i].expanded != want {
+                        self.toggle(i);
+                        self.access.expand_changed(&k, want);
+                    }
+                }
+            }
+            uia::Action::Sort(id) => {
+                if let Some(ci) = self.defs.iter().position(|d| d.element_id == id) {
+                    o = self.sort_by(ci);
+                }
+            }
+            uia::Action::ScrollTo(x, y) => {
+                let px = x.and_then(|v| windows::Foundation::PropertyValue::CreateDouble(v.max(0.0) as f64).ok()).and_then(|v| windows::core::Interface::cast::<windows::Foundation::IReference<f64>>(&v).ok());
+                let py = y.and_then(|v| windows::Foundation::PropertyValue::CreateDouble(v.max(0.0) as f64).ok()).and_then(|v| windows::core::Interface::cast::<windows::Foundation::IReference<f64>>(&v).ok());
+                let _ = self.scroller.ChangeViewWithOptionalAnimation(px.as_ref(), py.as_ref(), None, true);
+            }
+            uia::Action::Focus => self.focus(),
+        }
+        o
     }
 
     /// The page was shown or hidden.
@@ -687,6 +888,9 @@ impl Grid {
         o.selection_changed = self.selected.as_deref() != Some(&r.key);
         self.selected = Some(r.key.clone());
         self.dirty = true;
+        if o.selection_changed {
+            self.selection_event();
+        }
         o
     }
 
@@ -968,6 +1172,9 @@ impl Grid {
         self.selected = Some(self.rows[t].key.clone());
         self.ensure_visible(t);
         self.dirty = true;
+        if o.selection_changed {
+            self.selection_event();
+        }
         o
     }
 

@@ -73,6 +73,9 @@ const FILTER: &[&str] = &[
     "Windows.UI.Xaml.Hosting.DesktopWindowXamlSource",
     "Windows.UI.Xaml.Hosting.WindowsXamlManager",
     "Windows.UI.Xaml.Hosting.ElementCompositionPreview",
+    "Windows.UI.Xaml.Hosting.XamlSourceFocusNavigationRequest",
+    "Windows.UI.Xaml.Hosting.XamlSourceFocusNavigationResult",
+    "Windows.UI.Xaml.Hosting.XamlSourceFocusNavigationReason",
     // Markup and binding
     "Windows.UI.Xaml.Markup.XamlReader",
     "Windows.UI.Xaml.Markup.IXamlMetadataProvider",
