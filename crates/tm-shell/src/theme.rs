@@ -117,6 +117,8 @@ pub struct Palette {
     pub selected_text: Rgba,
     pub chevron: Rgba,
     pub focus: Rgba,
+    /// The square between the two scroll bars.
+    pub scroll_corner: Rgba,
     /// Heat-map tint per level 0-5, alpha included.
     pub heat: [Rgba; 6],
     /// Text color on a level-4/5 cell, where the tint is opaque.
@@ -171,6 +173,7 @@ impl Palette {
                     selected_text: Rgba::hex(0xFFFFFF),
                     chevron: Rgba::hex(0xD9D9D9),
                     focus: Rgba::hex(0xFFFFFF),
+                    scroll_corner: Rgba::hex(0x171717),
                     heat,
                     heat_text_strong: Rgba::hex(0xFFFFFF),
                     accent: accent(UIColorType::AccentLight2, 0x60CCFE),
@@ -201,6 +204,7 @@ impl Palette {
                     selected_text: Rgba::hex(0x1B1B1B),
                     chevron: Rgba::hex(0x5D5D5D),
                     focus: Rgba::hex(0x000000),
+                    scroll_corner: Rgba::hex(0xF0F0F0),
                     heat,
                     heat_text_strong: Rgba::hex(0x000000),
                     accent: accent(UIColorType::AccentDark1, 0x005EB7),
@@ -230,6 +234,7 @@ impl Palette {
                     selected_text: sys(COLOR_HIGHLIGHTTEXT),
                     chevron: sys(COLOR_WINDOWTEXT),
                     focus: sys(COLOR_WINDOWTEXT),
+                    scroll_corner: sys(COLOR_BTNFACE),
                     heat,
                     heat_text_strong: sys(COLOR_WINDOWTEXT),
                     accent: sys(COLOR_HIGHLIGHT),

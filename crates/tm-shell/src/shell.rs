@@ -7,7 +7,8 @@
 
 use crate::data::{DataPump, UiData, WM_APP_DATA};
 use crate::gfx::{Gfx, IconCache};
-use crate::grid::{Grid, GridKind};
+use crate::grid::{Grid, Outcome};
+use crate::menus;
 use crate::perf::PerfPage;
 use crate::theme::{self, AppTheme, Mode, Palette};
 use crate::vm::{self, Vm};
@@ -24,7 +25,10 @@ use tm_xaml::Microsoft::UI::Xaml::Controls::{
 use tm_xaml::Windows::UI::Xaml::Controls::Primitives::ButtonBase;
 use tm_xaml::Windows::UI::Xaml::Controls::{ColumnDefinition, MenuFlyoutItem, Grid as XGrid, Panel, ScrollViewer, ScrollViewerViewChangedEventArgs, TextBox, TextChangedEventArgs, TextChangedEventHandler, ToggleMenuFlyoutItem, ToolTip};
 use tm_xaml::Windows::UI::Xaml::Hosting::{DesktopWindowXamlSource, WindowsXamlManager};
-use tm_xaml::Windows::UI::Xaml::Input::{DoubleTappedEventHandler, DoubleTappedRoutedEventArgs, KeyEventHandler, KeyRoutedEventArgs, PointerEventHandler, PointerRoutedEventArgs};
+use tm_xaml::Windows::UI::Xaml::Input::{
+    DoubleTappedEventHandler, DoubleTappedRoutedEventArgs, KeyEventHandler, KeyRoutedEventArgs, PointerEventHandler, PointerRoutedEventArgs, RightTappedEventHandler,
+    RightTappedRoutedEventArgs,
+};
 use tm_xaml::Windows::UI::Xaml::Markup::XamlReader;
 use tm_xaml::Windows::UI::Xaml::Media::CompositionTarget;
 use tm_xaml::Windows::UI::Xaml::{
@@ -154,6 +158,8 @@ enum Ev {
     Scroll(PageId),
     Resize(PageId),
     Pointer(PageId, PtrKind, f32, f32),
+    Header(PageId, PtrKind, f32, f32),
+    GridFocus(PageId, bool),
     Key(PageId, u16),
     GroupByType,
     ExpandAll(bool),
@@ -168,8 +174,10 @@ enum Ev {
 enum PtrKind {
     Moved,
     Pressed,
+    Released,
     Exited,
     DoubleTap,
+    RightTap,
 }
 
 enum Content {
@@ -230,6 +238,8 @@ struct Shell {
     settings_vm: Vm,
     rate: RefreshRate,
     rendering_token: Option<i64>,
+    /// Go to details: the PID to select once the Details page has data.
+    pending_details_pid: Option<u32>,
     first_frame_ms: Option<f64>,
     populated_ms: Option<f64>,
     data_count: u64,
@@ -404,6 +414,7 @@ pub fn run(cfg: Config) -> Result<i32> {
         settings_vm,
         rate,
         rendering_token,
+        pending_details_pid: None,
         first_frame_ms: None,
         populated_ms: None,
         data_count: 0,
@@ -608,9 +619,85 @@ fn wire_grid_page(page: PageId, root: &FrameworkElement, grid: &Grid) -> Result<
     }))?;
     let p2 = pos.clone();
     content.PointerPressed(&PointerEventHandler::new(move |_: Ref<IInspectable>, a: Ref<PointerRoutedEventArgs>| {
-        if let Some((x, y)) = a.as_ref().and_then(&p2) {
-            post(Ev::Pointer(page, PtrKind::Pressed, x, y));
+        if let Some(a) = a.as_ref() {
+            // The right button selects through RightTapped.
+            let left = a.GetCurrentPoint(None).and_then(|p| p.Properties()).and_then(|p| p.IsLeftButtonPressed()).unwrap_or(true);
+            if let (true, Some((x, y))) = (left, p2(a)) {
+                post(Ev::Pointer(page, PtrKind::Pressed, x, y));
+            }
         }
+        Ok(())
+    }))?;
+    let c4 = content.clone();
+    content.RightTapped(&RightTappedEventHandler::new(move |_: Ref<IInspectable>, a: Ref<RightTappedRoutedEventArgs>| {
+        if let Some(p) = a.as_ref().and_then(|a| a.GetPosition(&c4).ok()) {
+            post(Ev::Pointer(page, PtrKind::RightTap, p.X, p.Y));
+        }
+        Ok(())
+    }))?;
+    // The header sits above the ScrollViewer, over GridHost, which takes its pointer input.
+    let host: FrameworkElement = find(root, "GridHost")?;
+    host.cast::<Panel>()?.SetBackground(&tm_xaml::Windows::UI::Xaml::Media::SolidColorBrush::CreateInstanceWithColor(windows::UI::Color { A: 0, R: 0, G: 0, B: 0 })?)?;
+    let hel: UIElement = host.cast()?;
+    let hpos = {
+        let h = hel.clone();
+        move |a: &PointerRoutedEventArgs| -> Option<(f32, f32)> {
+            let p = a.GetCurrentPoint(&h).ok()?.Position().ok()?;
+            Some((p.X, p.Y))
+        }
+    };
+    let (h1, h2, h3) = (hpos.clone(), hpos.clone(), hpos.clone());
+    hel.PointerMoved(&PointerEventHandler::new(move |_: Ref<IInspectable>, a: Ref<PointerRoutedEventArgs>| {
+        if let Some((x, y)) = a.as_ref().and_then(&h1) {
+            post(Ev::Header(page, PtrKind::Moved, x, y));
+        }
+        Ok(())
+    }))?;
+    let hc = hel.clone();
+    hel.PointerPressed(&PointerEventHandler::new(move |_: Ref<IInspectable>, a: Ref<PointerRoutedEventArgs>| {
+        if let Some(a) = a.as_ref() {
+            let left = a.GetCurrentPoint(None).and_then(|p| p.Properties()).and_then(|p| p.IsLeftButtonPressed()).unwrap_or(false);
+            if left {
+                if let Ok(ptr) = a.Pointer() {
+                    let _ = hc.CapturePointer(&ptr);
+                }
+                if let Some((x, y)) = h2(a) {
+                    post(Ev::Header(page, PtrKind::Pressed, x, y));
+                }
+            }
+        }
+        Ok(())
+    }))?;
+    let hr = hel.clone();
+    hel.PointerReleased(&PointerEventHandler::new(move |_: Ref<IInspectable>, a: Ref<PointerRoutedEventArgs>| {
+        if let Some(a) = a.as_ref() {
+            if let Ok(ptr) = a.Pointer() {
+                let _ = hr.ReleasePointerCapture(&ptr);
+            }
+            if let Some((x, y)) = h3(a) {
+                post(Ev::Header(page, PtrKind::Released, x, y));
+            }
+        }
+        Ok(())
+    }))?;
+    hel.PointerExited(&PointerEventHandler::new(move |_: Ref<IInspectable>, _: Ref<PointerRoutedEventArgs>| {
+        post(Ev::Header(page, PtrKind::Exited, 0.0, 0.0));
+        Ok(())
+    }))?;
+    let h4 = hel.clone();
+    hel.RightTapped(&RightTappedEventHandler::new(move |_: Ref<IInspectable>, a: Ref<RightTappedRoutedEventArgs>| {
+        if let Some(p) = a.as_ref().and_then(|a| a.GetPosition(&h4).ok()) {
+            post(Ev::Header(page, PtrKind::RightTap, p.X, p.Y));
+        }
+        Ok(())
+    }))?;
+    let svf: UIElement = grid.scroller().cast()?;
+    svf.GotFocus(&RoutedEventHandler::new(move |_, _| {
+        post(Ev::GridFocus(page, true));
+        Ok(())
+    }))?;
+    svf.LostFocus(&RoutedEventHandler::new(move |_, _| {
+        post(Ev::GridFocus(page, false));
         Ok(())
     }))?;
     content.PointerExited(&PointerEventHandler::new(move |_: Ref<IInspectable>, _: Ref<PointerRoutedEventArgs>| {
@@ -628,14 +715,14 @@ fn wire_grid_page(page: PageId, root: &FrameworkElement, grid: &Grid) -> Result<
         if let Some(a) = a.as_ref() {
             let k = a.Key()?.0 as u16;
             use windows::Win32::UI::Input::KeyboardAndMouse::*;
-            if [VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_HOME, VK_END, VK_PRIOR, VK_NEXT].iter().any(|v| v.0 == k) {
+            let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+            if [VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_HOME, VK_END, VK_PRIOR, VK_NEXT, VK_RETURN, VK_SPACE, VK_APPS].iter().any(|v| v.0 == k) || (k == VK_F10.0 && shift) {
                 a.SetHandled(true)?;
                 post(Ev::Key(page, k));
             }
         }
         Ok(())
     }))?;
-    let host: FrameworkElement = find(root, "GridHost")?;
     host.SizeChanged(&SizeChangedEventHandler::new(move |_, _| {
         post(Ev::Resize(page));
         Ok(())
@@ -671,10 +758,13 @@ impl Shell {
         self.page_host.Children()?.Append(&root)?;
         wire_common(&root)?;
         let content = match p {
-            PageId::Processes | PageId::Details => {
-                let g = Grid::new(&self.gfx, &root, if p == PageId::Processes { GridKind::Processes } else { GridKind::Details })?;
+            PageId::Processes => {
+                let npu = tm_data::features::Features::read().npu.enabled;
+                let pct = [keys::MEMORY_AS_PERCENTAGE, keys::DISK_AS_PERCENTAGE, keys::NETWORK_AS_PERCENTAGE].map(|k| self.settings.get_bool(k).unwrap_or(false));
+                let grouping = self.settings.get_bool(keys::GROUPING_ON).unwrap_or(true);
+                let g = Grid::new(&self.gfx, &root, self.hwnd, self.mode == Mode::Dark, npu, self.settings.list_columns(crate::grid::PROCESSES_TAB), grouping, pct)?;
                 wire_grid_page(p, &root, &g)?;
-                if p == PageId::Processes {
+                {
                     let group: ToggleMenuFlyoutItem = find(&root, "ProcessesPage_View_GroupByTypeOption")?;
                     group.SetIsChecked(self.settings.get_bool(keys::GROUPING_ON).unwrap_or(true))?;
                     group.Click(&RoutedEventHandler::new(|_, _| {
@@ -689,10 +779,6 @@ impl Shell {
                         post(Ev::ExpandAll(false));
                         Ok(())
                     }))?;
-                }
-                let mut g = g;
-                if p == PageId::Processes {
-                    g.set_grouped(self.settings.get_bool(keys::GROUPING_ON).unwrap_or(true));
                 }
                 Content::Grid(g)
             }
@@ -727,8 +813,11 @@ impl Shell {
             return Ok(());
         }
         self.load_page(p)?;
-        for (id, page) in &self.pages {
+        for (id, page) in self.pages.iter_mut() {
             page.root.SetVisibility(if *id == p { Visibility::Visible } else { Visibility::Collapsed })?;
+            if let Content::Grid(g) = &mut page.content {
+                g.set_visible(*id == p);
+            }
         }
         let first = self.current.is_none();
         self.current = Some(p);
@@ -859,6 +948,11 @@ impl Shell {
         window::set_preferred_app_mode(self.app_theme.index());
         window::set_dark(self.hwnd, mode == Mode::Dark);
         self.caption_visuals();
+        for page in self.pages.values() {
+            if let Content::Grid(g) = &page.content {
+                g.set_theme(mode == Mode::Dark);
+            }
+        }
         self.invalidate_all();
         log!("theme {:?}", mode);
     }
@@ -1217,25 +1311,65 @@ impl Shell {
                     }
                     return;
                 }
+                let mut out = Outcome::default();
                 if let Some(g) = self.grid_mut(p) {
                     match kind {
                         PtrKind::Moved => g.pointer_moved(x, y),
                         PtrKind::Exited => g.pointer_exited(),
-                        PtrKind::Pressed => {
-                            g.pointer_pressed(x, y);
+                        PtrKind::Pressed | PtrKind::RightTap => {
+                            out = if matches!(kind, PtrKind::RightTap) { g.right_tapped(x, y) } else { g.pointer_pressed(x, y) };
                             let sv = g.scroller().clone();
                             let _ = sv.cast::<tm_xaml::Windows::UI::Xaml::Controls::Control>().and_then(|c| c.Focus(FocusState::Pointer));
                         }
                         PtrKind::DoubleTap => g.double_tapped(x, y),
+                        PtrKind::Released => {}
                     }
                 }
                 self.update_commands();
+                self.grid_outcome(p, out);
+            }
+            Ev::Header(p, kind, x, y) => {
+                let mut out = Outcome::default();
+                let mut resizer = false;
+                if let Some(g) = self.grid_mut(p) {
+                    match kind {
+                        PtrKind::Moved => out = g.header_moved(x, y),
+                        PtrKind::Pressed => g.header_pressed(x, y),
+                        PtrKind::Released => out = g.header_released(x, y),
+                        PtrKind::Exited => g.header_exited(),
+                        PtrKind::RightTap => out = g.header_right_tapped(x, y),
+                        PtrKind::DoubleTap => {}
+                    }
+                    resizer = !matches!(kind, PtrKind::Exited) && g.header_resizer_at(x, y);
+                }
+                // XAML sets the arrow on WM_SETCURSOR before the pointer event arrives here, so
+                // the resize cursor set now stays until the next move.
+                if resizer {
+                    unsafe {
+                        if let Ok(c) = LoadCursorW(None, IDC_SIZEWE) {
+                            SetCursor(Some(c));
+                        }
+                    }
+                }
+                self.grid_outcome(p, out);
+            }
+            Ev::GridFocus(p, f) => {
+                if let Some(g) = self.grid_mut(p) {
+                    g.set_focused(f);
+                }
             }
             Ev::Key(p, vk) => {
+                use windows::Win32::UI::Input::KeyboardAndMouse::{VK_APPS, VK_F10};
+                let mut out = Outcome::default();
                 if let Some(g) = self.grid_mut(p) {
-                    g.key(vk);
+                    if vk == VK_APPS.0 || vk == VK_F10.0 {
+                        out.row_menu = g.has_selection();
+                    } else {
+                        out = g.key(vk);
+                    }
                 }
                 self.update_commands();
+                self.grid_outcome(p, out);
             }
             Ev::GroupByType => {
                 let on = self
@@ -1245,7 +1379,7 @@ impl Shell {
                     .and_then(|t| t.IsChecked().ok())
                     .unwrap_or(true);
                 if let Some(g) = self.grid_mut(PageId::Processes) {
-                    g.set_grouped(on);
+                    g.set_grouping_setting(on);
                 }
                 self.settings.set_bool(keys::GROUPING_ON, on);
                 self.save_settings();
@@ -1277,6 +1411,169 @@ impl Shell {
                     }
                 }
             }
+        }
+    }
+
+    /// Persists column changes and shows the menus a grid event asked for.
+    fn grid_outcome(&mut self, p: PageId, o: Outcome) {
+        if o.columns_changed {
+            if let Some(cols) = self.grid_mut(p).map(|g| g.columns().to_vec()) {
+                self.settings.set_list_columns(crate::grid::PROCESSES_TAB, &cols);
+                self.save_settings();
+            }
+        }
+        if o.selection_changed {
+            self.update_commands();
+        }
+        if o.header_menu {
+            let Some(g) = self.grid_mut(p) else { return };
+            let (defs, cols, pct) = (g.defs().to_vec(), g.columns().to_vec(), g.resource_pct());
+            let c = menus::column_menu(self.hwnd, &defs, &cols, pct);
+            if c >= menus::cmd::RESOURCE_FIRST {
+                self.command(p, c);
+            } else if c > 0 && self.grid_mut(p).is_some_and(|g| g.toggle_column(c as usize - 1)) {
+                self.grid_outcome(p, Outcome { columns_changed: true, ..Default::default() });
+            }
+        }
+        if o.row_menu {
+            self.row_menu(p);
+        }
+    }
+
+    /// A row's `_tagTM_ITEMTYPE` (see `menus`).
+    fn item_type(&self, kind: tm_model::views::RowKind, pid: Option<u32>, hwnd: Option<usize>) -> u32 {
+        use menus::item::*;
+        use tm_model::views::RowKind;
+        let self_pid = std::process::id();
+        let snap = self.data.as_ref().map(|d| &d.snap);
+        let proc_of = |pid: u32| snap.and_then(|s| s.processes.iter().find(|p| p.pid == pid));
+        match kind {
+            RowKind::Window => {
+                let mut owner = 0u32;
+                if let Some(h) = hwnd {
+                    unsafe { GetWindowThreadProcessId(HWND(h as *mut _), Some(&mut owner)) };
+                }
+                WINDOW | if owner == self_pid { SELF } else { 0 }
+            }
+            RowKind::Service => SERVICE | if pid.and_then(proc_of).is_some_and(|p| p.name.eq_ignore_ascii_case("svchost.exe")) { SERVICE_HOST } else { 0 },
+            RowKind::Group | RowKind::Process => {
+                let mut f = PROCESS | if kind == RowKind::Group { GROUP } else { 0 };
+                if let Some(p) = pid.and_then(proc_of) {
+                    if p.pid == 4 || p.synthetic || (1..=4).contains(&p.classification) {
+                        f |= KERNEL;
+                    }
+                    f |= match p.info.ui_context {
+                        Some(1) => IMMERSIVE,
+                        Some(2) => BROKER,
+                        _ => 0,
+                    };
+                    if p.name.eq_ignore_ascii_case("explorer.exe") {
+                        f |= RESTARTABLE;
+                    }
+                    if p.name.eq_ignore_ascii_case("svchost.exe") {
+                        f |= SERVICE_HOST;
+                    }
+                    if p.pid == self_pid {
+                        f |= SELF | SELF_PROCESS;
+                    }
+                }
+                f
+            }
+        }
+    }
+
+    /// The row context menu (`TmCommandBar::LoadPopupMenu`): 30208 for process and group rows,
+    /// 30209 for window rows, 30210 for service rows.
+    fn row_menu(&mut self, p: PageId) {
+        let Some(sel) = self.grid_mut(p).and_then(|g| g.selection_info()) else { return };
+        let t = self.item_type(sel.kind, sel.pid.or(sel.members.first().copied()), sel.hwnd);
+        let proc_ = sel.pid.and_then(|pid| self.data.as_ref().and_then(|d| d.snap.processes.iter().find(|q| q.pid == pid)));
+        let ctx = menus::RowContext {
+            item_type: t,
+            pid: sel.pid,
+            expandable: sel.expandable,
+            expanded: sel.expanded,
+            efficiency_on: proc_.is_some_and(tm_model::views::is_efficiency_mode),
+            efficiency_denied: false,
+            resource_pct: self.grid_mut(p).map(|g| g.resource_pct()).unwrap_or_default(),
+        };
+        let id = match sel.kind {
+            tm_model::views::RowKind::Window => 30209,
+            tm_model::views::RowKind::Service => 30210,
+            _ => 30208,
+        };
+        let Some(menu) = tm_res::menu(id) else { return };
+        let m = menus::build(&menu, &|c| menus::processes_row_state(c, &ctx), &|c| menus::processes_submenu_shown(c, &ctx), &[menus::cmd::EXPAND, menus::cmd::COLLAPSE, menus::cmd::SWITCH_TO]);
+        let c = menus::track(self.hwnd, m);
+        if c != 0 {
+            self.command(p, c);
+        }
+    }
+
+    /// Runs a menu command on the selected row of page `p`.
+    fn command(&mut self, p: PageId, c: u32) {
+        use menus::cmd;
+        let sel = self.grid_mut(p).and_then(|g| g.selection_info());
+        let pid = sel.as_ref().and_then(|s| s.pid.or(s.members.first().copied()));
+        let hwnd = sel.as_ref().and_then(|s| s.hwnd);
+        let proc_ = pid.and_then(|pid| self.data.as_ref().and_then(|d| d.snap.processes.iter().find(|q| q.pid == pid)).cloned());
+        let path = proc_.as_ref().map(|q| q.info.image_path.clone()).unwrap_or_default();
+        match c {
+            cmd::EXPAND | cmd::COLLAPSE => {
+                if let Some(g) = self.grid_mut(p) {
+                    g.toggle_selected();
+                }
+            }
+            cmd::SWITCH_TO | cmd::BRING_TO_FRONT | cmd::MINIMIZE | cmd::MAXIMIZE => {
+                let target = hwnd.map(|h| HWND(h as *mut _)).or_else(|| pid.and_then(main_window_of));
+                if let Some(h) = target {
+                    unsafe {
+                        match c {
+                            cmd::MINIMIZE => {
+                                let _ = ShowWindowAsync(h, SW_MINIMIZE);
+                            }
+                            cmd::MAXIMIZE => {
+                                let _ = ShowWindowAsync(h, SW_MAXIMIZE);
+                            }
+                            cmd::BRING_TO_FRONT => {
+                                let _ = SetWindowPos(h, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                            }
+                            _ => {
+                                SwitchToThisWindow(h, true);
+                                if self.settings.get_bool(keys::MINIMIZE_ON_USE).unwrap_or(true) {
+                                    let _ = ShowWindow(self.hwnd, SW_MINIMIZE);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            cmd::GO_TO_DETAILS => {
+                self.pending_details_pid = pid;
+                let _ = select_nav_item(&self.root, &self.nav, PageId::Details);
+            }
+            cmd::OPEN_FILE_LOCATION if !path.is_empty() => open_file_location(&path),
+            cmd::PROPERTIES if !path.is_empty() => unsafe {
+                let _ = windows::Win32::UI::Shell::SHObjectProperties(Some(self.hwnd), windows::Win32::UI::Shell::SHOP_FILEPATH, &HSTRING::from(path.as_str()), None);
+            },
+            cmd::SEARCH_ONLINE => {
+                let (a, b) = proc_.map(|q| (q.name.clone(), q.info.description.clone())).unwrap_or_default();
+                search_online(&a, &b);
+            }
+            cmd::PROVIDE_FEEDBACK => unsafe {
+                let _ = windows::Win32::UI::Shell::ShellExecuteW(Some(self.hwnd), windows::core::w!("open"), windows::core::w!("feedback-hub:?tabid=2&origin=taskmanager"), None, None, SW_SHOWNORMAL);
+            },
+            cmd::RESOURCE_FIRST..=cmd::RESOURCE_LAST => {
+                let which = ((c - cmd::RESOURCE_FIRST) / 2) as usize;
+                let on = (c - cmd::RESOURCE_FIRST) % 2 == 0;
+                let key = [keys::MEMORY_AS_PERCENTAGE, keys::DISK_AS_PERCENTAGE, keys::NETWORK_AS_PERCENTAGE][which];
+                self.settings.set_bool(key, on);
+                self.save_settings();
+                if let Some(g) = self.grid_mut(PageId::Processes) {
+                    g.set_resource_pct(which, on);
+                }
+            }
+            _ => log!("command {c} is not implemented yet (phase 6)"),
         }
     }
 
@@ -1317,6 +1614,58 @@ fn run_file_dialog(hwnd: HWND) {
             f(hwnd, HICON::default(), std::ptr::null(), title.as_ptr(), std::ptr::null(), 0);
         }
     }
+}
+
+/// The first visible unowned top-level window of a process.
+fn main_window_of(pid: u32) -> Option<HWND> {
+    struct S {
+        pid: u32,
+        found: Option<HWND>,
+    }
+    unsafe extern "system" fn cb(h: HWND, l: LPARAM) -> windows_core::BOOL {
+        let s = unsafe { &mut *(l.0 as *mut S) };
+        let mut p = 0u32;
+        unsafe { GetWindowThreadProcessId(h, Some(&mut p)) };
+        if p == s.pid && unsafe { IsWindowVisible(h) }.as_bool() && unsafe { GetWindow(h, GW_OWNER) }.is_err() {
+            s.found = Some(h);
+            return false.into();
+        }
+        true.into()
+    }
+    let mut s = S { pid, found: None };
+    unsafe {
+        let _ = EnumWindows(Some(cb), LPARAM(&mut s as *mut S as isize));
+    }
+    s.found
+}
+
+/// Open file location: an Explorer window with the file selected.
+fn open_file_location(path: &str) {
+    unsafe {
+        let pidl = windows::Win32::UI::Shell::ILCreateFromPathW(&HSTRING::from(path));
+        if !pidl.is_null() {
+            let _ = windows::Win32::UI::Shell::SHOpenFolderAndSelectItems(pidl, None, 0);
+            windows::Win32::UI::Shell::ILFree(Some(pidl));
+        }
+    }
+}
+
+/// Search online (`InvokeDefaultBrowserSearch`): the default browser's executable with
+/// `"https://www.bing.com/search?q=<image> <description>"`, on a worker thread.
+fn search_online(image: &str, description: &str) {
+    let q = if image.is_empty() || description.is_empty() { format!("{image}{description}") } else { format!("{image} {description}") };
+    std::thread::spawn(move || unsafe {
+        use windows::Win32::UI::Shell::{AssocQueryStringW, ASSOCF_NONE, ASSOCSTR_EXECUTABLE};
+        let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+        let mut buf = [0u16; 260];
+        let mut len = buf.len() as u32;
+        if AssocQueryStringW(ASSOCF_NONE, ASSOCSTR_EXECUTABLE, windows::core::w!("http"), windows::core::w!("open"), Some(windows::core::PWSTR(buf.as_mut_ptr())), &mut len).is_err() {
+            return;
+        }
+        let exe = String::from_utf16_lossy(&buf[..buf.iter().position(|&c| c == 0).unwrap_or(0)]);
+        let params = format!("\"https://www.bing.com/search?q={q}\"");
+        let _ = windows::Win32::UI::Shell::ShellExecuteW(None, None, &HSTRING::from(exe), &HSTRING::from(params), None, SW_SHOWNORMAL);
+    });
 }
 
 fn with_shell<R>(f: impl FnOnce(&mut Shell) -> R) -> Option<R> {
@@ -1408,6 +1757,20 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 let mmi = &mut *(lp.0 as *mut MINMAXINFO);
                 let (w, h) = window::min_track_size(hwnd);
                 mmi.ptMinTrackSize = POINT { x: w, y: h };
+                LRESULT(0)
+            }
+            WM_VSCROLL | WM_HSCROLL if lp.0 != 0 => {
+                let bar = HWND(lp.0 as *mut _);
+                let code = (wp.0 & 0xffff) as u32;
+                with_shell(|sh| {
+                    for page in sh.pages.values_mut() {
+                        if let Content::Grid(g) = &mut page.content {
+                            if g.on_scrollbar(bar, code) {
+                                break;
+                            }
+                        }
+                    }
+                });
                 LRESULT(0)
             }
             WM_DPICHANGED => {

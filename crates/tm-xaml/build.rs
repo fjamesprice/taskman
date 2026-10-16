@@ -133,6 +133,7 @@ const FILTER: &[&str] = &[
     "Windows.UI.Xaml.Controls.Primitives.SelectorItem",
     // Input
     "Windows.UI.Xaml.Input.PointerRoutedEventArgs",
+    "Windows.UI.Xaml.Input.Pointer",
     "Windows.UI.Xaml.Input.PointerEventHandler",
     "Windows.UI.Xaml.Input.TappedRoutedEventArgs",
     "Windows.UI.Xaml.Input.TappedEventHandler",

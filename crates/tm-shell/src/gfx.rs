@@ -34,7 +34,7 @@ pub struct Gfx {
     pub graphics: CompositionGraphicsDevice,
     /// Device context used only to create bitmaps outside BeginDraw/EndDraw.
     resource_dc: ID2D1DeviceContext,
-    formats: std::cell::RefCell<HashMap<(bool, u32, i32, i32, bool), IDWriteTextFormat>>,
+    formats: std::cell::RefCell<HashMap<(u8, u32, i32, i32, bool), IDWriteTextFormat>>,
 }
 
 impl Gfx {
@@ -65,23 +65,28 @@ impl Gfx {
     /// A cached text format: Segoe UI at `size` DIPs, `weight`, left/right/center aligned,
     /// vertically centered, no wrapping, trimmed with an ellipsis.
     pub fn format(&self, size: f32, weight: DWRITE_FONT_WEIGHT, align: DWRITE_TEXT_ALIGNMENT, ellipsis: bool) -> IDWriteTextFormat {
-        self.format_in(false, size, weight, align, ellipsis)
+        self.format_in(0, size, weight, align, ellipsis)
     }
 
     /// Segoe Fluent Icons at `size`, centered, for glyphs (chevrons, status icons).
     pub fn icon_format(&self, size: f32) -> IDWriteTextFormat {
-        self.format_in(true, size, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, false)
+        self.format_in(1, size, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, false)
     }
 
-    fn format_in(&self, icons: bool, size: f32, weight: DWRITE_FONT_WEIGHT, align: DWRITE_TEXT_ALIGNMENT, ellipsis: bool) -> IDWriteTextFormat {
-        let key = (icons, size.to_bits(), weight.0, align.0, ellipsis);
+    /// Segoe Fluent Icons at `size` and `weight` (DirectWrite emboldens it), centered.
+    pub fn icon_format_weight(&self, size: f32, weight: DWRITE_FONT_WEIGHT) -> IDWriteTextFormat {
+        self.format_in(1, size, weight, DWRITE_TEXT_ALIGNMENT_CENTER, false)
+    }
+
+    fn format_in(&self, family: u8, size: f32, weight: DWRITE_FONT_WEIGHT, align: DWRITE_TEXT_ALIGNMENT, ellipsis: bool) -> IDWriteTextFormat {
+        let key = (family, size.to_bits(), weight.0, align.0, ellipsis);
         if let Some(f) = self.formats.borrow().get(&key) {
             return f.clone();
         }
         let f = unsafe {
             let f = self
                 .dwrite
-                .CreateTextFormat(if icons { w!("Segoe Fluent Icons") } else { w!("Segoe UI") }, None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("en-us"))
+                .CreateTextFormat(if family == 1 { w!("Segoe Fluent Icons") } else { w!("Segoe UI") }, None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("en-us"))
                 .expect("CreateTextFormat");
             let _ = f.SetTextAlignment(align);
             let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
@@ -139,13 +144,23 @@ pub struct Surface {
     px_w: i32,
     px_h: i32,
     pub scale: f32,
+    /// Fully painted every frame: alpha is ignored, which lets DirectWrite use ClearType
+    /// (the original's grid text has ClearType's colored fringes).
+    opaque: bool,
 }
 
 impl Surface {
     pub fn new(gfx: &Gfx, host: &FrameworkElement) -> Result<Self> {
         let visual = gfx.compositor.CreateSpriteVisual()?;
         ElementCompositionPreview::SetElementChildVisual(host, &visual)?;
-        Ok(Surface { host: host.clone(), visual, surface: None, px_w: 0, px_h: 0, scale: 1.0 })
+        Ok(Surface { host: host.clone(), visual, surface: None, px_w: 0, px_h: 0, scale: 1.0, opaque: false })
+    }
+
+    /// A surface whose every pixel the caller paints opaquely; text uses ClearType.
+    pub fn new_opaque(gfx: &Gfx, host: &FrameworkElement) -> Result<Self> {
+        let mut s = Self::new(gfx, host)?;
+        s.opaque = true;
+        Ok(s)
     }
 
     pub fn host(&self) -> &FrameworkElement {
@@ -178,7 +193,7 @@ impl Surface {
                 let s = gfx.graphics.CreateDrawingSurface(
                     Size { Width: px_w as f32, Height: px_h as f32 },
                     DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                    DirectXAlphaMode::Premultiplied,
+                    if self.opaque { DirectXAlphaMode::Ignore } else { DirectXAlphaMode::Premultiplied },
                 )?;
                 let brush = gfx.compositor.CreateSurfaceBrushWithSurface(&s)?;
                 self.visual.SetBrush(&brush)?;
@@ -195,7 +210,7 @@ impl Surface {
             let dc: ID2D1DeviceContext = interop.BeginDraw(None, &mut offset)?;
             dc.SetDpi(96.0 * scale, 96.0 * scale);
             dc.SetTransform(&Matrix3x2::translation(offset.x as f32 / scale, offset.y as f32 / scale));
-            dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            dc.SetTextAntialiasMode(if self.opaque { D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE } else { D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE });
             let r = f(&dc, w, h);
             let e = interop.EndDraw();
             r?;

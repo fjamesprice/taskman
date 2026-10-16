@@ -1,0 +1,321 @@
+//! Win32 popup menus built from the original's menu resources (tm-res `menu`), filtered the
+//! way `TmCommandBar::_FixPopupMenu` filters them for the row under the menu, and the column
+//! menu of the Processes header (`AtmColumnHeader::SelectColumns`).
+//!
+//! Item types (`_tagTM_ITEMTYPE`, read from the automation ids of the real app's rows):
+//! 0x2 process, 0x40 window, 0x200 service, 0x80000000 group, 0x10 restartable (Explorer),
+//! 0x400 service host, 0x100000 immersive, 0x200000 immersive broker, 0x400000 desktop band,
+//! 0x2000000 kernel or synthetic row, 0x20000000 Task Manager itself (+0x800000 on its process).
+
+use tm_res::MenuItem;
+use windows::core::{HSTRING, PCWSTR};
+use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+pub mod item {
+    pub const PROCESS: u32 = 0x2;
+    pub const RESTARTABLE: u32 = 0x10;
+    pub const WINDOW: u32 = 0x40;
+    pub const SERVICE: u32 = 0x200;
+    pub const SERVICE_HOST: u32 = 0x400;
+    pub const IMMERSIVE: u32 = 0x10_0000;
+    pub const BROKER: u32 = 0x20_0000;
+    pub const DESKTOP: u32 = 0x40_0000;
+    pub const SELF_PROCESS: u32 = 0x80_0000;
+    pub const KERNEL: u32 = 0x200_0000;
+    pub const SELF: u32 = 0x2000_0000;
+    pub const GROUP: u32 = 0x8000_0000;
+}
+
+/// Command ids (Taskmgr.exe.mui menus).
+pub mod cmd {
+    pub const EFFICIENCY_MODE: u32 = 30409;
+    pub const GO_TO_DETAILS: u32 = 30432;
+    pub const EXPAND: u32 = 30437;
+    pub const COLLAPSE: u32 = 30438;
+    pub const RESTART: u32 = 30450;
+    pub const END_TASK: u32 = 30451;
+    pub const DEBUG: u32 = 30452;
+    pub const CREATE_DUMP_OLD: u32 = 30453;
+    pub const OPEN_FILE_LOCATION: u32 = 30455;
+    pub const SEARCH_ONLINE: u32 = 30456;
+    pub const PROPERTIES: u32 = 30457;
+    pub const SWITCH_TO: u32 = 30458;
+    pub const STOP_SERVICE: u32 = 30459;
+    pub const OPEN_SERVICES: u32 = 30460;
+    pub const RUN_NEW_TASK: u32 = 30467;
+    pub const ALWAYS_ON_TOP: u32 = 30468;
+    pub const RESOURCE_FIRST: u32 = 30482;
+    pub const RESOURCE_LAST: u32 = 30487;
+    pub const BRING_TO_FRONT: u32 = 30495;
+    pub const MINIMIZE: u32 = 30496;
+    pub const MAXIMIZE: u32 = 30497;
+    pub const LIVE_DUMP_MENU: u32 = 30534;
+    pub const RESOURCE_MENU: u32 = 30531;
+    pub const PROVIDE_FEEDBACK: u32 = 44008;
+    pub const CREATE_MEMORY_DUMP: u32 = 48064;
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct State {
+    pub show: bool,
+    pub enable: bool,
+    pub checked: bool,
+    /// Radio check (CheckMenuRadioItem) instead of a check mark.
+    pub radio: bool,
+}
+
+impl State {
+    pub const SHOW: State = State { show: true, enable: true, checked: false, radio: false };
+    pub const HIDE: State = State { show: false, enable: false, checked: false, radio: false };
+    pub const DISABLED: State = State { show: true, enable: false, checked: false, radio: false };
+}
+
+/// Everything the row-menu filter needs about the row and the machine.
+pub struct RowContext {
+    pub item_type: u32,
+    pub pid: Option<u32>,
+    pub expandable: bool,
+    pub expanded: bool,
+    /// `TmCanSwitchTo`: the process info's own flags show an immersive or broker UI context
+    /// (desktop processes have no Switch to on the Processes page).
+    pub efficiency_on: bool,
+    pub efficiency_denied: bool,
+    pub resource_pct: [bool; 3],
+}
+
+/// `TmCommandBar::_ItemTypeSpecificMenuItemShowCB` + `_PageSpecificMenuItemShowCB` +
+/// `_ItemSpecificMenuItemShowCB` for the Processes page (tab 0).
+pub fn processes_row_state(id: u32, c: &RowContext) -> State {
+    use item::*;
+    let t = c.item_type;
+    let group = t & GROUP != 0;
+    let mut s = State::SHOW;
+    match id {
+        cmd::EXPAND => return if c.expandable && !c.expanded { State::SHOW } else { State::HIDE },
+        cmd::COLLAPSE => return if c.expandable && c.expanded { State::SHOW } else { State::HIDE },
+        // Small view only (`_PageSpecificMenuItemShowCB`, page 8).
+        cmd::RUN_NEW_TASK | cmd::ALWAYS_ON_TOP => return State::HIDE,
+        cmd::SWITCH_TO | cmd::MINIMIZE | cmd::MAXIMIZE => {
+            if t & SELF != 0 {
+                return State::HIDE;
+            }
+            if group {
+                return State::DISABLED;
+            }
+            // TmCanSwitchTo (page 0).
+            if t & (SERVICE | 0x800 | 1) != 0 {
+                return State::HIDE;
+            }
+            if t & WINDOW != 0 {
+                return State::SHOW;
+            }
+            if t & PROCESS != 0 && (t & (IMMERSIVE | BROKER) == 0 || t & RESTARTABLE != 0) {
+                return State::HIDE;
+            }
+        }
+        cmd::BRING_TO_FRONT => return if t & WINDOW != 0 && t & SELF == 0 { State::SHOW } else { State::HIDE },
+        cmd::EFFICIENCY_MODE => {
+            if group || t & 1 != 0 || t & KERNEL != 0 {
+                return State::DISABLED;
+            }
+            if c.efficiency_denied {
+                return State::DISABLED;
+            }
+            s.checked = c.efficiency_on;
+        }
+        cmd::GO_TO_DETAILS if group => return State::DISABLED,
+        cmd::RESTART => return if t & RESTARTABLE != 0 { State::SHOW } else { State::HIDE },
+        cmd::END_TASK => {
+            if t & RESTARTABLE != 0 {
+                return State::HIDE;
+            }
+            if t & 1 != 0 || t & KERNEL != 0 {
+                return State::DISABLED;
+            }
+        }
+        cmd::DEBUG | cmd::CREATE_DUMP_OLD | cmd::CREATE_MEMORY_DUMP => {
+            if id == cmd::CREATE_DUMP_OLD || (id == cmd::DEBUG && !debugger_installed()) {
+                return State::HIDE;
+            }
+            if t & KERNEL != 0 && c.pid == Some(4) {
+                return State::HIDE;
+            }
+            if t & KERNEL != 0 || group {
+                return State::DISABLED;
+            }
+        }
+        cmd::OPEN_FILE_LOCATION | cmd::PROPERTIES => {
+            if group {
+                return State::DISABLED;
+            }
+            // Fake PIDs (System interrupts) have no file.
+            if t & KERNEL != 0 && c.pid.is_some_and(|p| p < 4 || p >= 0xFFFF_FFF0) {
+                return State::DISABLED;
+            }
+        }
+        cmd::PROVIDE_FEEDBACK => s.enable = feedback_hub_installed(),
+        cmd::RESOURCE_FIRST..=cmd::RESOURCE_LAST => {
+            let which = ((id - cmd::RESOURCE_FIRST) / 2) as usize;
+            let percents = (id - cmd::RESOURCE_FIRST) % 2 == 0;
+            s.radio = true;
+            s.checked = c.resource_pct[which] == percents;
+        }
+        _ => {}
+    }
+    if group && matches!(id, cmd::SWITCH_TO | cmd::GO_TO_DETAILS) {
+        s.enable = false;
+    }
+    s
+}
+
+/// `_ShouldShowSubMenuCB`: the live kernel dump submenu only on System (PID 4), elevated.
+pub fn processes_submenu_shown(id: u32, c: &RowContext) -> bool {
+    match id {
+        cmd::LIVE_DUMP_MENU => c.pid == Some(4) && c.item_type & item::KERNEL != 0 && tm_data::collector::is_elevated(),
+        _ => true,
+    }
+}
+
+/// `RunTimeSettings::IsDebuggerInstalled`: AeDebug has a Debugger value.
+fn debugger_installed() -> bool {
+    use windows::Win32::System::Registry::*;
+    let mut size = 0u32;
+    unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            windows::core::w!(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\AeDebug"),
+            windows::core::w!("Debugger"),
+            RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ,
+            None,
+            None,
+            Some(&mut size),
+        )
+        .is_ok()
+            && size > 2
+    }
+}
+
+/// `RunTimeSettings::IsFeedbackHubInstalled`: the Feedback Hub package is registered.
+fn feedback_hub_installed() -> bool {
+    let mut len = 0u32;
+    let r = unsafe {
+        windows::Win32::Storage::Packaging::Appx::GetPackagesByPackageFamily(
+            windows::core::w!("Microsoft.WindowsFeedbackHub_8wekyb3d8bbwe"),
+            &mut len,
+            None,
+            &mut 0u32,
+            None,
+        )
+    };
+    (r.0 == 0 || r.0 == 122) && len > 0
+}
+
+/// Builds a popup from `item`'s children, asking `state` for each command and `submenu` for
+/// each submenu. Separators at either end or next to another separator are dropped, as
+/// `_FixPopupMenu` drops them; `default` is made the bold default item when it is enabled.
+pub fn build(item: &MenuItem, state: &dyn Fn(u32) -> State, submenu: &dyn Fn(u32) -> bool, defaults: &[u32]) -> HMENU {
+    unsafe {
+        let m = CreatePopupMenu().unwrap_or_default();
+        let mut last_sep = true;
+        let mut default_set = false;
+        for c in &item.children {
+            if c.is_separator() {
+                if !last_sep {
+                    let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
+                    last_sep = true;
+                }
+                continue;
+            }
+            let text = HSTRING::from(c.text.as_str());
+            if !c.children.is_empty() {
+                if c.id != 0 && !submenu(c.id) {
+                    continue;
+                }
+                let sub = build(c, state, submenu, &[]);
+                let _ = AppendMenuW(m, MF_POPUP, sub.0 as usize, &text);
+                last_sep = false;
+                continue;
+            }
+            let s = state(c.id);
+            if !s.show {
+                continue;
+            }
+            let mut f = MF_STRING;
+            if !s.enable {
+                f |= MF_GRAYED;
+            }
+            let _ = AppendMenuW(m, f, c.id as usize, &text);
+            if s.checked {
+                if s.radio {
+                    let _ = CheckMenuRadioItem(m, c.id, c.id, c.id, MF_BYCOMMAND.0);
+                } else {
+                    let _ = CheckMenuItem(m, c.id, (MF_BYCOMMAND | MF_CHECKED).0);
+                }
+            }
+            if s.enable && !default_set && defaults.contains(&c.id) {
+                let _ = SetMenuDefaultItem(m, c.id, 0);
+                default_set = true;
+            }
+            last_sep = false;
+        }
+        // A trailing separator.
+        let n = GetMenuItemCount(Some(m));
+        if n > 0 && GetMenuState(m, (n - 1) as u32, MF_BYPOSITION) & MF_SEPARATOR.0 != 0 {
+            let _ = DeleteMenu(m, (n - 1) as u32, MF_BYPOSITION);
+        }
+        m
+    }
+}
+
+/// Shows the menu at the cursor and returns the chosen command (0 when dismissed).
+pub fn track(hwnd: HWND, m: HMENU) -> u32 {
+    unsafe {
+        let mut pt = POINT::default();
+        let _ = windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt);
+        let _ = SetForegroundWindow(hwnd);
+        let r = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, pt.x, pt.y, Some(0), hwnd, None);
+        let _ = DestroyMenu(m);
+        r.0 as u32
+    }
+}
+
+/// `AtmColumnHeader::SelectColumns`: one item per column in default order (skipping those
+/// flagged not-in-menu), checked when shown, grayed when unavailable, command id = catalog
+/// index + 1; then a separator and the Resource values submenu (menu 30216). Returns the
+/// chosen command: a column index + 1, or a Resource values command id.
+pub fn column_menu(hwnd: HWND, defs: &[tm_model::columns::ColumnDef], cols: &[tm_model::columns::ColumnState], resource_pct: [bool; 3]) -> u32 {
+    use tm_model::columns::flags;
+    unsafe {
+        let m = CreatePopupMenu().unwrap_or_default();
+        let mut idx: Vec<usize> = (0..defs.len()).collect();
+        idx.sort_by_key(|&i| defs[i].order);
+        for i in idx {
+            let f = cols[i].flags;
+            if f & flags::NOT_IN_MENU != 0 {
+                continue;
+            }
+            let mut mf = MF_STRING;
+            if f & flags::HIDDEN == 0 {
+                mf |= MF_CHECKED;
+            }
+            if f & flags::UNAVAILABLE != 0 {
+                mf |= MF_GRAYED;
+            }
+            let _ = AppendMenuW(m, mf, i + 1, &HSTRING::from(tm_res::mui(defs[i].header)));
+        }
+        if let Some(rv) = tm_res::menu(30216) {
+            let sub = build(&rv, &|id| {
+                let which = ((id.saturating_sub(cmd::RESOURCE_FIRST)) / 2) as usize;
+                let percents = (id - cmd::RESOURCE_FIRST) % 2 == 0;
+                State { show: true, enable: true, checked: resource_pct.get(which).copied().unwrap_or(false) == percents, radio: true }
+            }, &|_| true, &[]);
+            let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
+            let label = tm_res::menu(30208)
+                .and_then(|p| p.children.iter().find(|c| c.id == cmd::RESOURCE_MENU).map(|c| c.text.clone()))
+                .unwrap_or_default();
+            let _ = AppendMenuW(m, MF_POPUP, sub.0 as usize, &HSTRING::from(label));
+        }
+        track(hwnd, m)
+    }
+}

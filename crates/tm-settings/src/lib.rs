@@ -92,9 +92,56 @@ pub mod keys {
     pub const APP_HISTORY_SHOW_ALL: &str = "AppHistoryShowAllProcesses";
     pub const SHOW_ECO_MODE_DIALOG: &str = "ShowEcoModeDialog";
     pub const GROUPING_ON: &str = "GroupingOn";
+    /// Resource values > Percents (columns.md: monitor bytes +0x3668/+0x3669 and the global
+    /// memory flag; key names from the settings key table).
+    pub const MEMORY_AS_PERCENTAGE: &str = "MemoryAsPercentage";
+    pub const DISK_AS_PERCENTAGE: &str = "DiskAsPercentage";
+    pub const NETWORK_AS_PERCENTAGE: &str = "NetworkAsPercentage";
     /// Not seen in a settings.json yet; the string sits in the binary next to the theme
     /// enum (inferred key, 0 system / 1 light / 2 dark).
     pub const APP_THEME: &str = "AppTheme";
+}
+
+/// One `TM_LIST_SETTING` as settings.json stores it (columns.md section 2).
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct ListColumn {
+    pub element_id: String,
+    pub child_col_index: i64,
+    /// DirectUI relative pixels (DIPs).
+    pub width: u32,
+    pub min_width: u32,
+    pub order: u32,
+    /// 255 ascending, otherwise descending (0 = never sorted).
+    pub sort_dir: u32,
+    pub flags: u32,
+}
+
+impl ListColumn {
+    fn from_json(v: &Value) -> Option<Self> {
+        let u = |k: &str| v.get(k).and_then(Value::as_u64);
+        Some(ListColumn {
+            element_id: v.get("ColElementId")?.as_str()?.to_string(),
+            // Task Manager writes -1 as 4294967295.
+            child_col_index: v.get("ChildColIndex").and_then(Value::as_i64).map(|i| if i == u32::MAX as i64 { -1 } else { i }).unwrap_or(-1),
+            width: u("ColWidthRp")? as u32,
+            min_width: u("ColMinWidthRp").unwrap_or(30) as u32,
+            order: u("ColOrder")? as u32,
+            sort_dir: u("SortDir").unwrap_or(0) as u32,
+            flags: u("Flags")? as u32,
+        })
+    }
+
+    fn to_json(&self) -> Value {
+        let mut o = Map::new();
+        o.insert("ColElementId".into(), Value::from(self.element_id.clone()));
+        o.insert("ChildColIndex".into(), Value::from(if self.child_col_index < 0 { u32::MAX as i64 } else { self.child_col_index }));
+        o.insert("ColWidthRp".into(), Value::from(self.width));
+        o.insert("ColMinWidthRp".into(), Value::from(self.min_width));
+        o.insert("ColOrder".into(), Value::from(self.order));
+        o.insert("SortDir".into(), Value::from(self.sort_dir));
+        o.insert("Flags".into(), Value::from(self.flags));
+        Value::Object(o)
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -185,6 +232,34 @@ impl Settings {
         self.doc.insert("FullPosition".into(), Value::Object(o));
     }
 
+    /// `ListSettings.Lists[TabId == tab].Columns` (DirectUI tabs: 0 Processes, 2 App history,
+    /// 3 Startup apps, 4 Users).
+    pub fn list_columns(&self, tab: u32) -> Option<Vec<ListColumn>> {
+        let lists = self.doc.get("ListSettings")?.get("Lists")?.as_array()?;
+        let list = lists.iter().find(|l| l.get("TabId").and_then(Value::as_u64) == Some(tab as u64))?;
+        Some(list.get("Columns")?.as_array()?.iter().filter_map(ListColumn::from_json).collect())
+    }
+
+    /// Replaces one tab's list, keeping the other tabs' lists and their order.
+    pub fn set_list_columns(&mut self, tab: u32, cols: &[ListColumn]) {
+        let ls = self.doc.entry("ListSettings").or_insert_with(|| Value::Object(Map::new()));
+        if !ls.is_object() {
+            *ls = Value::Object(Map::new());
+        }
+        let lists = ls.as_object_mut().unwrap().entry("Lists").or_insert_with(|| Value::Array(Vec::new()));
+        if !lists.is_array() {
+            *lists = Value::Array(Vec::new());
+        }
+        let arr = lists.as_array_mut().unwrap();
+        let mut o = Map::new();
+        o.insert("TabId".into(), Value::from(tab));
+        o.insert("Columns".into(), Value::Array(cols.iter().map(ListColumn::to_json).collect()));
+        match arr.iter_mut().find(|l| l.get("TabId").and_then(Value::as_u64) == Some(tab as u64)) {
+            Some(l) => *l = Value::Object(o),
+            None => arr.push(Value::Object(o)),
+        }
+    }
+
     /// Serializes without a BOM. Task Manager writes plain UTF-8 and its
     /// `Windows.Data.Json` parse rejects a BOM, after which it silently uses defaults (seen
     /// in the second elevated run: rate and columns ignored).
@@ -217,6 +292,22 @@ mod tests {
         let t = Settings::parse(&s.to_bytes()).unwrap();
         assert_eq!(t.refresh_rate(), RefreshRate::Low);
         assert!(t.doc.contains_key("ListSettings"));
+    }
+
+    #[test]
+    fn list_columns_round_trip() {
+        let src = br#"{"ListSettings":{"Lists":[{"TabId":0,"Columns":[{"ColElementId":"TmColFriendlyName","ChildColIndex":0,"ColWidthRp":350,"ColMinWidthRp":30,"ColOrder":0,"SortDir":255,"Flags":38797569},{"ColElementId":"TmColType","ChildColIndex":4294967295,"ColWidthRp":150,"ColMinWidthRp":30,"ColOrder":1,"SortDir":0,"Flags":17829888}]},{"TabId":3,"Columns":[]}]}}"#;
+        let mut s = Settings::parse(src).unwrap();
+        let cols = s.list_columns(0).unwrap();
+        assert_eq!(cols.len(), 2);
+        assert_eq!(cols[0].width, 350);
+        assert_eq!(cols[0].sort_dir, 255);
+        assert_eq!(cols[1].child_col_index, -1);
+        s.set_list_columns(0, &cols);
+        let t = Settings::parse(&s.to_bytes()).unwrap();
+        assert_eq!(t.list_columns(0).unwrap(), cols);
+        assert!(t.list_columns(3).unwrap().is_empty());
+        assert!(String::from_utf8(t.to_bytes()).unwrap().contains("\"ChildColIndex\":4294967295"));
     }
 
     #[test]

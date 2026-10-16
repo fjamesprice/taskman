@@ -1,0 +1,256 @@
+# Taskmgr.exe.mui RT_MENU resources (re/scripts/dump-menus.ps1 -> re/taskmgr-mui-menus.txt).
+# MENU <id> starts a menu; item lines are <depth>	<id>	<fType>	<text>. Depth 0 is the menu bar entry
+# whose submenu is the popup the app shows.
+MENU 30200
+0	0	0	CPU Context
+1	30400	0	&End task
+1	30401	0	End process &tree
+1	44008	0	Provide feed&back
+1	2048	800	----
+1	30409	0	Efficiency &mode
+1	30494	0	Set &priority
+2	30488	0	&Realtime
+2	30489	0	&High
+2	30490	0	&Above normal
+2	30491	0	&Normal
+2	30492	0	&Below normal
+2	30493	0	&Low
+1	30410	0	Set a&ffinity
+1	2048	800	----
+1	30411	0	&Analyze wait chain
+1	30452	0	&Debug
+1	30454	0	UAC &virtualization
+1	30453	0	&Create dump file
+1	48064	0	&Create memory dump file
+1	30534	0	Create &live kernel memory dump file
+2	30512	0	&Full live kernel memory dump
+2	30513	0	&Kernel stacks memory dump
+2	2048	800	----
+2	30514	0	Change memory dump &settings
+1	2048	800	----
+1	30455	0	&Open file location
+1	30422	0	Search o&nline
+1	30457	0	P&roperties
+1	30433	0	Go to &service(s)
+MENU 30201
+0	22551397	0	Header Context
+1	30413	0	Hi&de column
+1	30414	0	&Select columns
+MENU 30202
+0	37559727	0	Service Context
+1	30415	0	&Start
+1	30416	0	S&top
+1	30417	0	&Restart
+1	0	800	----
+1	30460	0	Open Ser&vices
+1	30422	0	Search &online
+1	30432	0	Go to &details
+MENU 30204
+0	810549673	0	Other Context
+1	30400	0	&End process
+MENU 30205
+0	0	0	&File
+1	30467	0	Run &new task
+1	30435	0	E&xit
+0	0	0	&Options
+1	30468	0	&Always on top
+1	30477	0	&Minimize on use
+1	30478	0	&Hide when minimized
+1	44010	0	Set &default tab
+2	44011	0	P&rocesses
+2	44012	0	P&erformance
+2	44013	0	App h&istory
+2	44014	0	S&tartup
+2	44015	0	&Users
+2	44016	0	Detai&ls
+2	44017	0	Ser&vices
+1	2048	800	----
+1	30500	0	&Show full account name
+1	2048	800	----
+1	38550	0	Show history for all &processes
+0	30530	0	&View
+1	30476	0	&Refresh now
+1	0	0	&Update speed
+2	30472	0	&High
+2	30473	0	&Normal
+2	30474	0	&Low
+2	30475	0	&Paused
+1	2048	800	----
+1	30469	0	&Group by type
+1	30479	0	&Expand all
+1	30480	0	&Collapse all
+MENU 30206
+0	0	0	Dashboard Context
+1	30558	0	C&hange graph to
+2	30442	0	&Overall utilization
+2	30443	0	&Logical processors
+2	30444	0	&NUMA nodes
+2	41030	0	&Single engine
+2	41031	0	Multiple &engines
+1	30550	0	Show &kernel times
+1	2048	800	----
+1	30557	0	Graph summary vie&w
+1	30441	0	&View
+2	30446	0	C&PU
+2	30447	0	&Memory
+2	30448	0	&Disk
+2	30449	0	&Network
+2	41029	0	&GPU
+1	30551	0	View network &details
+1	2048	800	----
+1	30445	0	&Copy 	Ctrl+C
+MENU 30207
+0	23010139	0	Dashboard Sidebar Context
+1	30552	0	Summary vie&w
+1	30553	0	&Show graphs
+1	30555	0	&Hide graphs
+1	0	800	----
+1	30445	0	&Copy 	Ctrl+C
+MENU 30208
+0	0	0	Process Context
+1	30437	0	Ex&pand
+1	30438	0	Colla&pse
+1	30458	0	Switch &to
+1	30450	0	&Restart
+1	30451	0	&End task
+1	30531	0	Resource &values
+2	0	0	&Memory
+3	30482	0	Percents
+3	30483	0	Values
+2	30532	0	Dis&k
+3	30484	0	Percents
+3	30485	0	Values
+2	30533	0	&Network
+3	30486	0	Percents
+3	30487	0	Values
+1	44008	0	Provide feed&back
+1	2048	800	----
+1	30409	0	Efficiency &mode
+1	30452	0	&Debug
+1	30453	0	&Create dump file
+1	48064	0	&Create memory dump file
+1	30534	0	Create &live kernel memory dump file
+2	30512	0	&Full live kernel memory dump
+2	30513	0	&Kernel stacks memory dump
+2	2048	800	----
+2	30514	0	Change memory dump &settings
+1	30467	0	Run &new task
+1	30468	0	&Always on top
+1	2048	800	----
+1	30432	0	&Go to details
+1	30455	0	&Open file location
+1	30456	0	&Search online
+1	30457	0	Propert&ies
+MENU 30209
+0	728634821	0	Window Context
+1	30458	0	Switch &to
+1	30495	0	&Bring to front
+1	30496	0	&Minimize
+1	30497	0	Ma&ximize
+1	30451	0	&End task
+MENU 30210
+0	34937911	0	Service Context
+1	30459	0	&Stop
+1	30460	0	Open Ser&vices
+1	30456	0	Search &online
+MENU 30211
+0	39395157	0	User Context
+1	30437	0	Ex&pand
+1	30438	0	Colla&pse
+1	30498	0	&Connect
+1	30464	0	&Disconnect
+1	30465	0	S&ign off
+1	30462	0	&Send message
+1	30463	0	S&witch user account
+1	0	800	----
+1	30466	0	&Manage user accounts
+MENU 30213
+0	45877491	0	Startup Item Context
+1	30437	0	Ex&pand
+1	30438	0	Colla&pse
+1	37603	0	&Enable
+1	37602	0	&Disable
+1	0	800	----
+1	30455	0	&Open file location
+1	30456	0	&Search online
+1	30457	0	Propert&ies
+MENU 30214
+0	677582867	0	App history Context
+1	30458	0	Switch &to
+1	30456	0	&Search online
+1	30457	0	&Properties
+MENU 30215
+0	6626143	0	System Tray Context
+1	30481	0	&Restore
+1	30435	0	&Close
+1	0	800	----
+1	30468	0	&Always on top
+MENU 30216
+0	0	0	Additional ColHeader Context
+1	0	0	&Memory
+2	30482	0	Percents
+2	30483	0	Values
+1	30532	0	D&isk
+2	30484	0	Percents
+2	30485	0	Values
+1	30533	0	&Network
+2	30486	0	Percents
+2	30487	0	Values
+MENU 30217
+0	133957433	0	Startup Process Context
+1	30455	0	&Open file location
+1	30456	0	&Search online
+1	30457	0	Propert&ies
+MENU 30218
+0	0	0	CPU Context
+1	30400	0	&End task
+1	30401	0	End process &tree
+1	30450	0	&Restart
+1	44008	0	Provide feed&back
+1	2048	800	----
+1	30409	0	Efficiency &mode
+1	30494	0	Set &priority
+2	30488	0	&Realtime
+2	30489	0	&High
+2	30490	0	&Above normal
+2	30491	0	&Normal
+2	30492	0	&Below normal
+2	30493	0	&Low
+1	30410	0	Set a&ffinity
+1	2048	800	----
+1	30411	0	&Analyze wait chain
+1	30452	0	&Debug
+1	30454	0	UAC &virtualization
+1	30453	0	&Create dump file
+1	48064	0	&Create memory dump file
+1	30534	0	Create &live kernel memory dump file
+2	30512	0	&Full live kernel memory dump
+2	30513	0	&Kernel stacks memory dump
+2	2048	800	----
+2	30514	0	Change memory dump &settings
+1	2048	800	----
+1	30455	0	&Open file location
+1	30422	0	Search o&nline
+1	30457	0	P&roperties
+1	30433	0	Go to &service(s)
+MENU 48449
+0	0	0	Dashboard Context
+1	30558	0	C&hange graph to
+2	30442	0	&Overall utilization
+2	30443	0	&Logical processors
+2	30444	0	&NUMA nodes
+2	41030	0	&Single engine
+2	41031	0	Multiple &engines
+1	30550	0	Show &kernel times
+1	2048	800	----
+1	30557	0	Graph summary vie&w
+1	30441	0	&View
+2	30446	0	C&PU
+2	30447	0	&Memory
+2	30448	0	&Disk
+2	30449	0	&Network
+2	41029	0	&GPU
+2	48448	0	NP&U
+1	30551	0	View network &details
+1	2048	800	----
+1	30445	0	&Copy 	Ctrl+C

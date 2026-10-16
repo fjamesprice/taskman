@@ -1,84 +1,51 @@
-//! First-pass tree grid for the Processes and Details pages, drawn with Direct2D into a
-//! composition surface behind a transparent XAML ScrollViewer (which supplies scroll bars,
-//! wheel and touch scrolling, and pointer input). Column ids, headers, default widths,
-//! alignment and the heat map come from columns.md; geometry was measured on screenshots of
-//! the real app at 100 % (re\shots). Column resizing, sorting, the column chooser and UI
-//! Automation providers are phase 3.
+//! The Processes list: the original's DirectUI `AtmView` (column header `AtmColumnHeader`,
+//! rows `TmViewRow`, group headers `TmGroupHeader`) drawn with Direct2D into a composition
+//! surface behind a transparent XAML ScrollViewer, which supplies scroll bars, wheel and touch
+//! scrolling and pointer input for the rows. The header above the ScrollViewer takes its
+//! pointer input through the GridHost element.
+//!
+//! Sources: the UIFILE identifiers (`re\dui-uifile-identifiers.txt`: `TmGroupHeaderName`
+//! padding rect(14rp,10rp,0rp,7rp), `TmViewRow` 28rp, `SortArrow` topcenter), the column
+//! catalog and flags (columns.md, tm-model `columns`), the decompiled header code
+//! (`HandleColumnHeaderClicked`, `_UpdateSortArrow`, `SelectColumns`,
+//! `AtmView::_UpdateSortOnSelectedColumnHeader`) and screenshots of the real app at 100 %.
 
 use crate::data::UiData;
 use crate::gfx::{rect, utf16, Gfx, IconCache, Surface};
-use crate::theme::{heat_level, Palette, Rgba};
+use crate::scrollbars::ScrollBars;
+use crate::theme::{heat_level, Mode, Palette, Rgba};
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
+use tm_model::columns::{self as cols, flags, ColumnDef, ColumnState};
 use tm_model::views::{Row, RowKind};
 use tm_xaml::Windows::UI::Xaml::Controls::{Canvas, ScrollViewer};
 use tm_xaml::Windows::UI::Xaml::FrameworkElement;
 use windows::core::Result;
-use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows_numerics::Vector2;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum GridKind {
-    Processes,
-    Details,
-}
+/// settings.json `ListSettings` tab id of the Processes list.
+pub const PROCESSES_TAB: u32 = 0;
 
-#[derive(Clone, Debug)]
-pub struct Column {
-    /// Key into `Row::cells` (tm-model column id).
-    pub id: &'static str,
-    pub header: String,
-    /// Width in DIPs at 100 % (DirectUI rp or LVCOLUMN cx). 0 = takes the remaining width.
-    pub width: f32,
-    pub right: bool,
-    pub heat: bool,
-}
-
-/// Processes defaults (`g_TmDefaultSettingsWithNPU`, shown columns): Name 234, Status 120,
-/// CPU/Memory/Disk/Network 73 rp, heat-mapped and right aligned.
-fn processes_columns() -> Vec<Column> {
-    let c = |id, hdr: u32, width, right, heat| Column { id, header: tm_res::mui(hdr).to_string(), width, right, heat };
-    vec![
-        c("Name", 37001, 234.0, false, false),
-        c("Status", 37004, 120.0, false, false),
-        c("CPU", 37008, 73.0, true, true),
-        c("Memory", 37009, 73.0, true, true),
-        c("Disk", 37010, 73.0, true, true),
-        c("Network", 37011, 73.0, true, true),
-    ]
-}
-
-/// Details defaults: mask 0x1200000409D with LVCOLUMN cx widths and formats (columns.md 5).
-/// Description has cx 0, so it takes the remaining width.
-fn details_columns() -> Vec<Column> {
-    let c = |id, hdr: u32, width, right| Column { id, header: tm_res::mui(hdr).to_string(), width, right, heat: false };
-    vec![
-        c("Name", 32003, 145.0, false),
-        c("PID", 32004, 50.0, false),
-        c("Status", 32035, 100.0, false),
-        c("User name", 32005, 80.0, false),
-        c("CPU", 32007, 40.0, true),
-        c("Memory (active private working set)", 32013, 80.0, true),
-        c("Architecture", 32054, 60.0, false),
-        c("Description", 32038, 0.0, false),
-    ]
-}
-
-struct Geometry {
-    header_h: f32,
-    row_h: f32,
-    /// Name column: chevron, icon and text offsets from the column's left edge.
-    chevron_x: f32,
-    icon_x: f32,
-    text_x: f32,
-    indent: f32,
-    pad: f32,
-    font: f32,
-}
-
-const PROCESSES_GEOMETRY: Geometry = Geometry { header_h: 50.0, row_h: 28.0, chevron_x: 20.0, icon_x: 37.0, text_x: 59.0, indent: 22.0, pad: 6.0, font: 12.0 };
-const DETAILS_GEOMETRY: Geometry = Geometry { header_h: 32.0, row_h: 24.0, chevron_x: 0.0, icon_x: 8.0, text_x: 30.0, indent: 0.0, pad: 7.0, font: 12.0 };
+/// Header height (observed: 48 px from the command bar to the header's divider line). The
+/// focused header item draws a 1 px border outside its content, so when the focused item is
+/// one of the two-line (heat-mapped) columns the header grows by 2 px (observed: 50 px with
+/// the focus box on CPU, 48 with it on Name or with no focus box).
+const HEADER_H: f32 = 48.0;
+const ROW_H: f32 = 28.0;
+/// `TmGroupHeaderName`: 16 px text with padding 14/10/0/7 -> 38 px rows.
+const GROUP_H: f32 = 38.0;
+const CHEVRON_X: f32 = 20.0;
+const ICON_X: f32 = 37.0;
+const TEXT_X: f32 = 59.0;
+const INDENT: f32 = 22.0;
+const PAD: f32 = 6.0;
+const FONT: f32 = 12.0;
+/// Pixels either side of a column edge that start a resize.
+const RESIZE_SLOP: f32 = 4.0;
+/// Pixels of horizontal movement before a header press becomes a column drag.
+const DRAG_SLOP: f32 = 5.0;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum VKind {
@@ -94,70 +61,142 @@ struct VRow {
     depth: u8,
     expandable: bool,
     expanded: bool,
+    /// Text per catalog column.
     cells: Vec<String>,
-    /// Heat value per column; NaN = no tint.
+    /// Heat value per catalog column; NaN = no tint.
     heat: Vec<f64>,
     icon: Option<String>,
+    /// The green leaf in the Status cell: the process is in efficiency mode, or for a group
+    /// row any member is (observed: Firefox (41), Signal (5) groups).
     efficiency: bool,
     pid: Option<u32>,
+    hwnd: Option<usize>,
+    members: Vec<u32>,
+}
+
+/// The selected row, for its context menu and commands.
+#[derive(Clone, Debug)]
+pub struct Selection {
+    pub kind: RowKind,
+    pub expandable: bool,
+    pub expanded: bool,
+    pub pid: Option<u32>,
+    pub hwnd: Option<usize>,
+    pub members: Vec<u32>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Drag {
+    /// Left button down on a header item; becomes a column move after DRAG_SLOP.
+    Press { col: usize, x: f32 },
+    Move { col: usize, x: f32, grab: f32 },
+    Resize { col: usize, x: f32, width: f32 },
+}
+
+/// What the shell must do after a grid input event.
+#[derive(Debug, Default)]
+pub struct Outcome {
+    /// Column layout or sort changed: persist it.
+    pub columns_changed: bool,
+    /// Effective grouping changed by a sort (`_UpdateSortOnSelectedColumnHeader`).
+    pub grouping_changed: bool,
+    /// The selection changed (command bar state).
+    pub selection_changed: bool,
+    /// Show the header's column menu at the cursor.
+    pub header_menu: bool,
+    /// Show the row context menu for the selected row at the cursor.
+    pub row_menu: bool,
 }
 
 pub struct Grid {
-    pub kind: GridKind,
-    geo: &'static Geometry,
-    columns: Vec<Column>,
-    surface: Surface,
+    defs: Vec<ColumnDef>,
+    cols: Vec<ColumnState>,
+    /// Visible catalog indices in display order.
+    vis: Vec<usize>,
+    /// Taken out while drawing so the draw closure can read the rest of the grid.
+    surface: Option<Surface>,
     scroller: ScrollViewer,
     content: Canvas,
     empty_state: FrameworkElement,
     rows: Vec<VRow>,
+    /// Top of each row in content coordinates, plus the total height at the end.
+    row_y: Vec<f32>,
     header_totals: HashMap<&'static str, String>,
     expanded: HashSet<String>,
     selected: Option<String>,
     hover: Option<usize>,
+    hdr_hover: Option<usize>,
+    /// Keyboard focus on a header item (visible index). The original starts with focus on the
+    /// sorted column's header and draws it boxed (observed at start-up in two launches).
+    hdr_focus: Option<usize>,
+    focused: bool,
+    drag: Option<Drag>,
+    /// `GroupingOn` (View > Group by type).
+    grouping_setting: bool,
+    /// Groups shown: the setting while sorted by Name; sorting by any other column hides them.
     grouped: bool,
+    resource_pct: [bool; 3],
     filter: String,
     data: Option<std::sync::Arc<UiData>>,
     scroll_x: f32,
     scroll_y: f32,
     extent: (f32, f32),
+    header_h: f32,
+    bars: ScrollBars,
+    /// The page is the one shown (the scroll bars are windows and must hide with it).
+    visible: bool,
     text: Vec<u16>,
     dirty: bool,
 }
 
 impl Grid {
-    pub fn new(gfx: &Gfx, page: &FrameworkElement, kind: GridKind) -> Result<Self> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(gfx: &Gfx, page: &FrameworkElement, parent: windows::Win32::Foundation::HWND, dark: bool, npu: bool, saved: Option<Vec<ColumnState>>, grouping: bool, resource_pct: [bool; 3]) -> Result<Self> {
         let find = |n: &str| page.FindName(&windows::core::HSTRING::from(n));
         let host: FrameworkElement = windows::core::Interface::cast(&find("GridHost")?)?;
         let scroller: ScrollViewer = windows::core::Interface::cast(&find("Scroller")?)?;
         let content: Canvas = windows::core::Interface::cast(&find("ScrollContent")?)?;
         let empty_state: FrameworkElement = windows::core::Interface::cast(&find("EmptyState")?)?;
-        let geo = if kind == GridKind::Processes { &PROCESSES_GEOMETRY } else { &DETAILS_GEOMETRY };
-        let sfe: FrameworkElement = windows::core::Interface::cast(&scroller)?;
-        sfe.SetMargin(tm_xaml::Windows::UI::Xaml::Thickness { Left: 0.0, Top: geo.header_h as f64 + 1.0, Right: 0.0, Bottom: 0.0 })?;
-        let surface = Surface::new(gfx, &host)?;
-        Ok(Grid {
-            kind,
-            geo,
-            columns: if kind == GridKind::Processes { processes_columns() } else { details_columns() },
-            surface,
+        let surface = Surface::new_opaque(gfx, &host)?;
+        let defs = cols::processes_catalog(npu);
+        let cols = cols::merge_saved(&defs, saved.as_deref());
+        let name_sorted = cols.first().is_some_and(cols::is_sorted);
+        let mut g = Grid {
+            defs,
+            cols,
+            vis: Vec::new(),
+            surface: Some(surface),
             scroller,
             content,
             empty_state,
             rows: Vec::new(),
+            row_y: vec![0.0],
             header_totals: HashMap::new(),
             expanded: HashSet::new(),
             selected: None,
             hover: None,
-            grouped: true,
+            hdr_hover: None,
+            hdr_focus: None,
+            focused: false,
+            drag: None,
+            grouping_setting: grouping,
+            grouped: grouping && name_sorted,
+            resource_pct,
             filter: String::new(),
             data: None,
             scroll_x: 0.0,
             scroll_y: 0.0,
             extent: (0.0, 0.0),
+            header_h: 0.0,
+            bars: ScrollBars::new(parent, dark),
+            visible: false,
             text: Vec::with_capacity(128),
             dirty: true,
-        })
+        };
+        g.update_visible();
+        g.hdr_focus = g.sorted_visible();
+        g.set_header_height();
+        Ok(g)
     }
 
     pub fn scroller(&self) -> &ScrollViewer {
@@ -166,6 +205,52 @@ impl Grid {
 
     pub fn content(&self) -> &Canvas {
         &self.content
+    }
+
+    pub fn host(&self) -> &FrameworkElement {
+        self.surf().host()
+    }
+
+    fn surf(&self) -> &Surface {
+        self.surface.as_ref().expect("grid surface")
+    }
+
+    pub fn columns(&self) -> &[ColumnState] {
+        &self.cols
+    }
+
+    pub fn defs(&self) -> &[ColumnDef] {
+        &self.defs
+    }
+
+    pub fn resource_pct(&self) -> [bool; 3] {
+        self.resource_pct
+    }
+
+    fn update_visible(&mut self) {
+        let mut v: Vec<usize> = (0..self.cols.len()).filter(|&i| !cols::is_hidden(&self.cols[i])).collect();
+        v.sort_by_key(|&i| self.cols[i].order);
+        self.vis = v;
+    }
+
+    fn sorted_col(&self) -> usize {
+        self.cols.iter().position(cols::is_sorted).unwrap_or(0)
+    }
+
+    fn sorted_visible(&self) -> Option<usize> {
+        let s = self.sorted_col();
+        self.vis.iter().position(|&i| i == s)
+    }
+
+    /// The header grows by the focus box's border when it is on a two-line column.
+    fn set_header_height(&mut self) {
+        let boxed_heat = self.focused && self.hdr_focus.and_then(|v| self.vis.get(v)).is_some_and(|&i| self.defs[i].heat());
+        let h = HEADER_H + if boxed_heat { 2.0 } else { 0.0 };
+        if h != self.header_h {
+            self.header_h = h;
+            self.layout_bars();
+            self.dirty = true;
+        }
     }
 
     pub fn set_data(&mut self, data: std::sync::Arc<UiData>) {
@@ -180,9 +265,11 @@ impl Grid {
         }
     }
 
-    pub fn set_grouped(&mut self, g: bool) {
-        if self.grouped != g {
-            self.grouped = g;
+    /// View > Group by type: the setting and the shown state together.
+    pub fn set_grouping_setting(&mut self, on: bool) {
+        self.grouping_setting = on;
+        if self.grouped != on {
+            self.grouped = on;
             self.rebuild();
         }
     }
@@ -191,22 +278,29 @@ impl Grid {
         self.grouped
     }
 
+    pub fn set_resource_pct(&mut self, which: usize, on: bool) {
+        if which < 3 && self.resource_pct[which] != on {
+            self.resource_pct[which] = on;
+            self.rebuild();
+        }
+    }
+
+    pub fn set_focused(&mut self, f: bool) {
+        if self.focused != f {
+            self.focused = f;
+            self.set_header_height();
+            self.dirty = true;
+        }
+    }
+
     pub fn expand_all(&mut self, expand: bool) {
         if expand {
-            for r in &self.rows {
-                if r.expandable {
-                    self.expanded.insert(r.key.clone());
-                }
-            }
-            // Rows hidden under collapsed parents are not in `rows`; take them from the data.
             if let Some(d) = self.data.clone() {
                 for s in &d.processes.sections {
-                    let mut i = 0;
-                    while i < s.rows.len() {
-                        if s.rows.get(i + 1).is_some_and(|n| n.depth > s.rows[i].depth) {
-                            self.expanded.insert(row_key(&s.rows[i]));
+                    for (i, r) in s.rows.iter().enumerate() {
+                        if s.rows.get(i + 1).is_some_and(|n| n.depth > r.depth) {
+                            self.expanded.insert(row_key(r));
                         }
-                        i += 1;
                     }
                 }
             }
@@ -224,19 +318,41 @@ impl Grid {
         self.dirty = true;
     }
 
-    /// The selected process row's PID, if any.
     pub fn selected_pid(&self) -> Option<u32> {
+        self.selected_row().and_then(|r| r.pid)
+    }
+
+    fn selected_row(&self) -> Option<&VRow> {
         let key = self.selected.as_ref()?;
-        self.rows.iter().find(|r| &r.key == key).and_then(|r| r.pid)
+        self.rows.iter().find(|r| &r.key == key)
     }
 
     pub fn has_selection(&self) -> bool {
-        self.selected.as_ref().is_some_and(|k| self.rows.iter().any(|r| &r.key == k && r.kind == VKind::Item))
+        self.selected_row().is_some_and(|r| r.kind == VKind::Item)
     }
 
     /// The selected row is a process or group row (End task applies).
     pub fn selection_is_process(&self) -> bool {
-        self.selected.as_ref().is_some_and(|k| self.rows.iter().any(|r| &r.key == k && matches!(r.row_kind, RowKind::Process | RowKind::Group)))
+        self.selected_row().is_some_and(|r| matches!(r.row_kind, RowKind::Process | RowKind::Group))
+    }
+
+    pub fn selection_info(&self) -> Option<Selection> {
+        self.selected_row().filter(|r| r.kind == VKind::Item).map(|r| Selection {
+            kind: r.row_kind,
+            expandable: r.expandable,
+            expanded: r.expanded,
+            pid: r.pid,
+            hwnd: r.hwnd,
+            members: r.members.clone(),
+        })
+    }
+
+    pub fn toggle_selected(&mut self) {
+        if let Some(i) = self.selected.as_ref().and_then(|k| self.rows.iter().position(|r| &r.key == k)) {
+            if self.rows[i].expandable {
+                self.toggle(i);
+            }
+        }
     }
 
     fn rebuild(&mut self) {
@@ -248,85 +364,100 @@ impl Grid {
         let needle = self.filter.trim().to_lowercase();
         let ctx = HeatCtx::new(&data);
         let paths: HashMap<u32, &str> = data.snap.processes.iter().map(|p| (p.pid, p.info.image_path.as_str())).collect();
+        let sort_i = self.sorted_col();
+        let sort_cell = self.defs[sort_i].cell;
+        let asc = cols::is_ascending(&self.cols[sort_i]);
+        let eco = tm_res::mui(36016);
         let mut out = Vec::with_capacity(512);
-        match self.kind {
-            GridKind::Processes => {
-                for sec in &data.processes.sections {
-                    let items = top_items(&sec.rows);
-                    let mut sec_rows = Vec::new();
-                    let mut sorted = items;
-                    sorted.sort_by_key(|(r, _)| name_of(r).to_lowercase());
-                    for (top, children) in sorted {
-                        let top_match = needle.is_empty() || matches(top, &needle);
-                        let child_match: Vec<&Row> = if needle.is_empty() || top_match {
-                            children.clone()
-                        } else {
-                            children.iter().copied().filter(|c| matches(c, &needle)).collect()
-                        };
-                        if !top_match && child_match.is_empty() {
-                            continue;
-                        }
-                        let key = row_key(top);
-                        let expandable = !children.is_empty();
-                        // A filter that matches only children opens the parent.
-                        let expanded = expandable && (self.expanded.contains(&key) || (!needle.is_empty() && !top_match));
-                        sec_rows.push(self.vrow(top, key, 0, expandable, expanded, &ctx, &paths));
-                        if expanded {
-                            let mut kids = child_match;
-                            kids.sort_by_key(|r| name_of(r).to_lowercase());
-                            for c in kids {
-                                let k = row_key(c);
-                                sec_rows.push(self.vrow(c, k, 1, false, false, &ctx, &paths));
-                            }
-                        }
-                    }
-                    if self.grouped {
-                        let n = sec_rows.iter().filter(|r| r.depth == 0).count();
-                        if n == 0 {
-                            continue;
-                        }
-                        let mut cells = vec![String::new(); self.columns.len()];
-                        cells[0] = format!("{} ({})", sec.group, n);
-                        out.push(VRow {
-                            key: format!("h:{}", sec.group),
-                            kind: VKind::Section,
-                            row_kind: RowKind::Group,
-                            depth: 0,
-                            expandable: false,
-                            expanded: false,
-                            cells,
-                            heat: vec![f64::NAN; self.columns.len()],
-                            icon: None,
-                            efficiency: false,
-                            pid: None,
-                        });
-                    }
-                    out.extend(sec_rows);
+        for sec in &data.processes.sections {
+            let mut items = top_items(&sec.rows);
+            items.sort_by(|a, b| compare_rows(a.0, b.0, sort_cell, asc));
+            let mut sec_rows = Vec::new();
+            for (top, children) in items {
+                let top_match = needle.is_empty() || matches(top, &needle);
+                let child_match: Vec<&Row> = if needle.is_empty() || top_match {
+                    children.clone()
+                } else {
+                    children.iter().copied().filter(|c| matches(c, &needle)).collect()
+                };
+                if !top_match && child_match.is_empty() {
+                    continue;
                 }
-                if !self.grouped {
-                    // Flat list: one name-sorted list of the top-level items with their children.
-                    let mut blocks: Vec<Vec<VRow>> = Vec::new();
-                    for r in out.drain(..) {
-                        if r.depth == 0 {
-                            blocks.push(vec![r]);
-                        } else if let Some(b) = blocks.last_mut() {
-                            b.push(r);
-                        }
+                let key = row_key(top);
+                let expandable = !children.is_empty();
+                // A filter that matches only children opens the parent.
+                let expanded = expandable && (self.expanded.contains(&key) || (!needle.is_empty() && !top_match));
+                let mut vr = self.vrow(top, key, 0, expandable, expanded, &ctx, &paths);
+                if top.kind == RowKind::Group {
+                    vr.efficiency = children.iter().any(|c| c.cells.get("Status").is_some_and(|s| s.text == eco));
+                }
+                sec_rows.push(vr);
+                if expanded {
+                    let mut kids = child_match;
+                    // Process members follow the sort; window and service rows keep their names' order.
+                    if kids.iter().all(|k| k.kind == RowKind::Process) {
+                        kids.sort_by(|a, b| compare_rows(a, b, sort_cell, asc));
+                    } else {
+                        kids.sort_by(|a, b| compare_text(name_of(a), name_of(b)));
                     }
-                    blocks.sort_by_key(|b| b[0].cells[0].to_lowercase());
-                    out = blocks.into_iter().flatten().collect();
+                    for c in kids {
+                        let k = row_key(c);
+                        sec_rows.push(self.vrow(c, k, 1, false, false, &ctx, &paths));
+                    }
                 }
             }
-            GridKind::Details => {
-                let mut rows: Vec<&Row> = data.details.iter().filter(|r| needle.is_empty() || matches(r, &needle)).collect();
-                rows.sort_by_key(|r| name_of(r).to_lowercase());
-                for r in rows {
-                    let k = row_key(r);
-                    out.push(self.vrow(r, k, 0, false, false, &ctx, &paths));
+            if self.grouped {
+                let n = sec_rows.iter().filter(|r| r.depth == 0).count();
+                if n == 0 {
+                    continue;
+                }
+                let mut cells = vec![String::new(); self.defs.len()];
+                cells[0] = format!("{} ({})", sec.group, n);
+                out.push(VRow {
+                    key: format!("h:{}", sec.group),
+                    kind: VKind::Section,
+                    row_kind: RowKind::Group,
+                    depth: 0,
+                    expandable: false,
+                    expanded: false,
+                    cells,
+                    heat: vec![f64::NAN; self.defs.len()],
+                    icon: None,
+                    efficiency: false,
+                    pid: None,
+                    hwnd: None,
+                    members: Vec::new(),
+                });
+            }
+            out.extend(sec_rows);
+        }
+        if !self.grouped {
+            // One list of the top-level items (with their children) sorted by the sort column.
+            let mut blocks: Vec<(usize, Vec<VRow>)> = Vec::new();
+            let mut order = 0;
+            for r in out.drain(..) {
+                if r.depth == 0 {
+                    blocks.push((order, vec![r]));
+                    order += 1;
+                } else if let Some(b) = blocks.last_mut() {
+                    b.1.push(r);
                 }
             }
+            let rows_by_key: HashMap<String, &Row> = data.processes.sections.iter().flat_map(|s| s.rows.iter()).filter(|r| r.depth == 0).map(|r| (row_key(r), r)).collect();
+            blocks.sort_by(|a, b| match (rows_by_key.get(&a.1[0].key), rows_by_key.get(&b.1[0].key)) {
+                (Some(x), Some(y)) => compare_rows(x, y, sort_cell, asc),
+                _ => a.0.cmp(&b.0),
+            });
+            out = blocks.into_iter().flat_map(|b| b.1).collect();
         }
         self.rows = out;
+        let mut y = 0.0;
+        self.row_y.clear();
+        for r in &self.rows {
+            self.row_y.push(y);
+            y += if r.kind == VKind::Section { GROUP_H } else { ROW_H };
+        }
+        self.row_y.push(y);
         let _ = self.empty_state.SetVisibility(if self.rows.is_empty() && !needle.is_empty() {
             tm_xaml::Windows::UI::Xaml::Visibility::Visible
         } else {
@@ -339,11 +470,30 @@ impl Grid {
 
     #[allow(clippy::too_many_arguments)]
     fn vrow(&self, r: &Row, key: String, depth: u8, expandable: bool, expanded: bool, ctx: &HeatCtx, paths: &HashMap<u32, &str>) -> VRow {
-        let cells: Vec<String> = self.columns.iter().map(|c| r.cells.get(c.id).map(|x| x.text.clone()).unwrap_or_default()).collect();
         let heat: Vec<f64> = self
-            .columns
+            .defs
             .iter()
-            .map(|c| if c.heat && !matches!(r.kind, RowKind::Window | RowKind::Service) { ctx.heat(c.id, r) } else { f64::NAN })
+            .map(|c| if c.heat() && !matches!(r.kind, RowKind::Window | RowKind::Service) { ctx.heat(c.cell, r) } else { f64::NAN })
+            .collect();
+        let cells: Vec<String> = self
+            .defs
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let text = r.cells.get(c.cell).map(|x| x.text.clone()).unwrap_or_default();
+                // Resource values > Percents: the share the heat map uses (`PROCRESUSAGE[5..7]`).
+                let pct = match c.cell {
+                    "Memory" => self.resource_pct[0],
+                    "Disk" => self.resource_pct[1],
+                    "Network" => self.resource_pct[2],
+                    _ => false,
+                };
+                if pct && !text.is_empty() && !heat[i].is_nan() {
+                    format!("{:.1}%", heat[i])
+                } else {
+                    text
+                }
+            })
             .collect();
         let icon_pid = match r.kind {
             RowKind::Group => r.members.first().copied(),
@@ -351,29 +501,128 @@ impl Grid {
         };
         let icon = icon_pid.and_then(|p| paths.get(&p).map(|s| s.to_string()));
         let efficiency = r.cells.get("Status").is_some_and(|c| c.text == tm_res::mui(36016));
-        VRow { key, kind: VKind::Item, row_kind: r.kind, depth, expandable, expanded, cells, heat, icon, efficiency, pid: r.pid }
+        VRow { key, kind: VKind::Item, row_kind: r.kind, depth, expandable, expanded, cells, heat, icon, efficiency, pid: r.pid, hwnd: r.hwnd, members: r.members.clone() }
     }
 
-    fn column_widths(&self, view_w: f32) -> Vec<f32> {
-        let fixed: f32 = self.columns.iter().map(|c| c.width).sum();
-        self.columns
-            .iter()
-            .map(|c| if c.width > 0.0 { c.width } else { (view_w - fixed).max(100.0) })
-            .collect()
+    /// Visible columns' left edges in content coordinates, plus the right edge of the last.
+    fn xs(&self) -> Vec<f32> {
+        let mut xs = Vec::with_capacity(self.vis.len() + 1);
+        let mut x = 0.0;
+        for &i in &self.vis {
+            xs.push(x);
+            x += self.cols[i].width as f32;
+        }
+        xs.push(x);
+        xs
     }
 
     fn update_extent(&mut self) {
-        let (w, _) = self.surface.size();
-        // Rows are highlighted and clickable across the whole viewport, so the hit-test canvas
-        // is at least as wide as the view.
-        let total_w: f32 = (self.column_widths(w).iter().sum::<f32>() + 1.0).max(w);
-        let total_h = self.rows.len() as f32 * self.geo.row_h;
+        let (w, _) = self.surf().size();
+        // Rows highlight and take clicks across the whole viewport.
+        let total_w = (self.xs().last().copied().unwrap_or(0.0) + 1.0).max(w);
+        let total_h = *self.row_y.last().unwrap_or(&0.0);
         if (total_w, total_h) != self.extent {
             self.extent = (total_w, total_h);
             let fe: FrameworkElement = windows::core::Interface::cast(&self.content).unwrap();
             let _ = fe.SetWidth(total_w as f64);
             let _ = fe.SetHeight(total_h as f64);
         }
+        self.layout_bars();
+    }
+
+    /// Bar thickness in DIPs.
+    fn bar_dip(&self) -> f32 {
+        let s = self.surface.as_ref().map(|s| s.scale).unwrap_or(1.0).max(0.5);
+        let parent = unsafe { windows::Win32::UI::WindowsAndMessaging::GetParent(self.bars.vbar).unwrap_or_default() };
+        ScrollBars::thickness(parent) as f32 / s
+    }
+
+    /// Which bars the content needs, given the list area (DIPs).
+    fn needs_bars(&self, w: f32, h: f32) -> (bool, bool) {
+        let t = self.bar_dip();
+        let content_w = self.xs().last().copied().unwrap_or(0.0);
+        let content_h = *self.row_y.last().unwrap_or(&0.0);
+        let mut v = content_h > h;
+        let hz = content_w > w - if v { t } else { 0.0 };
+        if hz && !v {
+            v = content_h > h - t;
+        }
+        (v, hz)
+    }
+
+    /// Places the scroll bars over the list's right and bottom edges, sizes the ScrollViewer
+    /// to the area they leave, and sets their ranges.
+    pub fn layout_bars(&mut self) {
+        let Some(sf) = self.surface.as_ref() else { return };
+        let (w, h) = sf.size();
+        let list_h = (h - self.header_h - 1.0).max(0.0);
+        let (v, hz) = self.needs_bars(w, list_h);
+        let t = self.bar_dip();
+        if let Ok(sfe) = windows::core::Interface::cast::<FrameworkElement>(&self.scroller) {
+            let _ = sfe.SetMargin(tm_xaml::Windows::UI::Xaml::Thickness {
+                Left: 0.0,
+                Top: self.header_h as f64 + 1.0,
+                Right: if v { t as f64 } else { 0.0 },
+                Bottom: if hz { t as f64 } else { 0.0 },
+            });
+        }
+        let Some(origin) = windows::core::Interface::cast::<tm_xaml::Windows::UI::Xaml::UIElement>(sf.host())
+            .ok()
+            .and_then(|e| e.TransformToVisual(None).ok())
+            .and_then(|tr| tr.TransformPoint(windows::Foundation::Point { X: 0.0, Y: 0.0 }).ok())
+        else {
+            return;
+        };
+        let s = sf.scale;
+        let px = |d: f32| (d * s).round() as i32;
+        let area = windows::Win32::Foundation::RECT {
+            left: px(origin.X),
+            top: px(origin.Y + self.header_h + 1.0),
+            right: px(origin.X + w),
+            bottom: px(origin.Y + h),
+        };
+        let view_w = w - if v { t } else { 0.0 };
+        let view_h = list_h - if hz { t } else { 0.0 };
+        let content_w = self.xs().last().copied().unwrap_or(0.0);
+        let content_h = *self.row_y.last().unwrap_or(&0.0);
+        let vi = v.then(|| (self.scroll_y.round() as i32, view_h.max(1.0) as i32, content_h.ceil() as i32 - 1));
+        let hi = hz.then(|| (self.scroll_x.round() as i32, view_w.max(1.0) as i32, content_w.ceil() as i32 - 1));
+        let visible = self.visible;
+        self.bars.layout(area, vi, hi, visible);
+    }
+
+    /// The page was shown or hidden.
+    pub fn set_visible(&mut self, v: bool) {
+        self.visible = v;
+        if v {
+            self.layout_bars();
+        } else {
+            self.bars.hide();
+        }
+    }
+
+    pub fn set_theme(&self, dark: bool) {
+        self.bars.set_theme(dark);
+    }
+
+    /// WM_VSCROLL / WM_HSCROLL from one of this list's bars; false if `bar` isn't one of them.
+    pub fn on_scrollbar(&mut self, bar: windows::Win32::Foundation::HWND, code: u32) -> bool {
+        use windows::Win32::UI::WindowsAndMessaging::{GetScrollInfo, SB_CTL, SCROLLINFO, SIF_ALL};
+        let Some(vertical) = self.bars.owns(bar) else { return false };
+        let mut si = SCROLLINFO { cbSize: std::mem::size_of::<SCROLLINFO>() as u32, fMask: SIF_ALL, ..Default::default() };
+        unsafe {
+            let _ = GetScrollInfo(bar, SB_CTL, &mut si);
+        }
+        let max = (si.nMax + 1 - si.nPage as i32) as f32;
+        let (pos, line) = if vertical { (self.scroll_y, ROW_H) } else { (self.scroll_x, 20.0) };
+        let t = crate::scrollbars::target(code, pos, line, si.nPage as f32, max, si.nTrackPos);
+        let v = windows::Foundation::PropertyValue::CreateDouble(t as f64).ok().and_then(|v| windows::core::Interface::cast::<windows::Foundation::IReference<f64>>(&v).ok());
+        let _ = if vertical {
+            self.scroller.ChangeViewWithOptionalAnimation(None, v.as_ref(), None, true)
+        } else {
+            self.scroller.ChangeViewWithOptionalAnimation(v.as_ref(), None, None, true)
+        };
+        true
     }
 
     /// Reads the ScrollViewer offsets; returns true when they changed.
@@ -384,6 +633,7 @@ impl Grid {
             self.scroll_x = x;
             self.scroll_y = y;
             self.dirty = true;
+            self.layout_bars();
             return true;
         }
         false
@@ -395,12 +645,14 @@ impl Grid {
     }
 
     fn row_at(&self, content_y: f32) -> Option<usize> {
-        if content_y < 0.0 {
+        if content_y < 0.0 || self.rows.is_empty() {
             return None;
         }
-        let i = (content_y / self.geo.row_h) as usize;
-        (i < self.rows.len()).then_some(i)
+        let i = self.row_y.partition_point(|&t| t <= content_y);
+        (i >= 1 && i - 1 < self.rows.len()).then(|| i - 1)
     }
+
+    // ---- rows -------------------------------------------------------------------------------
 
     /// Pointer position in ScrollContent coordinates (already includes the scroll offset).
     pub fn pointer_moved(&mut self, _x: f32, y: f32) {
@@ -418,23 +670,31 @@ impl Grid {
         }
     }
 
-    /// Selects the row, or toggles it when the chevron was hit. Returns true if the
-    /// selection changed.
-    pub fn pointer_pressed(&mut self, x: f32, y: f32) -> bool {
-        let Some(i) = self.row_at(y) else { return false };
+    /// Selects the row, or toggles it when the chevron was hit.
+    pub fn pointer_pressed(&mut self, x: f32, y: f32) -> Outcome {
+        let mut o = Outcome::default();
+        self.leave_header();
+        let Some(i) = self.row_at(y) else { return o };
         let r = &self.rows[i];
         if r.kind == VKind::Section {
-            return false;
+            return o;
         }
-        let chevron_hit = r.expandable && x < self.geo.icon_x;
+        let chevron_hit = r.expandable && x - self.scroll_x.min(0.0) < ICON_X + r.depth as f32 * INDENT;
         if chevron_hit {
             self.toggle(i);
-            return false;
+            return o;
         }
-        let changed = self.selected.as_deref() != Some(&r.key);
+        o.selection_changed = self.selected.as_deref() != Some(&r.key);
         self.selected = Some(r.key.clone());
         self.dirty = true;
-        changed
+        o
+    }
+
+    /// Right-click on a row: select it and ask for its menu.
+    pub fn right_tapped(&mut self, x: f32, y: f32) -> Outcome {
+        let mut o = self.pointer_pressed(x.max(ICON_X + 1.0), y);
+        o.row_menu = self.has_selection();
+        o
     }
 
     pub fn double_tapped(&mut self, _x: f32, y: f32) {
@@ -453,39 +713,244 @@ impl Grid {
         self.rebuild();
     }
 
-    /// Up/Down move the selection, Right/Left expand/collapse. Returns true if handled.
-    pub fn key(&mut self, vk: u16) -> bool {
-        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_END, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RIGHT, VK_UP};
-        if self.rows.is_empty() {
+    fn leave_header(&mut self) {
+        if self.hdr_focus.take().is_some() {
+            self.set_header_height();
+            self.dirty = true;
+        }
+    }
+
+    // ---- header -----------------------------------------------------------------------------
+
+    /// (visible index, on the column's right-edge resizer) for a header x in view coordinates.
+    fn header_hit(&self, x: f32) -> Option<(usize, bool)> {
+        let cx = x + self.scroll_x;
+        let xs = self.xs();
+        for v in 0..self.vis.len() {
+            if (cx - xs[v + 1]).abs() <= RESIZE_SLOP {
+                return Some((v, true));
+            }
+        }
+        (0..self.vis.len()).find(|&v| cx >= xs[v] && cx < xs[v + 1]).map(|v| (v, false))
+    }
+
+    /// Whether a header position is over a column resizer (for the cursor).
+    pub fn header_resizer_at(&self, x: f32, y: f32) -> bool {
+        y < self.header_h && (matches!(self.drag, Some(Drag::Resize { .. })) || self.header_hit(x).is_some_and(|h| h.1))
+    }
+
+    /// Pointer over the header (GridHost coordinates).
+    pub fn header_moved(&mut self, x: f32, y: f32) -> Outcome {
+        let mut o = Outcome::default();
+        match self.drag {
+            Some(Drag::Resize { col, x: x0, width }) => {
+                let min = self.cols[col].min_width as f32;
+                let w = (width + x - x0).max(min).round() as u32;
+                if w != self.cols[col].width {
+                    self.cols[col].width = w;
+                    self.update_extent();
+                    self.dirty = true;
+                    o.columns_changed = true;
+                }
+                return o;
+            }
+            Some(Drag::Press { col, x: x0 }) if (x - x0).abs() > DRAG_SLOP && col != 0 => {
+                let xs = self.xs();
+                let v = self.vis.iter().position(|&i| i == col).unwrap_or(0);
+                self.drag = Some(Drag::Move { col, x, grab: x0 + self.scroll_x - xs[v] });
+                self.dirty = true;
+                return o;
+            }
+            Some(Drag::Move { col, grab, .. }) => {
+                self.drag = Some(Drag::Move { col, x, grab });
+                self.dirty = true;
+                return o;
+            }
+            _ => {}
+        }
+        let h = if y < self.header_h { self.header_hit(x).map(|h| h.0) } else { None };
+        if h != self.hdr_hover {
+            self.hdr_hover = h;
+            self.dirty = true;
+        }
+        o
+    }
+
+    pub fn header_exited(&mut self) {
+        if self.drag.is_none() && self.hdr_hover.take().is_some() {
+            self.dirty = true;
+        }
+    }
+
+    pub fn header_pressed(&mut self, x: f32, y: f32) {
+        if y >= self.header_h {
+            return;
+        }
+        let Some((v, resizer)) = self.header_hit(x) else { return };
+        let col = self.vis[v];
+        self.drag = Some(if resizer { Drag::Resize { col, x, width: self.cols[col].width as f32 } } else { Drag::Press { col, x } });
+    }
+
+    /// Left button released over the header: a click sorts, a drag moves the column.
+    pub fn header_released(&mut self, x: f32, _y: f32) -> Outcome {
+        let mut o = Outcome::default();
+        match self.drag.take() {
+            Some(Drag::Press { col, .. }) => {
+                o = self.sort_by(col);
+            }
+            Some(Drag::Move { col, x: px, grab }) => {
+                // Insert before the first column whose midpoint is right of the dragged item's
+                // left edge; Name stays first.
+                let left = px + self.scroll_x - grab;
+                let xs = self.xs();
+                let mut target = self.vis.len();
+                for v in 1..self.vis.len() {
+                    if self.vis[v] != col && left < (xs[v] + xs[v + 1]) / 2.0 {
+                        target = v;
+                        break;
+                    }
+                }
+                let mut order: Vec<usize> = self.vis.iter().copied().filter(|&i| i != col).collect();
+                let t = if target > self.vis.iter().position(|&i| i == col).unwrap_or(0) { target - 1 } else { target };
+                order.insert(t.clamp(1, order.len()), col);
+                self.apply_visible_order(&order);
+                o.columns_changed = true;
+                let _ = x;
+            }
+            Some(Drag::Resize { .. }) => o.columns_changed = true,
+            None => {}
+        }
+        self.dirty = true;
+        o
+    }
+
+    pub fn header_right_tapped(&mut self, _x: f32, y: f32) -> Outcome {
+        Outcome { header_menu: y < self.header_h, ..Default::default() }
+    }
+
+    /// Renumbers `ColOrder`: the given visible order first, hidden columns after in their
+    /// previous order.
+    fn apply_visible_order(&mut self, visible: &[usize]) {
+        let mut hidden: Vec<usize> = (0..self.cols.len()).filter(|i| !visible.contains(i)).collect();
+        hidden.sort_by_key(|&i| self.cols[i].order);
+        for (o, &i) in visible.iter().chain(hidden.iter()).enumerate() {
+            self.cols[i].order = o as u32;
+        }
+        self.update_visible();
+        self.update_extent();
+    }
+
+    /// `HandleColumnHeaderClicked` + `_UpdateSortOnSelectedColumnHeader`.
+    fn sort_by(&mut self, col: usize) -> Outcome {
+        let mut o = Outcome { columns_changed: true, ..Default::default() };
+        cols::click_sort(&mut self.cols, &self.defs, col);
+        // Sorting by Name shows the groups again when Group by type is on; any other column
+        // hides them while it is the sort column.
+        let grouped = self.grouping_setting && col == 0;
+        if grouped != self.grouped {
+            self.grouped = grouped;
+            o.grouping_changed = true;
+        }
+        self.rebuild();
+        o
+    }
+
+    /// Header menu result: toggles a column (catalog index).
+    pub fn toggle_column(&mut self, col: usize) -> bool {
+        if col == 0 || col >= self.cols.len() || self.cols[col].flags & flags::UNAVAILABLE != 0 {
             return false;
         }
+        self.cols[col].flags ^= flags::HIDDEN;
+        if cols::is_hidden(&self.cols[col]) && cols::is_sorted(&self.cols[col]) {
+            // Hiding the sort column sorts by Name.
+            self.cols[col].flags &= !flags::SORTED;
+            self.cols[0].flags |= flags::SORTED;
+        }
+        self.update_visible();
+        if self.hdr_focus.is_some_and(|v| v >= self.vis.len()) {
+            self.hdr_focus = self.sorted_visible();
+        }
+        self.set_header_height();
+        self.rebuild();
+        true
+    }
+
+    // ---- keyboard ---------------------------------------------------------------------------
+
+    /// Header: Left/Right move between items, Enter/Space sort, Down enters the rows. Rows:
+    /// Up/Down/PageUp/PageDown/Home/End move the selection, Right/Left expand/collapse, Up
+    /// from the first row enters the header. Returns what changed.
+    pub fn key(&mut self, vk: u16) -> Outcome {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_END, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SPACE, VK_UP};
+        let mut o = Outcome::default();
+        let k = windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY(vk);
+        if let Some(v) = self.hdr_focus {
+            match k {
+                VK_LEFT => self.hdr_focus = Some(v.saturating_sub(1)),
+                VK_RIGHT => self.hdr_focus = Some((v + 1).min(self.vis.len().saturating_sub(1))),
+                VK_HOME => self.hdr_focus = Some(0),
+                VK_END => self.hdr_focus = Some(self.vis.len().saturating_sub(1)),
+                VK_RETURN | VK_SPACE => {
+                    let col = self.vis[v];
+                    o = self.sort_by(col);
+                    self.hdr_focus = self.vis.iter().position(|&i| i == col);
+                }
+                VK_DOWN => {
+                    self.leave_header();
+                    if self.selected.is_none() {
+                        if let Some(t) = self.rows.iter().position(|r| r.kind == VKind::Item) {
+                            self.selected = Some(self.rows[t].key.clone());
+                            self.ensure_visible(t);
+                            o.selection_changed = true;
+                        }
+                    }
+                }
+                _ => return o,
+            }
+            self.set_header_height();
+            self.dirty = true;
+            return o;
+        }
+        if self.rows.is_empty() {
+            return o;
+        }
         let cur = self.selected.as_ref().and_then(|k| self.rows.iter().position(|r| &r.key == k));
-        let page = ((self.surface.size().1 - self.geo.header_h) / self.geo.row_h).max(1.0) as isize;
-        let target: isize = match windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY(vk) {
+        let view_h = self.surf().size().1 - self.header_h;
+        let page = (view_h / ROW_H).max(1.0) as isize;
+        let target: isize = match k {
             VK_DOWN => cur.map(|c| c as isize + 1).unwrap_or(0),
-            VK_UP => cur.map(|c| c as isize - 1).unwrap_or(0),
+            VK_UP => {
+                let first_item = self.rows.iter().position(|r| r.kind == VKind::Item);
+                if cur.is_none() || cur == first_item {
+                    self.hdr_focus = self.sorted_visible().or(Some(0));
+                    self.set_header_height();
+                    self.dirty = true;
+                    return o;
+                }
+                cur.map(|c| c as isize - 1).unwrap_or(0)
+            }
             VK_NEXT => cur.map(|c| c as isize + page).unwrap_or(0),
             VK_PRIOR => cur.map(|c| c as isize - page).unwrap_or(0),
             VK_HOME => 0,
             VK_END => self.rows.len() as isize - 1,
             VK_RIGHT | VK_LEFT => {
-                let Some(c) = cur else { return true };
-                let want = vk == VK_RIGHT.0;
+                let Some(c) = cur else { return o };
+                let want = k == VK_RIGHT;
                 if self.rows[c].expandable && self.rows[c].expanded != want {
                     self.toggle(c);
-                    return true;
+                    return o;
                 }
                 // Left on a child row moves the selection to its parent row.
                 let d = self.rows[c].depth;
                 if want || d == 0 {
-                    return true;
+                    return o;
                 }
                 match self.rows[..c].iter().rposition(|r| r.depth < d) {
                     Some(p) => p as isize,
-                    None => return true,
+                    None => return o,
                 }
             }
-            _ => return false,
+            _ => return o,
         };
         let mut t = target.clamp(0, self.rows.len() as isize - 1) as usize;
         // Skip section headers in the direction of travel.
@@ -499,19 +964,21 @@ impl Grid {
                 break;
             }
         }
+        o.selection_changed = cur != Some(t);
         self.selected = Some(self.rows[t].key.clone());
         self.ensure_visible(t);
         self.dirty = true;
-        true
+        o
     }
 
     fn ensure_visible(&mut self, i: usize) {
-        let top = i as f32 * self.geo.row_h;
-        let view_h = self.surface.size().1 - self.geo.header_h - 1.0;
+        let top = self.row_y[i];
+        let bottom = self.row_y[i + 1];
+        let view_h = self.surf().size().1 - self.header_h - 1.0;
         let target = if top < self.scroll_y {
             Some(top)
-        } else if top + self.geo.row_h > self.scroll_y + view_h {
-            Some(top + self.geo.row_h - view_h)
+        } else if bottom > self.scroll_y + view_h {
+            Some(bottom - view_h)
         } else {
             None
         };
@@ -523,188 +990,199 @@ impl Grid {
         }
     }
 
+    // ---- drawing ----------------------------------------------------------------------------
+
     pub fn render(&mut self, gfx: &Gfx, pal: &Palette, icons: &mut IconCache) -> Result<()> {
         self.dirty = false;
-        let scale = self.surface.scale;
+        let scale = self.surf().scale;
         let mut text = std::mem::take(&mut self.text);
-        let rows = &self.rows;
-        let columns = &self.columns;
-        let geo = self.geo;
+        let xs = self.xs();
         let (sx, sy) = (self.scroll_x, self.scroll_y);
-        let hover = self.hover;
-        let selected = self.selected.clone();
-        let totals = &self.header_totals;
-        let kind = self.kind;
+        let hh = self.header_h;
         let icon_px = (16.0 * scale).round() as u32;
-        let widths_holder = std::cell::RefCell::new(Vec::new());
-        let res = self.surface.draw(gfx, |dc, w, h| unsafe {
-            let widths = {
-                let fixed: f32 = columns.iter().map(|c| c.width).sum();
-                columns.iter().map(|c| if c.width > 0.0 { c.width } else { (w - fixed).max(100.0) }).collect::<Vec<f32>>()
-            };
-            *widths_holder.borrow_mut() = widths.clone();
+        let mut surface = self.surface.take().expect("grid surface");
+        let s = &*self;
+        let res = surface.draw(gfx, |dc, w, h| unsafe {
             dc.Clear(Some(&pal.background.d2d()));
             let brush = dc.CreateSolidColorBrush(&pal.text.d2d(), None)?;
             let set = |c: Rgba| brush.SetColor(&c.d2d());
-            let f_left = gfx.format(geo.font, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, true);
-            let f_right = gfx.format(geo.font, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING, true);
-            let f_section = gfx.format(14.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, true);
+            let f_left = gfx.format(FONT, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, true);
+            let f_right = gfx.format(FONT, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING, true);
+            let f_group = gfx.format(16.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, true);
             let f_total = gfx.format(16.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING, false);
             let f_glyph = gfx.icon_format(10.0);
             let f_leaf = gfx.icon_format(14.0);
+            // Measured: a 9 x 5 px chevron with 2 px strokes (`SortAscending` is extra bold),
+            // which Segoe Fluent Icons draws at 11 px.
+            let f_arrow = gfx.icon_format_weight(11.0, DWRITE_FONT_WEIGHT_EXTRA_BOLD);
 
-            // Column x positions in content space.
-            let mut xs = Vec::with_capacity(columns.len() + 1);
-            let mut x = 0.0f32;
-            for wcol in &widths {
-                xs.push(x);
-                x += wcol;
+            // Rows, clipped to the area the scroll bars leave.
+            let top = hh + 1.0;
+            let (bv, bh) = s.bars.shown();
+            let bt = s.bar_dip();
+            let (rw, rh_) = (w - if bv { bt } else { 0.0 }, h - if bh { bt } else { 0.0 });
+            if bv && bh {
+                set(pal.scroll_corner);
+                dc.FillRectangle(&rect(rw, rh_, w, h), &brush);
             }
-            xs.push(x);
-
-            // Rows.
-            let top = geo.header_h + 1.0;
+            let (w, h) = (rw, rh_);
             dc.PushAxisAlignedClip(&rect(0.0, top, w, h), D2D1_ANTIALIAS_MODE_ALIASED);
-            let first = (sy / geo.row_h).floor().max(0.0) as usize;
-            let visible = ((h - top) / geo.row_h).ceil() as usize + 1;
-            for i in first..(first + visible).min(rows.len()) {
-                let r = &rows[i];
-                let y = top + i as f32 * geo.row_h - sy;
-                let row_rect = rect(0.0, y, w, y + geo.row_h);
-                // Text sits 1 px above the row centre (observed).
-                let (ty, tb) = (y - 1.0, y + geo.row_h - 1.0);
-                // Heat cells first, then the hover/selection overlay over the whole row.
-                for (ci, _) in columns.iter().enumerate() {
-                    let v = r.heat[ci];
-                    if v.is_nan() {
+            let first = s.row_at(sy).unwrap_or(0);
+            for i in first..s.rows.len() {
+                let r = &s.rows[i];
+                let y = top + s.row_y[i] - sy;
+                if y > h {
+                    break;
+                }
+                let rh = s.row_y[i + 1] - s.row_y[i];
+                let row_rect = rect(0.0, y, w, y + rh);
+                let (ty, tb) = (y - 1.0, y + rh - 1.0);
+                for (v, &ci) in s.vis.iter().enumerate() {
+                    let val = r.heat[ci];
+                    if val.is_nan() {
                         continue;
                     }
-                    let lvl = heat_level(v, columns[ci].id == "Memory");
-                    set(pal.heat[lvl]);
-                    dc.FillRectangle(&rect(xs[ci] - sx, y, xs[ci + 1] - sx, y + geo.row_h), &brush);
+                    set(pal.heat[heat_level(val, s.defs[ci].cell == "Memory")]);
+                    dc.FillRectangle(&rect(xs[v] - sx, y, xs[v + 1] - sx, y + rh), &brush);
                 }
-                if selected.as_deref() == Some(r.key.as_str()) {
+                if s.selected.as_deref() == Some(r.key.as_str()) {
                     set(pal.row_selected);
                     dc.FillRectangle(&row_rect, &brush);
-                } else if hover == Some(i) && r.kind == VKind::Item {
+                } else if s.hover == Some(i) && r.kind == VKind::Item {
                     set(pal.row_hover);
                     dc.FillRectangle(&row_rect, &brush);
                 }
                 if r.kind == VKind::Section {
+                    // TmGroupHeaderName: padding left 14 + the list's 3 px, top 10, bottom 7.
                     set(pal.text);
                     utf16(&r.cells[0], &mut text);
-                    dc.DrawText(&text, &f_section, &rect(17.0 - sx, y, w, y + geo.row_h), &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+                    dc.DrawText(&text, &f_group, &rect(17.0 - sx, y + 10.0, w, y + rh - 7.0), &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
                     continue;
                 }
-                for (ci, col) in columns.iter().enumerate() {
-                    let (l, rr) = (xs[ci] - sx, xs[ci + 1] - sx);
+                for (v, &ci) in s.vis.iter().enumerate() {
+                    let (l, rr) = (xs[v] - sx, xs[v + 1] - sx);
                     if rr < 0.0 || l > w {
                         continue;
                     }
-                    let s = &r.cells[ci];
-                    if ci == 0 && kind == GridKind::Processes {
-                        let indent = r.depth as f32 * geo.indent;
+                    let def = &s.defs[ci];
+                    let cell = &r.cells[ci];
+                    if ci == 0 {
+                        let indent = r.depth as f32 * INDENT;
                         if r.expandable {
                             set(pal.chevron);
                             utf16(if r.expanded { "\u{E70D}" } else { "\u{E76C}" }, &mut text);
-                            let cx = l + geo.chevron_x + indent;
-                            dc.DrawText(&text, &f_glyph, &rect(cx - 6.0, y, cx + 12.0, y + geo.row_h), &brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+                            let cx = l + CHEVRON_X + indent;
+                            dc.DrawText(&text, &f_glyph, &rect(cx - 6.0, y, cx + 12.0, y + rh), &brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
                         }
                         if let Some(path) = r.icon.as_deref() {
                             if let Some(bmp) = icons.get(if r.row_kind == RowKind::Service { "" } else { path }, icon_px) {
-                                let ix = (l + geo.icon_x + indent).round();
-                                let iy = (y + (geo.row_h - 16.0) / 2.0).round();
+                                let ix = (l + ICON_X + indent).round();
+                                let iy = (y + (rh - 16.0) / 2.0).round();
                                 dc.DrawBitmap(&bmp, Some(&rect(ix, iy, ix + 16.0, iy + 16.0)), 1.0, D2D1_INTERPOLATION_MODE_LINEAR, None, None);
                             }
                         }
                         set(pal.text);
-                        utf16(s, &mut text);
-                        dc.DrawText(&text, &f_left, &rect(l + geo.text_x + indent, ty, rr - geo.pad, tb), &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+                        utf16(cell, &mut text);
+                        dc.DrawText(&text, &f_left, &rect(l + TEXT_X + indent, ty, rr - PAD, tb), &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
                         continue;
                     }
-                    if ci == 0 && kind == GridKind::Details {
-                        if let Some(path) = r.icon.as_deref() {
-                            if let Some(bmp) = icons.get(path, icon_px) {
-                                let ix = (l + geo.icon_x).round();
-                                let iy = (y + (geo.row_h - 16.0) / 2.0).round();
-                                dc.DrawBitmap(&bmp, Some(&rect(ix, iy, ix + 16.0, iy + 16.0)), 1.0, D2D1_INTERPOLATION_MODE_LINEAR, None, None);
-                            }
-                        }
-                        set(pal.text);
-                        utf16(s, &mut text);
-                        dc.DrawText(&text, &f_left, &rect(l + geo.text_x, ty, rr - geo.pad, tb), &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
-                        continue;
+                    let status = def.cell == "Status";
+                    if !cell.is_empty() {
+                        let lvl = if r.heat[ci].is_nan() { 0 } else { heat_level(r.heat[ci], def.cell == "Memory") };
+                        set(if lvl >= 4 { pal.heat_text_strong } else if status { pal.text_secondary } else { pal.text });
+                        utf16(cell, &mut text);
+                        let f = if def.left_aligned() { &f_left } else { &f_right };
+                        dc.DrawText(&text, f, &rect(l + PAD + 1.0, ty, rr - PAD, tb), &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
                     }
-                    if s.is_empty() && !(col.id == "Status" && r.efficiency) {
-                        continue;
-                    }
-                    let lvl = if r.heat[ci].is_nan() { 0 } else { heat_level(r.heat[ci], col.id == "Memory") };
-                    let secondary = col.id == "Status" && kind == GridKind::Processes;
-                    set(if lvl >= 4 { pal.heat_text_strong } else if secondary { pal.text_secondary } else { pal.text });
-                    utf16(s, &mut text);
-                    let f = if col.right { &f_right } else { &f_left };
-                    dc.DrawText(&text, f, &rect(l + geo.pad + 1.0, ty, rr - geo.pad, tb), &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
-                    if col.id == "Status" && r.efficiency {
+                    if status && r.efficiency {
                         // The green leaf at the right edge of the Status cell (observed).
-                        set(Rgba::hex(if pal.mode == crate::theme::Mode::Light { 0x0F7B0F } else { 0x6CCB5F }));
+                        set(Rgba::hex(if pal.mode == Mode::Light { 0x0F7B0F } else { 0x6CCB5F }));
                         utf16("\u{F1E8}", &mut text);
-                        dc.DrawText(&text, &f_leaf, &rect(rr - 30.0, y, rr - 8.0, y + geo.row_h), &brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+                        dc.DrawText(&text, &f_leaf, &rect(rr - 30.0, y, rr - 8.0, y + rh), &brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
                     }
                 }
             }
-            // Column separators through the rows.
+            // Column separators through the rows, on each column's last pixel.
             set(pal.divider);
-            for (ci, _) in columns.iter().enumerate().skip(1) {
-                let x = (xs[ci] - sx).floor() + 0.5;
+            for v in 1..s.vis.len() {
+                let x = (xs[v] - sx).floor() + 0.5;
                 if x > 0.0 && x < w {
                     dc.DrawLine(Vector2 { X: x, Y: top }, Vector2 { X: x, Y: h }, &brush, 1.0, None);
                 }
             }
             dc.PopAxisAlignedClip();
 
-            // Header.
+            // Header (it runs over the vertical bar's column).
+            let w = w + if bv { bt } else { 0.0 };
             dc.PushAxisAlignedClip(&rect(0.0, 0.0, w, top), D2D1_ANTIALIAS_MODE_ALIASED);
-            for (ci, col) in columns.iter().enumerate() {
-                let (l, rr) = (xs[ci] - sx, xs[ci + 1] - sx);
+            let sorted = s.sorted_col();
+            let moving = match s.drag {
+                Some(Drag::Move { col, x, grab }) => Some((col, x - grab)),
+                _ => None,
+            };
+            for (v, &ci) in s.vis.iter().enumerate() {
+                let (mut l, mut rr) = (xs[v] - sx, xs[v + 1] - sx);
+                if let Some((mc, left)) = moving {
+                    if mc == ci {
+                        rr = left + (rr - l);
+                        l = left;
+                    }
+                }
                 if rr < 0.0 || l > w {
                     continue;
                 }
-                let two_line = kind == GridKind::Processes && col.heat;
-                let label_rect = if kind == GridKind::Processes { rect(l, geo.header_h - 23.0, rr, geo.header_h - 3.0) } else { rect(l, 0.0, rr, geo.header_h) };
+                let def = &s.defs[ci];
+                let boxed = s.focused && s.hdr_focus == Some(v);
+                if boxed {
+                    set(pal.header_hover);
+                    dc.FillRectangle(&rect(l, 0.0, rr, hh), &brush);
+                    set(pal.focus);
+                    dc.DrawRectangle(&rect(l + 0.5, 0.5, rr - 0.5, hh - 0.5), &brush, 1.0, None);
+                } else if s.hdr_hover == Some(v) || moving.is_some_and(|m| m.0 == ci) {
+                    set(pal.header_hover);
+                    dc.FillRectangle(&rect(l, 0.0, rr, hh), &brush);
+                }
+                let two_line = def.heat();
+                // The focus border sits inside the item and pushes its content in by 1 px: the
+                // bottom-anchored label up and right, the top-anchored total down.
+                let b = if boxed { 1.0 } else { 0.0 };
                 set(pal.text_secondary);
-                utf16(&col.header, &mut text);
-                let lpad = if ci == 0 && kind == GridKind::Processes { 16.0 } else { geo.pad + 1.0 };
-                let f = if col.right { &f_right } else { &f_left };
-                dc.DrawText(&text, f, &rect(label_rect.left + lpad, label_rect.top, label_rect.right - geo.pad, label_rect.bottom), &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+                utf16(tm_res::mui(def.header), &mut text);
+                let lpad = if ci == 0 { 16.0 } else { PAD + 1.0 };
+                let f = if def.left_aligned() { &f_left } else { &f_right };
+                dc.DrawText(&text, f, &rect(l + lpad + b, hh - 22.0 - b, rr - PAD - b, hh - 2.0 - b), &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
                 if two_line {
-                    if let Some(t) = totals.get(col.id) {
+                    if let Some(t) = s.header_totals.get(def.cell) {
                         set(pal.text);
                         utf16(t, &mut text);
-                        dc.DrawText(&text, &f_total, &rect(l + geo.pad, 5.0, rr - geo.pad, 27.0), &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+                        dc.DrawText(&text, &f_total, &rect(l + PAD, 4.0 + b, rr - PAD - b, 26.0 + b), &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
                     }
+                }
+                if ci == sorted {
+                    // SortArrow: top centre of a left-aligned column's label area; on the
+                    // right-aligned columns it sits 15 px from the left edge (observed).
+                    let cx = if def.left_aligned() { ((l + 4.0) + (rr - 13.0)) / 2.0 } else { l + 15.0 };
+                    set(pal.text_secondary);
+                    utf16(if cols::is_ascending(&s.cols[ci]) { "\u{E70E}" } else { "\u{E70D}" }, &mut text);
+                    dc.DrawText(&text, &f_arrow, &rect(cx - 10.0, -1.0, cx + 10.0, 19.0), &brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
                 }
             }
             set(pal.divider);
-            for (ci, _) in columns.iter().enumerate().skip(1) {
-                let x = (xs[ci] - sx).floor() + 0.5;
+            for v in 1..s.vis.len() {
+                let x = (xs[v] - sx).floor() + 0.5;
                 if x > 0.0 && x < w {
                     dc.DrawLine(Vector2 { X: x, Y: 0.0 }, Vector2 { X: x, Y: top }, &brush, 1.0, None);
                 }
             }
-            dc.DrawLine(Vector2 { X: 0.0, Y: geo.header_h + 0.5 }, Vector2 { X: w, Y: geo.header_h + 0.5 }, &brush, 1.0, None);
+            dc.DrawLine(Vector2 { X: 0.0, Y: hh + 0.5 }, Vector2 { X: w, Y: hh + 0.5 }, &brush, 1.0, None);
             dc.PopAxisAlignedClip();
             Ok(())
         });
+        self.surface = Some(surface);
         self.text = text;
         res.map(|_| ())
     }
-
-    pub fn icon_count_hint(&self) -> usize {
-        self.rows.len()
-    }
 }
-
-fn _unused(_: D2D1_COLOR_F) {}
 
 /// A top-level row and its children (the next rows with greater depth).
 fn top_items(rows: &[Row]) -> Vec<(&Row, Vec<&Row>)> {
@@ -723,10 +1201,35 @@ fn name_of(r: &Row) -> &str {
     r.cells.get("Name").map(|c| c.text.as_str()).unwrap_or("")
 }
 
+/// `TmListSorter::CompareWorker`: strings compare linguistically with digits as numbers
+/// (`CompareStringEx(..., SORT_DIGITSASNUMBERS)`), numbers by value. Ties fall back to the
+/// name so the order is stable between refreshes.
+fn compare_rows(a: &Row, b: &Row, cell: &str, ascending: bool) -> Ordering {
+    let (ca, cb) = (a.cells.get(cell), b.cells.get(cell));
+    let o = match (ca.and_then(|c| c.value), cb.and_then(|c| c.value)) {
+        (Some(x), Some(y)) if cell != "Name" => x.partial_cmp(&y).unwrap_or(Ordering::Equal),
+        _ => compare_text(ca.map(|c| c.text.as_str()).unwrap_or(""), cb.map(|c| c.text.as_str()).unwrap_or("")),
+    };
+    let o = if ascending { o } else { o.reverse() };
+    o.then_with(|| compare_text(name_of(a), name_of(b)))
+}
+
+fn compare_text(a: &str, b: &str) -> Ordering {
+    use windows::Win32::Globalization::{CompareStringEx, COMPARE_STRING_FLAGS};
+    let wa: Vec<u16> = a.encode_utf16().collect();
+    let wb: Vec<u16> = b.encode_utf16().collect();
+    // SORT_DIGITSASNUMBERS (8).
+    match unsafe { CompareStringEx(windows::core::PCWSTR::null(), COMPARE_STRING_FLAGS(8), &wa, &wb, None, None, None) } {
+        windows::Win32::Globalization::COMPARESTRING_RESULT(1) => Ordering::Less,
+        windows::Win32::Globalization::COMPARESTRING_RESULT(3) => Ordering::Greater,
+        _ => Ordering::Equal,
+    }
+}
+
 /// Filter box: name, publisher or PID (`TaskManager_EmptyListExperience_FilterSuggestion`).
 /// Case-insensitive substring on Name, Publisher, Process name and Description; PID matches
 /// as a prefix of the decimal PID.
-fn matches(r: &Row, needle: &str) -> bool {
+pub fn matches(r: &Row, needle: &str) -> bool {
     for k in ["Name", "Publisher", "Process name", "Description"] {
         if r.cells.get(k).is_some_and(|c| c.text.to_lowercase().contains(needle)) {
             return true;
@@ -740,7 +1243,7 @@ fn matches(r: &Row, needle: &str) -> bool {
     false
 }
 
-fn row_key(r: &Row) -> String {
+pub fn row_key(r: &Row) -> String {
     match r.kind {
         RowKind::Group => format!("g:{}", r.members.first().copied().unwrap_or(0)),
         RowKind::Process => format!("p:{}", r.pid.unwrap_or(0)),
@@ -764,15 +1267,12 @@ struct HeatCtx {
 impl HeatCtx {
     fn new(d: &UiData) -> Self {
         let s = &d.snap;
-        let mem_total: f64 = s.processes.iter().map(|p| p.private_working_set as f64 / 1048576.0).sum();
-        let disk_total: f64 = s.processes.iter().map(|p| p.disk_bps / 1048576.0).sum();
-        let net_total: f64 = s.processes.iter().map(|p| p.net_bps * 8.0 / 1048576.0).sum();
         HeatCtx {
-            mem_total,
+            mem_total: s.processes.iter().map(|p| p.private_working_set as f64 / 1048576.0).sum(),
             mem_load: s.totals.memory,
-            disk_total,
+            disk_total: s.processes.iter().map(|p| p.disk_bps / 1048576.0).sum(),
             disk_pct: s.totals.disk,
-            net_total,
+            net_total: s.processes.iter().map(|p| p.net_bps * 8.0 / 1048576.0).sum(),
             net_pct: s.totals.network,
         }
     }

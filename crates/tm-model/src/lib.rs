@@ -1,5 +1,6 @@
 //! Model layer between the collectors and the UI: grouping, names, formatting, filter, sort.
 
+pub mod columns;
 pub mod format;
 pub mod names;
 pub mod tree;

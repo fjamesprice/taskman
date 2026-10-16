@@ -185,3 +185,61 @@ mod tests {
         }
     }
 }
+
+/// One item of a Taskmgr.exe.mui menu resource.
+#[derive(Clone, Debug)]
+pub struct MenuItem {
+    pub id: u32,
+    /// MENUITEMINFO fType (0x800 = separator).
+    pub ftype: u32,
+    pub text: String,
+    pub children: Vec<MenuItem>,
+}
+
+impl MenuItem {
+    pub fn is_separator(&self) -> bool {
+        self.ftype & 0x800 != 0
+    }
+}
+
+/// The popup of RT_MENU `id` (the submenu of its first menu-bar entry; for menu 30205, the
+/// app's old menu bar, all entries are returned as children of a synthetic root).
+pub fn menu(id: u32) -> Option<MenuItem> {
+    let src = include_str!("../strings/menus-en-US.txt");
+    let mut lines = src.lines().skip_while(|l| *l != format!("MENU {id}")).skip(1).take_while(|l| !l.starts_with("MENU "));
+    let mut root = MenuItem { id: 0, ftype: 0, text: String::new(), children: Vec::new() };
+    let mut stack: Vec<*mut MenuItem> = vec![&mut root];
+    for line in lines.by_ref() {
+        let mut p = line.splitn(4, '\t');
+        let (Some(d), Some(i), Some(t), Some(text)) = (p.next(), p.next(), p.next(), p.next()) else { continue };
+        let depth: usize = d.parse().ok()?;
+        let item = MenuItem { id: i.parse().ok()?, ftype: u32::from_str_radix(t, 16).ok()?, text: text.to_string(), children: Vec::new() };
+        stack.truncate(depth + 1);
+        // SAFETY: every pointer in `stack` points into `root`'s tree, and an item's children
+        // vector is only pushed to while it is the top of the stack.
+        let parent = unsafe { &mut **stack.last()? };
+        parent.children.push(item);
+        let last: *mut MenuItem = parent.children.last_mut()?;
+        stack.push(last);
+    }
+    if root.children.len() == 1 {
+        return root.children.pop();
+    }
+    (!root.children.is_empty()).then_some(root)
+}
+
+#[cfg(test)]
+mod menu_tests {
+    #[test]
+    fn process_context_menu() {
+        let m = super::menu(30208).unwrap();
+        assert_eq!(m.text, "Process Context");
+        assert_eq!(m.children[0].id, 30437);
+        let rv = m.children.iter().find(|c| c.id == 30531).unwrap();
+        assert_eq!(rv.children.len(), 3);
+        assert_eq!(rv.children[0].children[0].id, 30482);
+        assert!(m.children.iter().any(|c| c.is_separator()));
+        let h = super::menu(30216).unwrap();
+        assert_eq!(h.children.len(), 3);
+    }
+}

@@ -222,6 +222,12 @@ Exit: numeric parity (from phase 1) shown on screen; visual diff of both pages; 
 
 Also carries the phase 2 leftovers listed at the end of the phase 2 status (other pages' shell comparison, light theme, Minimal mode, unobserved contrast-theme states).
 
+Status (2026-10-16, in progress). Findings are in `taskmgr-exe.md` section 14.
+
+- The real Task Manager can't be started unelevated here: `RelaunchTaskManagerIfNeeded` (wWinMain) relaunches through ShellExecute "runas" whenever the token is a split-token admin's limited token, so CreateProcess with `__COMPAT_LAYER=RunAsInvoker` and a Safer normal-user token both end up elevated. Comparisons use screenshots of an elevated instance (`re\shots\real-processes-dark-grouped.png`: grouping on, sorted by Name, 1029 x 1032).
+- Data: processes the clone can't open (service processes, when it runs unelevated) now get their image path from SystemProcessIdInformation, so they keep their description and their "Windows processes" grouping (263 background rows before, 160 now against the real app's 158).
+- Processes grid (`tm-shell` grid.rs; `tm-grid` is a module of tm-shell because it shares the Direct2D surface code with the Performance page): column catalog and per-column state in the original's `ListSettings` schema (tm-model `columns`, tm-settings `ListColumn`); sort by header click with the original's first-direction rules, sort caret, sorting by any column but Name hides the groups and sorting by Name restores them (`_UpdateSortOnSelectedColumnHeader`); group header rows 38 px with 16 px text; efficiency leaf on group rows with a member in efficiency mode; header focus box on the sorted column at start-up (Left/Right/Enter/Space/Down, Up from the first row); column resize, drag to reorder (Name stays first), header column menu with Resource values (Memory, Disk, Network as percents); row context menus built from the original's menu resources and filtered like `_FixPopupMenu`; ClearType text; common-control scroll bars as in the original. Matched against the real screenshot: header labels, totals, sort caret, group headers, row text and scroll bars at the same pixels.
+
 ### Phase 4: Performance page (5-7 weeks)
 
 Sidebar with sparklines, CPU (overall / logical processors / NUMA nodes, kernel times), Memory (composition bar and details), each Disk, each network adapter and Wi-Fi, each GPU (engine selectors, shared and dedicated memory), NPU. Copy report, open Resource Monitor, summary view (`TmSmallView`).
