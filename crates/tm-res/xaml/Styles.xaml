@@ -29,6 +29,8 @@
       <SolidColorBrush x:Key="NavigationViewContentBackground" Color="{ThemeResource SystemColorWindowColor}" />
       <SolidColorBrush x:Key="NavigationViewContentGridBorderBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
       <SolidColorBrush x:Key="TitleTextForeground" Color="{ThemeResource SystemColorWindowTextColor}" />
+      <!-- observed: no outline around the disabled Efficiency mode button in a contrast theme -->
+      <SolidColorBrush x:Key="AppBarToggleButtonBorderBrushDisabled" Color="Transparent" />
     </ResourceDictionary>
   </ResourceDictionary.ThemeDictionaries>
 
@@ -292,12 +294,8 @@
               Grid.ColumnSpan="2"
               HorizontalAlignment="Left"
               Visibility="Collapsed"
-              Background="{TemplateBinding PaneBackground}"
               Width="{Binding RelativeSource={RelativeSource TemplatedParent}, Path=TemplateSettings.OpenPaneLength}"
               Canvas.ZIndex="1">
-                          <Grid.BackgroundTransition>
-                              <BrushTransition />
-                          </Grid.BackgroundTransition>
                           <Grid.Clip>
                               <RectangleGeometry x:Name="PaneClipRectangle">
                                   <RectangleGeometry.Transform>
@@ -308,13 +306,21 @@
                           <Grid.RenderTransform>
                               <CompositeTransform x:Name="PaneTransform" />
                           </Grid.RenderTransform>
+                          <!-- The pane fill is inset 1 px left, right and top (observed in a contrast theme, where
+                               the caption color shows through on both sides of it). -->
+                          <Border Background="{TemplateBinding PaneBackground}" Margin="1,1,1,0">
+                              <Border.BackgroundTransition>
+                                  <BrushTransition />
+                              </Border.BackgroundTransition>
+                          </Border>
                           <Border Child="{TemplateBinding Pane}" />
                           <Rectangle x:Name="HCPaneBorder"
                 x:DeferLoadStrategy="Lazy"
                 Visibility="Collapsed"
                 Fill="{ThemeResource SystemControlForegroundTransparentBrush}"
                 Width="1"
-                HorizontalAlignment="Right" />
+                HorizontalAlignment="Right"
+                  Margin="0,4,1,0" />
                       </Grid>
                       <Grid x:Name="ContentRoot" Grid.ColumnSpan="2">
                           <Grid.RenderTransform>

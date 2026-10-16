@@ -15,6 +15,9 @@
     <RowDefinition Height="52" />
     <RowDefinition Height="*" />
   </Grid.RowDefinitions>
+  <!-- High contrast only: the caption color behind the title band and the pane (shell.rs
+       caption_visuals_hc). -->
+  <Border x:Name="HcCaptionFill" Grid.RowSpan="2" Visibility="Collapsed" />
 
   <!-- Title bar. Everything here except the filter box is a drag region (see window.rs). -->
   <Grid x:Name="TitleBar" Background="Transparent">
@@ -40,8 +43,19 @@
       <!-- The original's box template (FilterControl.xbf) uses ControlElevationBorderBrush, a
            lighter top edge, where the stock TextBox draws a bright bottom edge. -->
       <TextBox.Resources>
-        <StaticResource x:Key="TextControlBorderBrush" ResourceKey="ControlElevationBorderBrush" />
-        <StaticResource x:Key="TextControlBorderBrushPointerOver" ResourceKey="ControlElevationBorderBrush" />
+        <ResourceDictionary>
+          <ResourceDictionary.ThemeDictionaries>
+            <ResourceDictionary x:Key="Default">
+              <StaticResource x:Key="TextControlBorderBrush" ResourceKey="ControlElevationBorderBrush" />
+              <StaticResource x:Key="TextControlBorderBrushPointerOver" ResourceKey="ControlElevationBorderBrush" />
+            </ResourceDictionary>
+            <!-- observed: a flat box with no outline in a contrast theme -->
+            <ResourceDictionary x:Key="HighContrast">
+              <SolidColorBrush x:Key="TextControlBorderBrush" Color="Transparent" />
+              <SolidColorBrush x:Key="TextControlBorderBrushPointerOver" Color="Transparent" />
+            </ResourceDictionary>
+          </ResourceDictionary.ThemeDictionaries>
+        </ResourceDictionary>
       </TextBox.Resources>
     </TextBox>
     <FontIcon x:Name="FilterControl_SearchGlyph" Grid.Column="3" Glyph="&#xE721;"
@@ -52,14 +66,33 @@
          layouts work); window.rs drives the hover and pressed backgrounds. -->
     <StackPanel x:Name="CaptionButtons" Grid.ColumnSpan="5" Orientation="Horizontal"
                 HorizontalAlignment="Right" VerticalAlignment="Top" IsHitTestVisible="False">
+      <!-- Each button has the Segoe Fluent glyph and, for contrast themes, the system's aliased
+           contrast glyph drawn pixel for pixel (observed in a contrast theme: a 10 x 8 area 18 px
+           from the box's left edge, 9 px from its top; shell.rs caption_visuals_hc). The restore
+           glyph wasn't observed; it is two 2 px boxes like the maximize one (assumed). -->
       <Border x:Name="CaptionMin" Width="46" Height="30" Background="Transparent">
-        <FontIcon x:Name="CaptionMinGlyph" FontFamily="Segoe Fluent Icons" FontSize="10" Glyph="&#xE921;" Margin="2,2,0,0" />
+        <Grid>
+          <FontIcon x:Name="CaptionMinGlyph" FontFamily="Segoe Fluent Icons" FontSize="10" Glyph="&#xE921;" Margin="2,2,0,0" />
+          <Path x:Name="CaptionMinHc" Visibility="Collapsed" Width="10" Height="8" Margin="18,9,0,0"
+                HorizontalAlignment="Left" VerticalAlignment="Top" Data="F1 M0,5 H10 V8 H0 Z" />
+        </Grid>
       </Border>
       <Border x:Name="CaptionMax" Width="46" Height="30" Background="Transparent">
-        <FontIcon x:Name="CaptionMaxGlyph" FontFamily="Segoe Fluent Icons" FontSize="10" Glyph="&#xE922;" />
+        <Grid>
+          <FontIcon x:Name="CaptionMaxGlyph" FontFamily="Segoe Fluent Icons" FontSize="10" Glyph="&#xE922;" />
+          <Path x:Name="CaptionMaxHc" Visibility="Collapsed" Width="10" Height="8" Margin="18,9,0,0"
+                HorizontalAlignment="Left" VerticalAlignment="Top" Data="F0 M0,0 H10 V8 H0 Z M2,2 V6 H8 V2 Z" />
+          <Path x:Name="CaptionRestoreHc" Visibility="Collapsed" Width="10" Height="8" Margin="18,9,0,0"
+                HorizontalAlignment="Left" VerticalAlignment="Top" Data="F0 M0,3 H7 V8 H0 Z M2,5 V6 H5 V5 Z M3,0 H10 V5 H8 V2 H3 Z" />
+        </Grid>
       </Border>
       <Border x:Name="CaptionClose" Width="46" Height="30" Background="Transparent">
-        <FontIcon x:Name="CaptionCloseGlyph" FontFamily="Segoe Fluent Icons" FontSize="10" Glyph="&#xE8BB;" />
+        <Grid>
+          <FontIcon x:Name="CaptionCloseGlyph" FontFamily="Segoe Fluent Icons" FontSize="10" Glyph="&#xE8BB;" />
+          <Path x:Name="CaptionCloseHc" Visibility="Collapsed" Width="9" Height="8" Margin="18,9,0,0"
+                HorizontalAlignment="Left" VerticalAlignment="Top"
+                Data="F1 M0,0 H3 V1 H0 Z M6,0 H9 V1 H6 Z M1,1 H4 V2 H1 Z M5,1 H8 V2 H5 Z M2,2 H7 V3 H2 Z M3,3 H6 V5 H3 Z M2,5 H7 V6 H2 Z M1,6 H4 V7 H1 Z M5,6 H8 V7 H5 Z M0,7 H3 V8 H0 Z M6,7 H9 V8 H6 Z" />
+        </Grid>
       </Border>
     </StackPanel>
   </Grid>

@@ -36,7 +36,7 @@ use windows::core::{Interface, Result, HSTRING};
 use windows::Foundation::{EventHandler, TypedEventHandler};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_SINGLETHREADED};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, SetFocus, VK_CONTROL, VK_F, VK_F5, VK_MENU, VK_SHIFT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, GetKeyState, SetFocus, VK_CONTROL, VK_F, VK_F5, VK_MENU, VK_SHIFT, VK_TAB};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_core::{IInspectable, Ref};
 
@@ -150,6 +150,7 @@ enum Ev {
     ResetFilter,
     FocusFilter,
     FilterFocus(bool),
+    Activation,
     Scroll(PageId),
     Resize(PageId),
     Pointer(PageId, PtrKind, f32, f32),
@@ -207,6 +208,8 @@ struct Shell {
     /// the box, so XAML's own pointer-driven tooltip never sees the pointer).
     filter_tip: Option<ToolTip>,
     placeholder_trimmed: bool,
+    /// Set when focus is moved into the filter box on purpose (see Ev::FilterFocus).
+    filter_focus_requested: bool,
     title_bar: FrameworkElement,
     caption: Caption,
     glass: window::Glass,
@@ -275,6 +278,8 @@ pub fn run(cfg: Config) -> Result<i32> {
     }
     let app = xamlapp::create_app()?;
     let manager = WindowsXamlManager::InitializeForCurrentThread()?;
+    // App::OnLaunched 0x1400b571c: no automatic high-contrast text backplates.
+    app.SetHighContrastAdjustment(tm_xaml::Windows::UI::Xaml::ApplicationHighContrastAdjustment::None)?;
     log!("XAML initialized");
     let xcr: ResourceDictionary = XamlControlsResources::new()?.cast()?;
     let merged = app.Resources()?.MergedDictionaries()?;
@@ -370,6 +375,7 @@ pub fn run(cfg: Config) -> Result<i32> {
         page_host,
         filter_tip: filter_tooltip(&filter),
         placeholder_trimmed: false,
+        filter_focus_requested: false,
         filter,
         title_bar,
         glass: window::Glass::create(hwnd)?,
@@ -862,6 +868,17 @@ impl Shell {
     fn caption_visuals(&mut self) {
         use tm_xaml::Windows::UI::Xaml::Media::SolidColorBrush;
         let c = |a: u8, r: u8, g: u8, b: u8| SolidColorBrush::CreateInstanceWithColor(windows::UI::Color { A: a, R: r, G: g, B: b }).ok();
+        if self.mode == Mode::HighContrast {
+            self.caption_visuals_hc();
+            return;
+        }
+        let _ = find::<UIElement>(&self.root, "HcCaptionFill").and_then(|e| e.SetVisibility(Visibility::Collapsed));
+        self.show_hc_glyphs(false);
+        for b in &self.caption.borders {
+            let _ = b.SetMargin(tm_xaml::Windows::UI::Xaml::Thickness::default());
+            let _ = b.SetWidth(window::CAPTION_W_DIP as f64);
+            let _ = b.SetHeight(window::CAPTION_H_DIP as f64);
+        }
         let dark = self.mode != Mode::Light;
         let fg = if dark { 255 } else { 0 };
         let codes = [HTMINBUTTON, HTMAXBUTTON, HTCLOSE];
@@ -901,6 +918,83 @@ impl Shell {
             if let Some(b) = b {
                 let _ = t.SetForeground(&b);
             }
+        }
+    }
+
+    /// High contrast: the original's caption is drawn by the system, so the title band and the
+    /// pane around the content take the caption color (COLOR_ACTIVECAPTION / INACTIVECAPTION),
+    /// the title the caption text color, and the buttons are ButtonFace boxes with ButtonText
+    /// glyphs, 45 x 28 px from y 2 in each 46 px slot. Inactive, the system draws the boxes at
+    /// 40 % over the caption color and the glyphs at 40 % over the box (measured: #717171 and
+    /// #AAAAAA over #A6A6A6 in a dark contrast theme). Hover and pressed use Highlight (assumed;
+    /// not measured).
+    fn caption_visuals_hc(&mut self) {
+        use tm_xaml::Windows::UI::Xaml::Media::SolidColorBrush;
+        use windows::Win32::Graphics::Gdi::{GetSysColor, SYS_COLOR_INDEX};
+        let sys = |i: i32| {
+            let v = unsafe { GetSysColor(SYS_COLOR_INDEX(i)) };
+            [(v & 0xff) as u8, ((v >> 8) & 0xff) as u8, ((v >> 16) & 0xff) as u8]
+        };
+        let mix = |a: [u8; 3], b: [u8; 3], t: f32| {
+            let m = |x: u8, y: u8| (x as f32 * t + y as f32 * (1.0 - t)).round() as u8;
+            [m(a[0], b[0]), m(a[1], b[1]), m(a[2], b[2])]
+        };
+        let brush = |c: [u8; 3]| SolidColorBrush::CreateInstanceWithColor(windows::UI::Color { A: 255, R: c[0], G: c[1], B: c[2] }).ok();
+        let active = self.caption.active;
+        // COLOR_ACTIVECAPTION 2, INACTIVECAPTION 3, CAPTIONTEXT 9, INACTIVECAPTIONTEXT 19,
+        // HIGHLIGHT 13, HIGHLIGHTTEXT 14, BTNFACE 15, BTNTEXT 18.
+        let caption = sys(if active { 2 } else { 3 });
+        if let (Some(b), Ok(fill)) = (brush(caption), find::<tm_xaml::Windows::UI::Xaml::Controls::Border>(&self.root, "HcCaptionFill")) {
+            let _ = fill.SetBackground(&b);
+            let _ = fill.SetVisibility(Visibility::Visible);
+        }
+        let codes = [HTMINBUTTON, HTMAXBUTTON, HTCLOSE];
+        for (i, code) in codes.iter().enumerate() {
+            let hot = self.caption.hover == Some(*code);
+            let (mut fill, mut glyph) = if hot { (sys(13), sys(14)) } else { (sys(15), sys(18)) };
+            if !active && !hot {
+                fill = mix(fill, caption, 0.4);
+                glyph = mix(glyph, fill, 0.4);
+            }
+            // Measured boxes: 45, 44 and 45 px wide with 1, 2 and 2 px gaps on their left.
+            let (gap, w) = [(1.0, 45.0), (2.0, 44.0), (2.0, 45.0)][i];
+            let _ = self.caption.borders[i].SetMargin(tm_xaml::Windows::UI::Xaml::Thickness { Left: gap, Top: 2.0, Right: 0.0, Bottom: 0.0 });
+            let _ = self.caption.borders[i].SetWidth(w);
+            let _ = self.caption.borders[i].SetHeight(window::CAPTION_H_DIP as f64 - 2.0);
+            if let Some(b) = brush(fill) {
+                let _ = self.caption.borders[i].SetBackground(&b);
+            }
+            if let Some(g) = brush(glyph) {
+                for name in [["CaptionMinHc", ""], ["CaptionMaxHc", "CaptionRestoreHc"], ["CaptionCloseHc", ""]][i] {
+                    if let Ok(p) = find::<tm_xaml::Windows::UI::Xaml::Shapes::Shape>(&self.root, name) {
+                        let _ = p.SetFill(&g);
+                    }
+                }
+            }
+        }
+        // The system's aliased contrast glyphs (Shell.xaml Caption*Hc) replace the font glyphs.
+        self.caption.maximized = None;
+        self.show_hc_glyphs(true);
+        // Title in the caption text color: measured at 83 % opacity when inactive; active is
+        // assumed to use the normal title's 0xE4.
+        if let Ok(t) = find::<tm_xaml::Windows::UI::Xaml::Controls::TextBlock>(&self.root, "FilterControl_AppTitleTextBlock") {
+            let tc = sys(if active { 9 } else { 19 });
+            let tb = SolidColorBrush::CreateInstanceWithColor(windows::UI::Color { A: if active { 0xE4 } else { 0xD4 }, R: tc[0], G: tc[1], B: tc[2] }).ok();
+            if let Some(b) = tb {
+                let _ = t.SetForeground(&b);
+            }
+        }
+    }
+
+    /// Switches the caption buttons between the font glyphs and the contrast-theme paths.
+    fn show_hc_glyphs(&self, hc: bool) {
+        let vis = |on: bool| if on { Visibility::Visible } else { Visibility::Collapsed };
+        let max = window::is_maximized(self.hwnd);
+        for g in &self.caption.glyphs {
+            let _ = g.SetVisibility(vis(!hc));
+        }
+        for (name, on) in [("CaptionMinHc", hc), ("CaptionMaxHc", hc && !max), ("CaptionRestoreHc", hc && max), ("CaptionCloseHc", hc)] {
+            let _ = find::<UIElement>(&self.root, name).and_then(|e| e.SetVisibility(vis(on)));
         }
     }
 
@@ -1072,10 +1166,30 @@ impl Shell {
                 self.apply_filter();
             }
             Ev::FocusFilter => {
+                self.filter_focus_requested = true;
                 let _ = self.filter.cast::<tm_xaml::Windows::UI::Xaml::Controls::Control>().and_then(|c| c.Focus(FocusState::Keyboard));
                 let _ = self.filter.SelectAll();
             }
+            Ev::Activation => {
+                let active = unsafe { GetActiveWindow() } == self.hwnd;
+                if self.caption.active != active {
+                    self.caption.active = active;
+                    self.caption_visuals();
+                }
+            }
             Ev::FilterFocus(focused) => {
+                // The original's box sits in a FocusProxyButton, so XAML's own focus restore
+                // (window activation, theme change) never lands in it; only Ctrl+F, a click
+                // (through the filter glass) or Tab do. Other focus goes back to the page's list.
+                let requested = std::mem::take(&mut self.filter_focus_requested) || FILTER_TAB.with(|c| c.take());
+                if focused && !requested {
+                    if let Some(g) = self.current.and_then(|p| self.grid_mut(p)) {
+                        let sv = g.scroller().clone();
+                        if sv.cast::<tm_xaml::Windows::UI::Xaml::Controls::Control>().and_then(|c| c.Focus(FocusState::Programmatic)).unwrap_or(false) {
+                            return;
+                        }
+                    }
+                }
                 window::set_filter_glass(!focused);
                 self.glass.layout(self.hwnd);
                 if focused {
@@ -1221,6 +1335,11 @@ fn drain_events() {
     with_shell(|sh| sh.render());
 }
 
+thread_local! {
+    /// Tab was pressed: keyboard navigation may move focus into the filter box.
+    static FILTER_TAB: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn message_loop() -> i32 {
     unsafe {
         let mut msg = MSG::default();
@@ -1230,6 +1349,7 @@ fn message_loop() -> i32 {
                 break;
             }
             if msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN {
+                FILTER_TAB.with(|c| c.set(msg.wParam.0 == VK_TAB.0 as usize));
                 if handle_accelerator(&msg) {
                     continue;
                 }
@@ -1301,11 +1421,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 LRESULT(0)
             }
             WM_ACTIVATE => {
-                let active = (wp.0 & 0xffff) as u32 != WA_INACTIVE;
-                with_shell(|sh| {
-                    sh.caption.active = active;
-                    sh.caption_visuals();
-                });
+                // Posted, not handled here: WM_ACTIVATE can arrive re-entrantly while the shell
+                // is borrowed (XAML pumping messages), and the state change would be lost.
+                post(Ev::Activation);
                 DefWindowProcW(hwnd, msg, wp, lp)
             }
             WM_NCMOUSEMOVE => {

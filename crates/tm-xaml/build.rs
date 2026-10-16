@@ -31,6 +31,7 @@ const REFERENCES: &[&str] = &[
 const FILTER: &[&str] = &[
     // Application and resources
     "Windows.UI.Xaml.Application",
+    "Windows.UI.Xaml.ApplicationHighContrastAdjustment",
     "Windows.UI.Xaml.IApplicationFactory",
     "Windows.UI.Xaml.ApplicationTheme",
     "Windows.UI.Xaml.ResourceDictionary",
@@ -87,6 +88,7 @@ const FILTER: &[&str] = &[
     "Windows.UI.Xaml.Data.ICustomProperty",
     // Controls
     "Windows.UI.Xaml.Controls.TextBlock",
+    "Windows.UI.Xaml.Shapes.Shape",
     "Windows.UI.Xaml.TextTrimming",
     "Windows.UI.Xaml.Controls.TextBox",
     "Windows.UI.Xaml.Controls.AutoSuggestBox",
