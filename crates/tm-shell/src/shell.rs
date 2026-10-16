@@ -1183,11 +1183,13 @@ impl Shell {
                 // (through the filter glass) or Tab do. Other focus goes back to the page's list.
                 let requested = std::mem::take(&mut self.filter_focus_requested) || FILTER_TAB.with(|c| c.take());
                 if focused && !requested {
-                    if let Some(g) = self.current.and_then(|p| self.grid_mut(p)) {
-                        let sv = g.scroller().clone();
-                        if sv.cast::<tm_xaml::Windows::UI::Xaml::Controls::Control>().and_then(|c| c.Focus(FocusState::Programmatic)).unwrap_or(false) {
-                            return;
-                        }
+                    // The page's list, or on pages without one the selected navigation item.
+                    let target: Option<tm_xaml::Windows::UI::Xaml::Controls::Control> = match self.current.and_then(|p| self.grid_mut(p)) {
+                        Some(g) => g.scroller().cast().ok(),
+                        None => self.nav.SelectedItem().ok().and_then(|i| i.cast().ok()),
+                    };
+                    if target.and_then(|c| c.Focus(FocusState::Programmatic).ok()).unwrap_or(false) {
+                        return;
                     }
                 }
                 window::set_filter_glass(!focused);
