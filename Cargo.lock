@@ -173,6 +173,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "tm-data",
+ "tm-settings",
  "windows",
 ]
 
@@ -213,6 +214,7 @@ dependencies = [
  "tm-xaml",
  "windows",
  "windows-core",
+ "windows-future",
  "windows-numerics",
 ]
 
