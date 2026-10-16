@@ -162,6 +162,8 @@ enum Ev {
     Header(PageId, PtrKind, f32, f32),
     GridFocus(PageId, bool),
     List(ListEvent),
+    /// The Select columns dialog closed (true: OK).
+    ColumnsDialogDone(bool),
     Key(PageId, u16),
     GroupByType,
     ExpandAll(bool),
@@ -243,6 +245,8 @@ struct Shell {
     rendering_token: Option<i64>,
     /// Go to details: the PID to select once the Details page has data.
     pending_details_pid: Option<u32>,
+    /// The open Select columns dialog and its check boxes (column bit per box).
+    columns_dialog: Option<(tm_xaml::Windows::UI::Xaml::Controls::ContentDialog, Vec<(u32, tm_xaml::Windows::UI::Xaml::Controls::CheckBox)>)>,
     /// The list's access window had the keyboard focus when the window was deactivated.
     list_had_focus: bool,
     first_frame_ms: Option<f64>,
@@ -421,6 +425,7 @@ pub fn run(cfg: Config) -> Result<i32> {
         rate,
         rendering_token,
         pending_details_pid: None,
+        columns_dialog: None,
         list_had_focus: true,
         first_frame_ms: None,
         populated_ms: None,
@@ -893,7 +898,7 @@ impl Shell {
         if self.data_count == 2 {
             if let Ok(which) = std::env::var("TM_TEST_MENU") {
                 unsafe {
-                    SetTimer(Some(self.hwnd), if which == "header" { 3 } else { 2 }, 300, None);
+                    SetTimer(Some(self.hwnd), match which.as_str() { "header" => 3, "columns" => 4, _ => 2 }, 300, None);
                 }
             }
         }
@@ -1421,6 +1426,23 @@ impl Shell {
                 self.grid_outcome(p, out);
             }
             Ev::List(e) => self.on_list(e),
+            Ev::ColumnsDialogDone(ok) => {
+                if let Some((_, boxes)) = self.columns_dialog.take() {
+                    if ok {
+                        let mask = boxes.iter().filter(|(_, c)| c.IsChecked().ok().and_then(|v| v.Value().ok()).unwrap_or(false)).fold(1u64, |m, (b, _)| m | (1u64 << b));
+                        if let Some(l) = self.details() {
+                            l.set_shown(mask);
+                        }
+                        self.save_settings();
+                    }
+                }
+                if self.current == Some(PageId::Details) {
+                    if let Some(l) = self.details() {
+                        l.set_visible(true);
+                        l.focus();
+                    }
+                }
+            }
             Ev::GridFocus(p, f) => {
                 // XAML focus reached the list's ScrollViewer (Tab): the list's keyboard focus
                 // lives in its access window, as the original's lives in its DirectUI window.
@@ -1606,30 +1628,47 @@ impl Shell {
         }
     }
 
-    /// Select columns (menu 30414): the original's column picker. Phase 3 uses a checkable
-    /// popup of every Details column until the dialog is rebuilt.
+    /// Select columns (menu 30414): the original's `SelectColumnsDialog` ContentDialog, one
+    /// check box per Details column (Name can't be turned off). The list window sits over the
+    /// XAML content, so it hides while the dialog is open.
     fn select_columns_dialog(&mut self) {
+        if self.columns_dialog.is_some() {
+            return;
+        }
         let Some(mask) = self.details().map(|l| l.shown_mask()) else { return };
-        unsafe {
-            let m = CreatePopupMenu().unwrap_or_default();
+        let r = (|| -> Result<()> {
+            use tm_xaml::Windows::UI::Xaml::Controls::{CheckBox, ContentDialog};
+            let dlg: ContentDialog = XamlReader::Load(&HSTRING::from(tm_res::localize(tm_res::xaml::SELECT_COLUMNS)))?.cast()?;
+            dlg.cast::<UIElement>()?.SetXamlRoot(&self.root.XamlRoot()?)?;
+            dlg.cast::<FrameworkElement>()?.SetRequestedTheme(element_theme(self.mode))?;
+            let list: Panel = find(&dlg.cast::<FrameworkElement>()?, "ColumnList")?;
+            let mut boxes = Vec::new();
             for d in tm_model::columns::DETAILS.iter() {
-                let mut f = MF_STRING;
-                if mask & (1u64 << d.bit) != 0 {
-                    f |= MF_CHECKED;
-                }
-                if d.bit == 0 {
-                    f |= MF_GRAYED;
-                }
-                let _ = AppendMenuW(m, f, (d.bit + 1) as usize, &HSTRING::from(tm_res::mui(d.header)));
+                // Parsed rather than constructed, so the box gets the app's (WinUI) style.
+                let esc = tm_res::mui(d.header).replace('&', "&amp;").replace('<', "&lt;").replace('"', "&quot;");
+                let src = format!(
+                    r#"<CheckBox xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" Content="{esc}" IsChecked="{}" IsEnabled="{}" />"#,
+                    if mask & (1u64 << d.bit) != 0 { "True" } else { "False" },
+                    if d.bit == 0 { "False" } else { "True" }
+                );
+                let cb: CheckBox = XamlReader::Load(&HSTRING::from(src))?.cast()?;
+                list.Children()?.Append(&cb.cast::<UIElement>()?)?;
+                boxes.push((d.bit, cb));
             }
-            let c = menus::track(self.hwnd, m);
-            if c > 1 {
-                let bit = c - 1;
-                if let Some(l) = self.details() {
-                    l.set_shown(mask ^ (1u64 << bit));
-                }
-                self.save_settings();
+            if let Some(l) = self.details() {
+                l.set_visible(false);
             }
+            let op = dlg.ShowAsync()?;
+            op.SetCompleted(&windows_future::AsyncOperationCompletedHandler::new(|op: Ref<windows_future::IAsyncOperation<tm_xaml::Windows::UI::Xaml::Controls::ContentDialogResult>>, _| {
+                let ok = op.as_ref().and_then(|o| o.GetResults().ok()) == Some(tm_xaml::Windows::UI::Xaml::Controls::ContentDialogResult::Primary);
+                post(Ev::ColumnsDialogDone(ok));
+                Ok(())
+            }))?;
+            self.columns_dialog = Some((dlg, boxes));
+            Ok(())
+        })();
+        if let Err(e) = r {
+            log!("select columns dialog failed: {e:?}");
         }
     }
 
@@ -2156,6 +2195,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     post(Ev::SelectNav(p));
                 }
                 LRESULT(WM_TM_ACTIVATE as isize)
+            }
+            WM_TIMER if wp.0 == 4 => {
+                let _ = KillTimer(Some(hwnd), 4);
+                with_shell(|sh| sh.select_columns_dialog());
+                LRESULT(0)
             }
             WM_TIMER if wp.0 == 2 || wp.0 == 3 => {
                 let _ = KillTimer(Some(hwnd), wp.0);

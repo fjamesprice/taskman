@@ -1,0 +1,19 @@
+<!-- Select columns (DialogsPage.xbf, re\xbf\14-DialogPage.txt: DialogPage_ColumnSelectionDialog /
+     SelectColumnsDialog, ...Title, ColumnSelectionDialogScrollViewer, ...Description, ...Text).
+     The column check boxes are added in code (tm-shell shell.rs). -->
+<ContentDialog xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+               xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+               x:Name="SelectColumnsDialog"
+               PrimaryButtonText="@{DialogPage_ColumnSelectionDialog/PrimaryButtonText}"
+               CloseButtonText="@{DialogPage_ColumnSelectionDialog/CloseButtonText}"
+               DefaultButton="Primary">
+  <ContentDialog.Title>
+    <TextBlock x:Name="DialogPage_ColumnSelectionDialogTitle" Text="@{DialogPage_ColumnSelectionDialogTitle/Text}" />
+  </ContentDialog.Title>
+  <ScrollViewer x:Name="ColumnSelectionDialogScrollViewer" VerticalScrollBarVisibility="Auto" MaxHeight="360">
+    <StackPanel x:Name="DialogPage_ColumnSelectionDialogDescription" Spacing="4">
+      <TextBlock x:Name="DialogPage_ColumnSelectionDialogText" Text="@{DialogPage_ColumnSelectionDialogText/Text}" TextWrapping="Wrap" Margin="0,0,0,8" />
+      <StackPanel x:Name="ColumnList" />
+    </StackPanel>
+  </ScrollViewer>
+</ContentDialog>

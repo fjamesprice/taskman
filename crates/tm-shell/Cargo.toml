@@ -13,6 +13,7 @@ tm-model = { path = "../tm-model" }
 tm-settings = { path = "../tm-settings" }
 windows-core.workspace = true
 windows-numerics = "=0.3.1"
+windows-future = "=0.3.2"
 
 [dependencies.windows]
 workspace = true

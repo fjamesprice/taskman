@@ -133,6 +133,7 @@ pub mod xaml {
     pub const SERVICES: &str = include_str!("../xaml/ServicesPage.xaml");
     pub const SETTINGS: &str = include_str!("../xaml/SettingsPage.xaml");
     pub const STYLES: &str = include_str!("../xaml/Styles.xaml");
+    pub const SELECT_COLUMNS: &str = include_str!("../xaml/SelectColumnsDialog.xaml");
 }
 
 /// Keys used in a XAML source that are missing from the string table.
