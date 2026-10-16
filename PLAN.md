@@ -28,9 +28,13 @@ Found during phase 0. Each one gets confirmed against the real app with the pari
 
 | Bug | Original behavior | Clone behavior | Source |
 |---|---|---|---|
-| Disk and network rates at the 500 ms refresh rate | Byte delta is divided by elapsed time rounded to whole seconds, minimum 1, so at 500 ms the column shows half the real rate | Divide by the actual elapsed time | `taskmgr-exe.md` Q2, Q3 |
+| Disk rate at the 500 ms refresh rate (to confirm: `tm-parity all` runs a 32 MB/s writer at 500 ms) | Byte delta is divided by elapsed time rounded to whole seconds, minimum 1, so at 500 ms the Disk column shows half the real rate | Divide by the actual elapsed time | `taskmgr-exe.md` Q2 |
+| Network rate per refresh (to confirm; phase 1 analysis says it is not halved at 500 ms) | SRUM data arrives once per second whatever the refresh rate; the rate is bytes since the last SRUM-carrying cycle divided by that cycle's rounded seconds, so at 1 s a cycle with zero or two callbacks shows the old value or double | Divide by the time between SRUM snapshots | `taskmgr-exe.md` Q3, section 11 |
 | "System interrupts" CPU leaves out DPC time | `CalculateTotalDpcIsrTimeTicks` returns only the interrupt-time delta | DPC + interrupt time, clamped to elapsed time | `datalayer-cpu.md` |
-| "System interrupts" shows 0% CPU when feature 57159351 is off (inferred, to confirm) | No PID 1 entry is created, so the row has no CPU value | Always compute the row from PCW DPC + interrupt time | `taskmgr-exe.md` Q1 |
+| "System interrupts" shows 0% CPU when feature 57159351 is off (inferred, to confirm) | No PID 1 entry is created, so the row has no CPU value, and the CPU header total leaves out DPC/ISR time | Always compute the row from PCW DPC + interrupt time; the header total includes it | `taskmgr-exe.md` Q1 |
+| System process disk at 500 ms and 4 s (inferred, to confirm) | PID 4 gets `physical disk bytes/s - file-system bytes of the interval`, which mixes per-second and per-interval units, so System's Disk value is too high at 500 ms and usually 0 at 4 s | Both terms per second over the same interval | `taskmgr-exe.md` 2.3 |
+| CPU utility weight of System interrupts when 57159351 is on (inferred; can't be checked on this machine) | The PID 1 term in the utility sum is a per-processor average while process terms are summed over processors | Scale the PID 1 term by the logical processor count | `datalayer-cpu.md`, phase 1 section |
+| Handle growth in a long-running instance (to confirm with `tm-parity perf`) | An instance up 13 days held 13,899 handles and used 108 ms of CPU per second | None yet; needs a fresh-instance growth measurement first | `taskmgr-exe.md` section 11 |
 | Details column selection from an older layout (to confirm) | The saved column bitmask from a layout without "CPU utility" is loaded without conversion, which can shift columns | Convert old bitmasks to the current layout | `columns.md` §6 |
 | Memory "In use" and "Available" from different sources (to confirm) | Available = (free + standby) x page size, In use = total - a separately reported available value, so the two may not add up to the total | Derive both from the same sample | `datalayer.md` §4 |
 
@@ -137,6 +141,16 @@ Changes to later phases that came out of phase 0:
 7. `tm-parity perf`: measures CPU time per refresh, private working set, handle and thread counts, and startup time to first painted frame, for the real Task Manager and the clone on the same machine and refresh rate. Record the original's numbers as the baseline the clone must beat.
 
 Exit: parity report within tolerance (for example CPU within 1 point per process, memory exact to the displayed unit) for all Processes and Details columns on two machines (one Intel hybrid, one AMD; one with a discrete GPU), with every remaining difference either fixed or listed as a known bug of the original; `tmcli` beats the original's data collection cost in `tm-parity perf`.
+
+Status (2026-10-16, in progress). Read this first when picking up phase 1.
+
+- Done: git repo (commits per work item). Cargo workspace with `tm-sys`, `tm-settings`, `tm-data`, `tm-model`, `tmcli`, `tm-parity`; `windows` pinned to =0.62.2 for the whole workspace. Rust is in `%USERPROFILE%\.cargo\bin`; build with `cargo build --release`.
+- Items 1-4 are written and run unelevated: `target\release\tmcli.exe` prints Processes, Details and Performance JSON (`tmcli --help`). Collection costs about 7 ms of wall time per sample (`phases_us` in the JSON shows where); the running Task Manager spends 45-70 ms of CPU per tick.
+- Item 5 (`tm-parity`) is written and unit-tested but has not run yet: this session isn't elevated. Next step: the user runs `target\release\tm-parity.exe all` in an elevated terminal; output goes to `parity-out\<timestamp>\` (log.txt, uia-*.txt outlines, capture-*.json, report-*.md, perf.json). `tm-parity compare <dir>` re-runs the comparison on saved captures without elevation, so the extractor and the formulas can be fixed offline.
+- Not done: items 6 and 7 (need the elevated run), friendly names for packaged apps (package display name, shell shortcut), Operating system context and Enterprise context columns, NPU (no NPU here), Edge/WebView2 work-unit grouping (62425389 off here).
+- Notes corrections from this phase are in a "Phase 1" section at the end of `pcw.md`, `datalayer.md`, `datalayer-cpu.md` and `taskmgr-exe.md`.
+- REA/Ghidra times out on Taskmgr.exe (330 s limit); use `dumpbin /disasm` plus `re\scripts\iat.py` for it. TaskManagerDataLayer.dll still decompiles in REA.
+- Pending, not blocking: the second machine (AMD, or Intel hybrid with a discrete GPU) for the two-machine part of the exit criterion.
 
 ### Phase 2: shell (4-6 weeks)
 
