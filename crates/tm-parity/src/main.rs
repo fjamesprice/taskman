@@ -148,12 +148,19 @@ impl Drop for Tmcli {
     }
 }
 
-/// Steady disk writer for the 500 ms disk-rate check: `mbps` MiB/s in 20 ms chunks.
+/// Steady disk writer for the disk-rate checks: `mbps` MiB/s in 20 ms chunks, unbuffered and
+/// write-through so every chunk reaches the disk when it is written (the first run used
+/// buffered writes, which stayed in the cache and arrived in bursts).
 fn disk_load(mbps: u32, stop: std::sync::Arc<std::sync::atomic::AtomicBool>, dir: PathBuf) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
+        use std::os::windows::fs::OpenOptionsExt;
         let path = dir.join("disk-load.tmp");
-        let chunk = vec![0x5Au8; (mbps as usize * 1048576) / 50];
-        let Ok(mut f) = std::fs::File::create(&path) else { return };
+        // FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH need sector-aligned buffers and sizes.
+        let size = ((mbps as usize * 1048576) / 50 + 4095) & !4095;
+        let layout = std::alloc::Layout::from_size_align(size, 4096).unwrap();
+        let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+        let chunk = unsafe { core::slice::from_raw_parts(ptr, size) };
+        let Ok(mut f) = std::fs::OpenOptions::new().create(true).write(true).truncate(true).custom_flags(0x2000_0000 | 0x8000_0000).open(&path) else { return };
         let mut written = 0u64;
         let t0 = Instant::now();
         let mut n = 0u64;
@@ -172,6 +179,7 @@ fn disk_load(mbps: u32, stop: std::sync::Arc<std::sync::atomic::AtomicBool>, dir
             }
         }
         drop(f);
+        unsafe { std::alloc::dealloc(ptr, layout) };
         let _ = std::fs::remove_file(path);
     })
 }
@@ -689,6 +697,10 @@ fn main() {
             let normal = Args { rate: tm_settings::RefreshRate::Normal, ticks: 4, tabs: vec!["processes".into()], ..clone_args(&a) };
             if let Err(e) = run_numbers(&normal, &mut log, "normal") {
                 errs.push(format!("numbers normal: {e}"));
+            }
+            let normal_load = Args { rate: tm_settings::RefreshRate::Normal, ticks: 4, tabs: vec!["processes".into()], disk_load_mbps: 32, ..clone_args(&a) };
+            if let Err(e) = run_numbers(&normal_load, &mut log, "normal-diskload") {
+                errs.push(format!("numbers normal-diskload: {e}"));
             }
             let high = Args { rate: tm_settings::RefreshRate::High, ticks: 4, tabs: vec!["processes".into()], disk_load_mbps: 32, ..clone_args(&a) };
             if let Err(e) = run_numbers(&high, &mut log, "high-diskload") {
