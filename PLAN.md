@@ -180,7 +180,15 @@ elease	askman.log` (`STARTUP first_frame_ms=... populated_ms=...`). Clone-only f
 - Verified end to end: launch from `target\release`, every page navigable (UI Automation), filter box and "No filter results" state, Settings > Real time update speed (persists `RefreshRate`), live light/dark switching, FullPosition saved and restored, exit code 0.
 - Not verified yet: high contrast switching, 150 % and 200 % scaling, and anything needing real input (caption button hover/click, title-bar drag, snap layouts, Ctrl+F, F5): synthetic input is blocked while the elevated real Task Manager holds the foreground on the test machine.
 - Known visible differences (phase 3 and later): Details is drawn by the same engine as Processes rather than looking like the original's ListView; group header text style and child-row indent are guesses (the reference screenshot has grouping off); no sort indicator, sorting, column resizing or column chooser; the filter placeholder is clipped instead of ellipsized; the close glyph is 10 px where the original's is 8 px; the Settings page uses stock cards instead of EntityItem/SettingsExpander; App history, Startup apps, Users and Services have command bars but empty content; End task, Efficiency mode and Properties are not wired (phase 6), and Run new task opens the shell's Run dialog until phase 6 adds the original's.
-- Next: the visual checks above once the real Task Manager can be closed, then phase 3.
+- Open bugs reported by the user with real mouse input (2026-10-16). These block closing phase 2:
+  1. The window can't be dragged by the title bar.
+  2. The minimize, maximize and close buttons don't respond.
+  3. Process rows can't be clicked (no selection, no expand by chevron or double-click).
+  4. No right-click menus anywhere. Grid row menus are phase 3 (and their actions phase 6), but the title-bar system menu (right-click on the caption) belongs to phase 2.
+  5. Opening and closing the navigation pane is animated; in the original it is not.
+  6. The open navigation pane is too wide. The clone uses WinUI's default OpenPaneLength (320); the original's value still has to be measured or read from NavigationControl.xbf.
+  Likely common cause of 1-3: the glass windows and the island's pointer input were only exercised through UI Automation, never with a real mouse. Test with real input first.
+- Next: fix the open bugs above, then the visual checks once the real Task Manager can be closed, then phase 3.
 
 #### Phase 2 measurements
 
