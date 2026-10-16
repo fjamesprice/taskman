@@ -137,6 +137,8 @@ pub struct Node {
     pub windows: Vec<usize>,
     /// For group roots: member process indices (root first). Empty for plain rows.
     pub members: Vec<usize>,
+    /// Each member's own item group (the Type column of member rows; third elevated run).
+    pub member_groups: Vec<ItemGroup>,
 }
 
 #[derive(Clone, Debug, Default, serde::Serialize)]
@@ -273,6 +275,7 @@ impl<'a> Grouping<'a> {
                 kind: kind[root],
                 group,
                 windows,
+                member_groups: ms.iter().map(|&m| groups[m]).collect(),
                 members: if ms.len() > 1 { ms } else { Vec::new() },
             };
             tree.sections.entry(group).or_default().push(node);

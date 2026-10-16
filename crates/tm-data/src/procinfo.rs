@@ -73,6 +73,8 @@ pub struct StaticInfo {
     pub app_display_name: String,
     /// `<Properties><DisplayName>` of the package.
     pub package_display_name: String,
+    /// `<Properties><PublisherDisplayName>` of the package.
+    pub package_publisher: String,
     pub description: String,
     pub company: String,
     /// IMAGE_FILE_MACHINE of the process (0 when unknown).
@@ -138,6 +140,7 @@ pub fn query_static(h: Option<&ProcHandle>) -> StaticInfo {
                 .or_else(|| crate::appname::app_display_name(&s.aumid, &s.package_full_name))
                 .unwrap_or_default();
             s.package_display_name = crate::appname::package_display_name(&s.package_full_name).unwrap_or_default();
+            s.package_publisher = crate::appname::package_publisher(&s.package_full_name).unwrap_or_default();
         }
         let mut tok = HANDLE::default();
         if OpenProcessToken(h, TOKEN_QUERY, &mut tok).is_ok() {

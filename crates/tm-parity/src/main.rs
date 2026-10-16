@@ -192,6 +192,24 @@ struct Session {
     startup_ms: f64,
 }
 
+impl Drop for Session {
+    /// Close Task Manager before the settings guard restores the file: Task Manager writes its
+    /// in-memory settings when it closes, which would otherwise overwrite the restore.
+    fn drop(&mut self) {
+        if self.launched {
+            taskmgr::close_all(&mut |_| {});
+        }
+    }
+}
+
+/// Ctrl+C / console close: close Task Manager and put the user's settings back.
+unsafe extern "system" fn on_ctrl(_kind: u32) -> windows::core::BOOL {
+    taskmgr::close_all(&mut |_| {});
+    taskmgr::restore_pristine();
+    eprintln!("tm-parity: interrupted; Task Manager closed and settings.json restored");
+    std::process::exit(130);
+}
+
 fn open_session(a: &Args, log: &mut Log, rate_ms: u64) -> Result<Session, String> {
     if a.attach {
         let h = taskmgr::find_window(None).ok_or("no running Task Manager to attach to")?;
@@ -455,6 +473,9 @@ fn rerender(clone: &Value, self_pid: u32) -> Option<Value> {
         if !p.info.aumid.is_empty() {
             let mut i = (*p.info).clone();
             i.package_identity = tm_data::procinfo::package_identity(&i.aumid, &i.package_full_name);
+            if i.package_publisher.is_empty() {
+                i.package_publisher = tm_data::appname::package_publisher(&i.package_full_name).unwrap_or_default();
+            }
             i.app_display_name = tm_data::appname::shell_app_name(&i.aumid)
                 .or_else(|| tm_data::appname::app_display_name(&i.aumid, &i.package_full_name))
                 .unwrap_or_default();
@@ -702,6 +723,9 @@ fn main() {
         return;
     }
     require_elevation();
+    unsafe {
+        let _ = windows::Win32::System::Console::SetConsoleCtrlHandler(Some(on_ctrl), true);
+    }
     std::fs::create_dir_all(&a.out).expect("create output directory");
     let mut log = Log { file: std::fs::File::create(a.out.join("log.txt")).expect("log file") };
     log.line(format!("tm-parity {} -> {}", a.cmd, a.out.display()));

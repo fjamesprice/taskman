@@ -134,6 +134,28 @@ pub fn visible_app_count(full_name: &str) -> Option<u32> {
     n
 }
 
+/// `<Properties><PublisherDisplayName>` of the package (the Publisher column of packaged
+/// processes: "Microsoft Windows", "Mozilla"; third elevated run).
+pub fn package_publisher(full_name: &str) -> Option<String> {
+    if full_name.is_empty() {
+        return None;
+    }
+    let key = format!("pub:{full_name}");
+    if let Some(v) = CACHE.lock().unwrap().get_or_insert_with(HashMap::new).get(&key) {
+        return if v.is_empty() { None } else { Some(v.clone()) };
+    }
+    let name = (|| {
+        let dir = package_path(full_name)?;
+        let xml = std::fs::read_to_string(format!("{dir}\\AppxManifest.xml")).ok()?;
+        let package_name = full_name.split('_').next().unwrap_or(full_name);
+        let k = xml.find("<PublisherDisplayName>")? + "<PublisherDisplayName>".len();
+        let e = xml[k..].find("</PublisherDisplayName>")? + k;
+        resolve(&xml_unescape(xml[k..e].trim()), full_name, package_name)
+    })();
+    CACHE.lock().unwrap().get_or_insert_with(HashMap::new).insert(key, name.clone().unwrap_or_default());
+    name
+}
+
 /// `<Properties><DisplayName>` of the package.
 pub fn package_display_name(full_name: &str) -> Option<String> {
     if full_name.is_empty() {

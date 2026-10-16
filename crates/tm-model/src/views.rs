@@ -162,14 +162,29 @@ struct Ctx<'a> {
     by_pid: HashMap<u32, &'a Process>,
 }
 
+/// Publisher column: "Microsoft Corporation" for kernel processes; the package's publisher
+/// display name for immersive processes; otherwise the version-info CompanyName (desktop
+/// processes of a package, such as Firefox, keep "Mozilla Corporation"; third elevated run).
+fn publisher(p: &Process) -> String {
+    if p.pid == 4 || (1..=4).contains(&p.classification) {
+        return "Microsoft Corporation".into();
+    }
+    if p.info.ui_context == Some(1) && !p.info.package_publisher.is_empty() {
+        return p.info.package_publisher.clone();
+    }
+    p.info.company.clone()
+}
+
 fn process_row(c: &Ctx, p: &Process, group: ItemGroup, depth: u8, name: String) -> Row {
     let mut row = Row { depth, kind: RowKind::Process, pid: Some(p.pid), ..Default::default() };
     row.cells.insert("Name", Cell::text(name));
     row.cells.insert("Type", Cell::text(group.type_name()));
     row.cells.insert("Status", Cell::text(status_text(p)));
-    row.cells.insert("Publisher", Cell::text(p.info.company.clone()));
-    row.cells.insert("PID", Cell::num(if p.pid == tm_data::cpu::PID_TRANSIENT { "-".into() } else { p.pid.to_string() }, p.pid as f64));
-    row.cells.insert("Process name", Cell::text(p.name.clone()));
+    row.cells.insert("Publisher", Cell::text(publisher(p)));
+    // The synthetic rows show "-" for PID (third elevated run: System interrupts).
+    row.cells.insert("PID", Cell::num(if p.synthetic { "-".into() } else { p.pid.to_string() }, p.pid as f64));
+    let pname = if p.pid == 4 || (1..=4).contains(&p.classification) { "ntoskrnl.exe".to_string() } else { p.name.clone() };
+    row.cells.insert("Process name", Cell::text(pname));
     row.cells.insert("Command line", Cell::text(crate::names::visible_command_line(p)));
     row.cells.insert("GPU engine", Cell::text(p.gpu.as_ref().map(|g| g.engine.clone()).unwrap_or_default()));
     row.cells.insert("NPU engine", Cell::text(""));
@@ -261,23 +276,29 @@ fn push_node(c: &Ctx, node: &Node, out: &mut Vec<Row>) {
     // group of suspended or efficiency-mode members shows no status text (first elevated
     // run: "Settings", "Microsoft Edge Game Assist", "Firefox (38)").
     row.cells.insert("Status", Cell::text(""));
-    row.cells.insert("Publisher", Cell::text(root.info.company.clone()));
-    row.cells.insert("Process name", Cell::text(root.name.clone()));
+    // Group rows: Publisher only for package groups, no Process name (third elevated run).
+    let group_publisher = if root.info.package_publisher.is_empty() { publisher(root) } else { root.info.package_publisher.clone() };
+    row.cells.insert("Publisher", Cell::text(if package_group { group_publisher } else { String::new() }));
+    row.cells.insert("Process name", Cell::text(""));
     resource_cells(&mut row, c.nf, &sums(&members), snap.logical_processors);
     out.push(row);
-    for p in members {
+    for (mi, p) in members.into_iter().enumerate() {
+        // Type of a member row: the group's type inside a package group (all Firefox members
+        // are "App"), the member's own otherwise (Discord helpers are "Background process").
+        let member_group = if package_group { node.group } else { node.member_groups.get(mi).copied().unwrap_or(node.group) };
         let mut name = edge_display(c, p, !package_group).unwrap_or_else(|| process_name(p));
-        // GetFriendlyNameFromWindow: a member with exactly one window shows its title. Only
-        // the group's root was renamed in the first elevated run (Discord, marktext; not the
-        // WireGuard UI under its manager service), so the rule is applied to the root only.
-        if p.pid == root.pid && !is_browser(&p.name) {
+        // GetFriendlyNameFromWindow: a member with exactly one window shows its title. In the
+        // first run (Task Manager 2 s old) the WireGuard UI, a non-root member, still showed
+        // its description; in the third run it showed the title, so the steady state is
+        // applied to every member.
+        if !is_browser(&p.name) {
             if let Some(w) = c.windows.get(&p.pid) {
                 if w.len() == 1 && !w[0].1.is_empty() {
                     name = w[0].1.clone();
                 }
             }
         }
-        out.push(process_row(c, p, node.group, 1, name));
+        out.push(process_row(c, p, member_group, 1, name));
     }
     let _ = &c.by_pid;
 }

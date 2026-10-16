@@ -104,6 +104,25 @@ pub fn patched_settings(orig: &[u8], rate_ms: u64, extra_cols: &[&str]) -> Vec<u
     s.to_bytes()
 }
 
+/// The user's settings.json as it was before this harness process touched it. Every restore
+/// writes this copy, so a run that fails half-way cannot turn a patched file into the next
+/// session's "backup" (third elevated run).
+static PRISTINE: std::sync::Mutex<Option<(PathBuf, Option<Vec<u8>>)>> = std::sync::Mutex::new(None);
+
+/// Restores the pristine settings (used by the guard and by the Ctrl+C handler).
+pub fn restore_pristine() {
+    if let Some((path, bytes)) = PRISTINE.lock().unwrap().as_ref() {
+        match bytes {
+            Some(b) => {
+                let _ = std::fs::write(path, b);
+            }
+            None => {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+}
+
 pub struct SettingsGuard {
     path: PathBuf,
     backup: Option<Vec<u8>>,
@@ -113,7 +132,13 @@ pub struct SettingsGuard {
 impl SettingsGuard {
     pub fn install(out: &Path, rate_ms: u64, extra_cols: &[&str]) -> std::io::Result<Self> {
         let path = settings_path();
-        let orig = std::fs::read(&path).ok();
+        let orig = {
+            let mut g = PRISTINE.lock().unwrap();
+            if g.is_none() {
+                *g = Some((path.clone(), std::fs::read(&path).ok()));
+            }
+            g.as_ref().unwrap().1.clone()
+        };
         let backup_file = out.join("settings.backup.json");
         if let Some(b) = &orig {
             std::fs::write(&backup_file, b)?;
@@ -127,9 +152,10 @@ impl SettingsGuard {
     }
 
     pub fn restore(&mut self) {
-        if let Some(b) = self.backup.take() {
-            let _ = std::fs::write(&self.path, b);
+        if self.backup.take().is_some() {
+            restore_pristine();
         }
+        let _ = &self.path;
     }
 }
 
