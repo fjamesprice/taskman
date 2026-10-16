@@ -1358,6 +1358,10 @@ impl Shell {
                         return;
                     }
                 }
+                if focused {
+                    // Focus is in XAML now; reactivation shouldn't send it back to the list.
+                    self.list_had_focus = false;
+                }
                 window::set_filter_glass(!focused);
                 self.glass.layout(self.hwnd);
                 if focused {
@@ -2022,9 +2026,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
             WM_SETFOCUS => {
                 with_shell(|sh| {
-                    let to_list = sh.list_had_focus && sh.current.is_some_and(|p| sh.grid_mut(p).is_some());
-                    match sh.current.and_then(|p| sh.grid_mut(p)) {
-                        Some(g) if to_list => g.focus(),
+                    let to_list = sh.list_had_focus;
+                    match sh.current.and_then(|p| sh.pages.get(&p)).map(|pg| &pg.content) {
+                        Some(Content::Grid(g)) if to_list => g.focus(),
+                        Some(Content::Details(l)) if to_list => l.focus(),
                         _ => {
                             let _ = SetFocus(Some(sh.island));
                         }
