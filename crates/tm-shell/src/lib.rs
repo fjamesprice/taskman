@@ -3,6 +3,7 @@
 //! window, plus Direct2D content for the Processes, Details and Performance pages.
 
 pub mod log;
+pub mod listview;
 
 pub mod data;
 pub mod gfx;

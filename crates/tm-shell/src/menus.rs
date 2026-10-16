@@ -54,6 +54,14 @@ pub mod cmd {
     pub const RESOURCE_MENU: u32 = 30531;
     pub const PROVIDE_FEEDBACK: u32 = 44008;
     pub const CREATE_MEMORY_DUMP: u32 = 48064;
+    /// "Search o&nline" in the Details menu.
+    pub const SEARCH_ONLINE_DETAILS: u32 = 30422;
+    pub const END_PROCESS: u32 = 30400;
+    pub const END_PROCESS_TREE: u32 = 30401;
+    pub const GO_TO_SERVICES: u32 = 30433;
+    pub const SET_AFFINITY: u32 = 30410;
+    pub const WAIT_CHAIN: u32 = 30411;
+    pub const UAC_VIRTUALIZATION: u32 = 30454;
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -167,6 +175,27 @@ pub fn processes_row_state(id: u32, c: &RowContext) -> State {
         s.enable = false;
     }
     s
+}
+
+/// The Details row menu (30200/30218) for a process. The Details page (tab 1) has its own
+/// filter in `WdcListView` that was not decompiled; the clone applies the Processes rules to
+/// the items both menus share and enables the Details-only ones for ordinary processes.
+pub fn details_row_state(id: u32, c: &RowContext) -> State {
+    use item::*;
+    let t = c.item_type;
+    match id {
+        cmd::END_PROCESS | cmd::END_PROCESS_TREE | cmd::SET_AFFINITY | cmd::WAIT_CHAIN | cmd::UAC_VIRTUALIZATION | 30494 => {
+            if t & KERNEL != 0 {
+                State::DISABLED
+            } else {
+                State::SHOW
+            }
+        }
+        cmd::GO_TO_SERVICES => State::SHOW,
+        cmd::SEARCH_ONLINE_DETAILS => State::SHOW,
+        30488..=30493 => State::SHOW,
+        _ => processes_row_state(id, c),
+    }
 }
 
 /// `_ShouldShowSubMenuCB`: the live kernel dump submenu only on System (PID 4), elevated.

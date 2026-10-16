@@ -1,0 +1,675 @@
+//! The Details list: a SysListView32, as in the original (`WdcListView`, a DirectUI-hosted
+//! common control; `taskmgr-exe.md` 14). Owner-data (virtual) rows, report view with the
+//! original's extended styles (header drag-drop, full-row select, label tips, double buffer),
+//! the list themed `DarkMode_Explorer`/`Explorer` and its header `DarkMode_ItemsView`/
+//! `ItemsView`, sort arrows on the header, process icons in an image list.
+//!
+//! The list lives in a layered host window (the original's `DataGridNativeHWNDHost`) placed
+//! over the page's GridHost element: a plain child window would draw into the main window's
+//! redirection bitmap, which the XAML island covers. Display strings sit in a buffer shared
+//! with the host's window procedure, so LVN_GETDISPINFO (sent while painting) never needs the
+//! shell's state; other notifications are handed to the shell through `notify`.
+
+use crate::data::UiData;
+use crate::gfx::IconCache;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+use tm_model::columns::{DetailsColumnDef, DETAILS};
+use tm_model::views::Row;
+use tm_settings::TableSetting;
+use tm_xaml::Windows::UI::Xaml::FrameworkElement;
+use windows::core::{w, Interface, PCWSTR, PWSTR};
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::UI::Controls::*;
+use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+const SEL_FOC: LIST_VIEW_ITEM_STATE_FLAGS = LIST_VIEW_ITEM_STATE_FLAGS(LVIS_SELECTED.0 | LVIS_FOCUSED.0);
+
+/// The `TableSetting` layout variant this machine uses (NPU columns present).
+pub const VARIANT: &str = "IsolationWithNpu";
+
+#[derive(Clone, Copy, Debug)]
+pub enum ListEvent {
+    Selection,
+    ColumnClick(u32),
+    RowMenu,
+    HeaderMenu,
+    ColumnsChanged,
+    Activate,
+}
+
+/// What the host window procedure reads.
+struct Shared {
+    /// Per visible row, the text of each shown column (in column-bit order of `shown`).
+    texts: Vec<Vec<Vec<u16>>>,
+    images: Vec<i32>,
+    /// Programmatic selection changes don't raise Selection.
+    updating: bool,
+    notify: Box<dyn Fn(ListEvent)>,
+}
+
+pub struct DetailsList {
+    host: HWND,
+    lv: HWND,
+    header: HWND,
+    xaml_host: FrameworkElement,
+    shared: Rc<RefCell<Shared>>,
+    /// Column bits shown, in ListView column (insertion) order = bit order.
+    shown: Vec<u32>,
+    widths: Vec<u32>,
+    order: Vec<u32>,
+    sort: u32,
+    descending: bool,
+    rows: Vec<RowRef>,
+    filter: String,
+    data: Option<std::sync::Arc<UiData>>,
+    himl: HIMAGELIST,
+    icon_index: HashMap<String, i32>,
+    icon_px: u32,
+    visible: bool,
+    pending_select: Option<u32>,
+}
+
+#[derive(Clone, Debug)]
+struct RowRef {
+    pid: u32,
+    path: String,
+}
+
+thread_local! {
+    static CLASS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn wstr(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+impl DetailsList {
+    pub fn new(main: HWND, xaml_host: FrameworkElement, dark: bool, saved: Option<TableSetting>, notify: impl Fn(ListEvent) + 'static) -> windows::core::Result<Self> {
+        unsafe {
+            let hinst = windows::Win32::System::LibraryLoader::GetModuleHandleW(None)?;
+            if !CLASS.with(|c| c.get()) {
+                let wc = WNDCLASSEXW {
+                    cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                    lpfnWndProc: Some(host_proc),
+                    hInstance: hinst.into(),
+                    lpszClassName: w!("TaskmanListHost"),
+                    hCursor: LoadCursorW(None, IDC_ARROW)?,
+                    ..Default::default()
+                };
+                RegisterClassExW(&wc);
+                CLASS.with(|c| c.set(true));
+            }
+            let shared = Rc::new(RefCell::new(Shared { texts: Vec::new(), images: Vec::new(), updating: false, notify: Box::new(notify) }));
+            let host = CreateWindowExW(WS_EX_LAYERED, w!("TaskmanListHost"), PCWSTR::null(), WS_CHILD | WS_CLIPCHILDREN, 0, 0, 0, 0, Some(main), None, Some(hinst.into()), None)?;
+            let _ = SetLayeredWindowAttributes(host, COLORREF(0), 255, LWA_ALPHA);
+            SetWindowLongPtrW(host, GWLP_USERDATA, Rc::as_ptr(&shared) as isize);
+            let style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE((LVS_REPORT | LVS_OWNERDATA | LVS_SHOWSELALWAYS) as u32);
+            let lv = CreateWindowExW(WINDOW_EX_STYLE(0), w!("SysListView32"), PCWSTR::null(), style, 0, 0, 0, 0, Some(host), Some(HMENU(1 as _)), Some(hinst.into()), None)?;
+            // WdcListView::Setup: LVS_EX_HEADERDRAGDROP | FULLROWSELECT | LABELTIP | DOUBLEBUFFER.
+            let ex = (LVS_EX_HEADERDRAGDROP | LVS_EX_FULLROWSELECT | LVS_EX_LABELTIP | LVS_EX_DOUBLEBUFFER) as usize;
+            SendMessageW(lv, LVM_SETEXTENDEDLISTVIEWSTYLE, Some(WPARAM(ex)), Some(LPARAM(ex as isize)));
+            SendMessageW(lv, CCM_SETUNICODEFORMAT, Some(WPARAM(1)), None);
+            let header = HWND(SendMessageW(lv, LVM_GETHEADER, None, None).0 as *mut _);
+            let _ = SetWindowSubclass(header, Some(header_proc), 1, Rc::as_ptr(&shared) as usize);
+
+            let mask = saved.as_ref().map(|t| t.selected).unwrap_or(tm_model::views::DETAILS_DEFAULT_MASK) | 1;
+            let shown: Vec<u32> = (0..DETAILS.len() as u32).filter(|b| mask & (1u64 << b) != 0).collect();
+            let widths = saved.as_ref().filter(|t| t.widths.len() == DETAILS.len()).map(|t| t.widths.clone()).unwrap_or_else(|| DETAILS.iter().map(|d| d.lv_cx).collect());
+            let order = saved.as_ref().filter(|t| t.order.len() == DETAILS.len()).map(|t| t.order.clone()).unwrap_or_else(|| (0..DETAILS.len() as u32).collect());
+            let mut d = DetailsList {
+                host,
+                lv,
+                header,
+                xaml_host,
+                shared,
+                shown,
+                widths,
+                order,
+                sort: saved.as_ref().map(|t| t.sort).unwrap_or(0),
+                descending: saved.as_ref().is_some_and(|t| t.descending),
+                rows: Vec::new(),
+                filter: String::new(),
+                data: None,
+                himl: HIMAGELIST::default(),
+                icon_index: HashMap::new(),
+                icon_px: 0,
+                visible: false,
+                pending_select: None,
+            };
+            d.set_theme(dark);
+            d.make_columns();
+            Ok(d)
+        }
+    }
+
+    fn scale(&self) -> f32 {
+        crate::window::scale_for(self.host)
+    }
+
+    fn make_columns(&mut self) {
+        unsafe {
+            while SendMessageW(self.lv, LVM_DELETECOLUMN, Some(WPARAM(0)), None).0 != 0 {}
+            let s = self.scale();
+            for (i, &b) in self.shown.iter().enumerate() {
+                let def = &DETAILS[b as usize];
+                let mut text = wstr(tm_res::mui(def.header));
+                let w = self.widths[b as usize];
+                let col = LVCOLUMNW {
+                    mask: LVCF_FMT | LVCF_WIDTH | LVCF_TEXT | LVCF_SUBITEM,
+                    fmt: if def.right { LVCFMT_RIGHT } else { LVCFMT_LEFT },
+                    cx: if w == 0 { 100 } else { (w as f32 * s).round() as i32 },
+                    pszText: PWSTR(text.as_mut_ptr()),
+                    iSubItem: i as i32,
+                    ..Default::default()
+                };
+                SendMessageW(self.lv, LVM_INSERTCOLUMNW, Some(WPARAM(i)), Some(LPARAM(&col as *const _ as isize)));
+            }
+            // ColumnOrder: display positions of the shown columns.
+            let mut idx: Vec<usize> = (0..self.shown.len()).collect();
+            idx.sort_by_key(|&i| (self.order[self.shown[i] as usize], i));
+            let arr: Vec<i32> = idx.iter().map(|&i| i as i32).collect();
+            SendMessageW(self.lv, LVM_SETCOLUMNORDERARRAY, Some(WPARAM(arr.len())), Some(LPARAM(arr.as_ptr() as isize)));
+            // A zero width (Description's LVCOLUMN cx) fills the rest of the list.
+            if let Some(i) = self.shown.iter().position(|&b| self.widths[b as usize] == 0) {
+                SendMessageW(self.lv, LVM_SETCOLUMNWIDTH, Some(WPARAM(i)), Some(LPARAM(LVSCW_AUTOSIZE_USEHEADER as isize)));
+            }
+        }
+        self.update_sort_arrow();
+    }
+
+    fn update_sort_arrow(&self) {
+        unsafe {
+            for (i, &b) in self.shown.iter().enumerate() {
+                let mut hd = HDITEMW { mask: HDI_FORMAT, ..Default::default() };
+                SendMessageW(self.header, HDM_GETITEMW, Some(WPARAM(i)), Some(LPARAM(&mut hd as *mut _ as isize)));
+                let mut f = hd.fmt.0 & !(HDF_SORTUP.0 | HDF_SORTDOWN.0);
+                if b == self.sort {
+                    f |= if self.descending { HDF_SORTDOWN.0 } else { HDF_SORTUP.0 };
+                }
+                hd.fmt = HEADER_CONTROL_FORMAT_FLAGS(f);
+                SendMessageW(self.header, HDM_SETITEMW, Some(WPARAM(i)), Some(LPARAM(&hd as *const _ as isize)));
+            }
+        }
+    }
+
+    pub fn set_theme(&mut self, dark: bool) {
+        unsafe {
+            // GetColorPalette entries 1 (background) and 0x10 (text): the content card's colors
+            // with the XAML UI (inferred; no screenshot of the real Details page yet).
+            let (bk, fg) = if crate::theme::high_contrast() {
+                (GetSysColor(COLOR_WINDOW), GetSysColor(COLOR_WINDOWTEXT))
+            } else if dark {
+                (0x191919, 0xFFFFFF)
+            } else {
+                (0xFFFFFF, 0x000000)
+            };
+            SendMessageW(self.lv, LVM_SETBKCOLOR, None, Some(LPARAM(bk as isize)));
+            SendMessageW(self.lv, LVM_SETTEXTBKCOLOR, None, Some(LPARAM(bk as isize)));
+            SendMessageW(self.lv, LVM_SETTEXTCOLOR, None, Some(LPARAM(fg as isize)));
+            let hc = crate::theme::high_contrast();
+            if !hc {
+                let list = if dark { w!("DarkMode_Explorer") } else { w!("Explorer") };
+                let _ = SetWindowTheme(self.lv, list, None);
+                let _ = SetWindowTheme(self.header, if dark { w!("DarkMode_ItemsView") } else { w!("ItemsView") }, None);
+                let tip = HWND(SendMessageW(self.lv, LVM_GETTOOLTIPS, None, None).0 as *mut _);
+                if !tip.is_invalid() {
+                    let _ = SetWindowTheme(tip, list, None);
+                }
+                let v: u32 = dark as u32;
+                let _ = windows::Win32::Graphics::Dwm::DwmSetWindowAttribute(self.lv, windows::Win32::Graphics::Dwm::DWMWA_USE_IMMERSIVE_DARK_MODE, &v as *const _ as *const _, 4);
+            }
+            let _ = InvalidateRect(Some(self.lv), None, true);
+            let _ = InvalidateRect(Some(self.header), None, true);
+        }
+    }
+
+    pub fn set_visible(&mut self, v: bool) {
+        self.visible = v;
+        unsafe {
+            if v {
+                self.layout();
+                let _ = ShowWindow(self.host, SW_SHOWNOACTIVATE);
+            } else {
+                let _ = ShowWindow(self.host, SW_HIDE);
+            }
+        }
+    }
+
+    /// Covers the GridHost element.
+    pub fn layout(&self) {
+        let Some(o) = self
+            .xaml_host
+            .cast::<tm_xaml::Windows::UI::Xaml::UIElement>()
+            .ok()
+            .and_then(|e| e.TransformToVisual(None).ok())
+            .and_then(|t| t.TransformPoint(windows::Foundation::Point { X: 0.0, Y: 0.0 }).ok())
+        else {
+            return;
+        };
+        let w = self.xaml_host.ActualWidth().unwrap_or(0.0) as f32;
+        let h = self.xaml_host.ActualHeight().unwrap_or(0.0) as f32;
+        let s = self.scale();
+        let (x, y) = ((o.X * s).round() as i32, (o.Y * s).round() as i32);
+        let (cw, ch) = ((w * s).round() as i32, (h * s).round() as i32);
+        unsafe {
+            let _ = SetWindowPos(self.host, Some(HWND_TOP), x, y, cw, ch, SWP_NOACTIVATE);
+            let _ = SetWindowPos(self.lv, None, 0, 0, cw, ch, SWP_NOZORDER | SWP_NOACTIVATE);
+            // A column whose width is still the LVCOLUMN default 0 (Description) fills the rest.
+            if let Some(i) = self.shown.iter().position(|&b| self.widths[b as usize] == 0) {
+                SendMessageW(self.lv, LVM_SETCOLUMNWIDTH, Some(WPARAM(i)), Some(LPARAM(LVSCW_AUTOSIZE_USEHEADER as isize)));
+            }
+        }
+    }
+
+    pub fn set_filter(&mut self, f: &str) -> bool {
+        if self.filter != f {
+            self.filter = f.to_string();
+            self.rebuild_rows();
+        }
+        self.rows.is_empty() && !self.filter.trim().is_empty()
+    }
+
+    pub fn set_data(&mut self, data: std::sync::Arc<UiData>, icons: &mut IconCache) {
+        self.data = Some(data);
+        self.rebuild_rows();
+        self.load_icons(icons);
+        if let Some(pid) = self.pending_select.take() {
+            self.select_pid(pid);
+        }
+    }
+
+    /// Selects and shows a process (Go to details); applied with the next data when the list
+    /// has none yet.
+    pub fn select_pid(&mut self, pid: u32) {
+        let Some(i) = self.rows.iter().position(|r| r.pid == pid) else {
+            self.pending_select = Some(pid);
+            return;
+        };
+        unsafe {
+            self.shared.borrow_mut().updating = true;
+            let clear = LVITEMW { stateMask: LVIS_SELECTED, state: LIST_VIEW_ITEM_STATE_FLAGS(0), ..Default::default() };
+            SendMessageW(self.lv, LVM_SETITEMSTATE, Some(WPARAM(usize::MAX)), Some(LPARAM(&clear as *const _ as isize)));
+            let set = LVITEMW { stateMask: SEL_FOC, state: SEL_FOC, ..Default::default() };
+            SendMessageW(self.lv, LVM_SETITEMSTATE, Some(WPARAM(i)), Some(LPARAM(&set as *const _ as isize)));
+            SendMessageW(self.lv, LVM_ENSUREVISIBLE, Some(WPARAM(i)), Some(LPARAM(0)));
+            self.shared.borrow_mut().updating = false;
+            let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(self.lv));
+        }
+        (self.shared.borrow().notify)(ListEvent::Selection);
+    }
+
+    pub fn focus(&self) {
+        unsafe {
+            let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(self.lv));
+        }
+    }
+
+    fn selected_indices(&self) -> Vec<usize> {
+        let mut out = Vec::new();
+        let mut i: isize = -1;
+        loop {
+            let r = unsafe { SendMessageW(self.lv, LVM_GETNEXTITEM, Some(WPARAM(i as usize)), Some(LPARAM(LVNI_SELECTED as isize))) }.0;
+            if r < 0 {
+                break;
+            }
+            out.push(r as usize);
+            i = r;
+        }
+        out
+    }
+
+    pub fn selected_pids(&self) -> Vec<u32> {
+        self.selected_indices().into_iter().filter_map(|i| self.rows.get(i).map(|r| r.pid)).collect()
+    }
+
+    fn rebuild_rows(&mut self) {
+        let Some(data) = self.data.clone() else { return };
+        let sel: HashSet<u32> = self.selected_pids().into_iter().collect();
+        let focus_pid = {
+            let f = unsafe { SendMessageW(self.lv, LVM_GETNEXTITEM, Some(WPARAM(usize::MAX)), Some(LPARAM(LVNI_FOCUSED as isize))) }.0;
+            (f >= 0).then(|| self.rows.get(f as usize).map(|r| r.pid)).flatten()
+        };
+        let needle = self.filter.trim().to_lowercase();
+        let mut rows: Vec<&Row> = data.details.iter().filter(|r| needle.is_empty() || crate::grid::matches(r, &needle)).collect();
+        let def = &DETAILS[self.sort as usize];
+        rows.sort_by(|a, b| {
+            let o = compare(a, b, def);
+            if self.descending {
+                o.reverse()
+            } else {
+                o
+            }
+        });
+        let paths: HashMap<u32, &str> = data.snap.processes.iter().map(|p| (p.pid, p.info.image_path.as_str())).collect();
+        self.rows = rows.iter().map(|r| RowRef { pid: r.pid.unwrap_or(0), path: paths.get(&r.pid.unwrap_or(0)).map(|s| s.to_string()).unwrap_or_default() }).collect();
+        {
+            let mut sh = self.shared.borrow_mut();
+            sh.texts = rows
+                .iter()
+                .map(|r| {
+                    self.shown
+                        .iter()
+                        .map(|&b| {
+                            let t = r.cells.get(DETAILS[b as usize].cell).map(|c| c.text.as_str()).unwrap_or("");
+                            t.encode_utf16().chain(std::iter::once(0)).collect()
+                        })
+                        .collect()
+                })
+                .collect();
+            sh.images = self.rows.iter().map(|r| self.icon_index.get(&r.path).copied().unwrap_or(-1)).collect();
+            sh.updating = true;
+        }
+        unsafe {
+            SendMessageW(self.lv, LVM_SETITEMCOUNT, Some(WPARAM(self.rows.len())), Some(LPARAM((LVSICF_NOINVALIDATEALL | LVSICF_NOSCROLL) as isize)));
+            let clear = LVITEMW { stateMask: SEL_FOC, state: LIST_VIEW_ITEM_STATE_FLAGS(0), ..Default::default() };
+            SendMessageW(self.lv, LVM_SETITEMSTATE, Some(WPARAM(usize::MAX)), Some(LPARAM(&clear as *const _ as isize)));
+            for (i, r) in self.rows.iter().enumerate() {
+                let mut st = LIST_VIEW_ITEM_STATE_FLAGS(0);
+                if sel.contains(&r.pid) {
+                    st.0 |= LVIS_SELECTED.0;
+                }
+                if focus_pid == Some(r.pid) {
+                    st.0 |= LVIS_FOCUSED.0;
+                }
+                if st.0 != 0 {
+                    let it = LVITEMW { stateMask: SEL_FOC, state: st, ..Default::default() };
+                    SendMessageW(self.lv, LVM_SETITEMSTATE, Some(WPARAM(i)), Some(LPARAM(&it as *const _ as isize)));
+                }
+            }
+            let _ = InvalidateRect(Some(self.lv), None, false);
+        }
+        self.shared.borrow_mut().updating = false;
+    }
+
+    /// Fills the image list with the rows' icons as they arrive from the icon cache.
+    pub fn load_icons(&mut self, icons: &mut IconCache) {
+        let px = (16.0 * self.scale()).round() as u32;
+        unsafe {
+            if self.icon_px != px || self.himl.is_invalid() {
+                if !self.himl.is_invalid() {
+                    let _ = ImageList_Destroy(Some(self.himl));
+                }
+                self.himl = ImageList_Create(px as i32, px as i32, ILC_COLOR32, 64, 64);
+                SendMessageW(self.lv, LVM_SETIMAGELIST, Some(WPARAM(LVSIL_SMALL as usize)), Some(LPARAM(self.himl.0 as isize)));
+                self.icon_index.clear();
+                self.icon_px = px;
+            }
+        }
+        let mut changed = false;
+        let paths: HashSet<String> = self.rows.iter().map(|r| r.path.clone()).collect();
+        for p in paths {
+            if self.icon_index.contains_key(&p) {
+                continue;
+            }
+            let key = if p.is_empty() { "" } else { p.as_str() };
+            if let Some(pixels) = icons.pixels(key, px) {
+                if let Some(i) = add_icon(self.himl, &pixels, px) {
+                    self.icon_index.insert(p, i);
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            let mut sh = self.shared.borrow_mut();
+            sh.images = self.rows.iter().map(|r| self.icon_index.get(&r.path).copied().unwrap_or(-1)).collect();
+            drop(sh);
+            unsafe {
+                let _ = InvalidateRect(Some(self.lv), None, false);
+            }
+        }
+    }
+
+    /// Header click: the sort column toggles, another column sorts ascending.
+    pub fn click_column(&mut self, sub: u32) {
+        let Some(&b) = self.shown.get(sub as usize) else { return };
+        if b == self.sort {
+            self.descending = !self.descending;
+        } else {
+            self.sort = b;
+            self.descending = false;
+        }
+        self.update_sort_arrow();
+        self.rebuild_rows();
+    }
+
+    /// Hide column (header menu 30201) on the column under `x` (list client pixels).
+    pub fn column_at(&self, screen_x: i32) -> Option<u32> {
+        unsafe {
+            let mut pt = POINT { x: screen_x, y: 0 };
+            let _ = ScreenToClient(self.header, &mut pt);
+            let mut r = RECT::default();
+            let _ = GetClientRect(self.header, &mut r);
+            pt.y = r.bottom / 2;
+            let mut hit = HDHITTESTINFO { pt, ..Default::default() };
+            let i = SendMessageW(self.header, HDM_HITTEST, None, Some(LPARAM(&mut hit as *mut _ as isize))).0;
+            (i >= 0).then(|| self.shown.get(i as usize).copied()).flatten()
+        }
+    }
+
+    pub fn hide_column(&mut self, bit: u32) {
+        if bit == 0 {
+            return; // Name stays
+        }
+        self.capture_layout();
+        self.shown.retain(|&b| b != bit);
+        if self.sort == bit {
+            self.sort = 0;
+            self.descending = false;
+        }
+        self.make_columns();
+        self.rebuild_rows();
+    }
+
+    pub fn set_shown(&mut self, mask: u64) {
+        self.capture_layout();
+        self.shown = (0..DETAILS.len() as u32).filter(|b| mask & (1u64 << b) != 0 || *b == 0).collect();
+        if !self.shown.contains(&self.sort) {
+            self.sort = 0;
+        }
+        self.make_columns();
+        self.rebuild_rows();
+    }
+
+    pub fn shown_mask(&self) -> u64 {
+        self.shown.iter().fold(0u64, |m, &b| m | (1u64 << b))
+    }
+
+    /// Reads the widths and display order back from the control.
+    fn capture_layout(&mut self) {
+        let s = self.scale();
+        unsafe {
+            for (i, &b) in self.shown.iter().enumerate() {
+                let w = SendMessageW(self.lv, LVM_GETCOLUMNWIDTH, Some(WPARAM(i)), None).0;
+                if w > 0 {
+                    self.widths[b as usize] = (w as f32 / s).round() as u32;
+                }
+            }
+            let mut arr = vec![0i32; self.shown.len()];
+            if SendMessageW(self.lv, LVM_GETCOLUMNORDERARRAY, Some(WPARAM(arr.len())), Some(LPARAM(arr.as_mut_ptr() as isize))).0 != 0 {
+                // Shown columns take the first display positions, hidden ones keep theirs after.
+                let mut pos = 0u32;
+                for &i in &arr {
+                    if let Some(&b) = self.shown.get(i as usize) {
+                        self.order[b as usize] = pos;
+                        pos += 1;
+                    }
+                }
+                let mut hidden: Vec<u32> = (0..DETAILS.len() as u32).filter(|b| !self.shown.contains(b)).collect();
+                hidden.sort_by_key(|&b| self.order[b as usize]);
+                for b in hidden {
+                    self.order[b as usize] = pos;
+                    pos += 1;
+                }
+            }
+        }
+    }
+
+    pub fn table_setting(&mut self) -> TableSetting {
+        self.capture_layout();
+        TableSetting { selected: self.shown_mask(), widths: self.widths.clone(), order: self.order.clone(), sort: self.sort, descending: self.descending }
+    }
+
+    pub fn row_count(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub fn dpi_changed(&mut self, icons: &mut IconCache) {
+        self.capture_layout();
+        self.make_columns();
+        self.load_icons(icons);
+        self.layout();
+    }
+}
+
+impl Drop for DetailsList {
+    fn drop(&mut self) {
+        unsafe {
+            SetWindowLongPtrW(self.host, GWLP_USERDATA, 0);
+            let _ = DestroyWindow(self.host);
+            if !self.himl.is_invalid() {
+                let _ = ImageList_Destroy(Some(self.himl));
+            }
+        }
+    }
+}
+
+/// Numbers by value (PID, CPU, memory...), text with `CompareStringEx(SORT_DIGITSASNUMBERS)`.
+fn compare(a: &Row, b: &Row, def: &DetailsColumnDef) -> std::cmp::Ordering {
+    let (ca, cb) = (a.cells.get(def.cell), b.cells.get(def.cell));
+    let kind = def.data_flags >> 28;
+    let numeric = matches!(kind & 0x7, 2 | 4) && !matches!(def.data_flags & 0x0F00_0000, 0x0200_0000);
+    let o = match (numeric, ca.and_then(|c| c.value), cb.and_then(|c| c.value)) {
+        (true, Some(x), Some(y)) => x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal),
+        _ => crate::grid::compare_text(ca.map(|c| c.text.as_str()).unwrap_or(""), cb.map(|c| c.text.as_str()).unwrap_or("")),
+    };
+    o.then_with(|| a.pid.cmp(&b.pid))
+}
+
+fn add_icon(himl: HIMAGELIST, pbgra: &[u8], px: u32) -> Option<i32> {
+    unsafe {
+        let bi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: px as i32,
+                biHeight: -(px as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+        let hbm = CreateDIBSection(None, &bi, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
+        std::ptr::copy_nonoverlapping(pbgra.as_ptr(), bits as *mut u8, (px * px * 4) as usize);
+        let i = ImageList_Add(himl, hbm, None);
+        let _ = DeleteObject(hbm.into());
+        (i >= 0).then_some(i)
+    }
+}
+
+unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let shared = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const RefCell<Shared>;
+    match msg {
+        WM_NOTIFY if !shared.is_null() => {
+            let shared = unsafe { &*shared };
+            let hdr = unsafe { &*(lp.0 as *const NMHDR) };
+            match hdr.code {
+                LVN_GETDISPINFOW => {
+                    let di = unsafe { &mut *(lp.0 as *mut NMLVDISPINFOW) };
+                    let Ok(sh) = shared.try_borrow() else { return LRESULT(0) };
+                    let row = di.item.iItem as usize;
+                    if di.item.mask & LVIF_TEXT != LIST_VIEW_ITEM_FLAGS(0) && !di.item.pszText.is_null() && di.item.cchTextMax > 0 {
+                        let cch = di.item.cchTextMax as usize;
+                        // The strings carry their terminating zero.
+                        match sh.texts.get(row).and_then(|r| r.get(di.item.iSubItem as usize)) {
+                            Some(t) => unsafe {
+                                let n = t.len().min(cch);
+                                std::ptr::copy_nonoverlapping(t.as_ptr(), di.item.pszText.0, n);
+                                if n == cch {
+                                    *di.item.pszText.0.add(cch - 1) = 0;
+                                }
+                            },
+                            None => unsafe { *di.item.pszText.0 = 0 },
+                        }
+                    }
+                    if di.item.mask & LVIF_IMAGE != LIST_VIEW_ITEM_FLAGS(0) && di.item.iSubItem == 0 {
+                        di.item.iImage = sh.images.get(row).copied().unwrap_or(-1);
+                    }
+                    LRESULT(0)
+                }
+                LVN_ITEMCHANGED => {
+                    let nm = unsafe { &*(lp.0 as *const NMLISTVIEW) };
+                    if (nm.uChanged & LVIF_STATE) != LIST_VIEW_ITEM_FLAGS(0) && ((nm.uNewState ^ nm.uOldState) & LVIS_SELECTED.0) != 0 {
+                        if let Ok(sh) = shared.try_borrow() {
+                            if !sh.updating {
+                                (sh.notify)(ListEvent::Selection);
+                            }
+                        }
+                    }
+                    LRESULT(0)
+                }
+                LVN_COLUMNCLICK => {
+                    let nm = unsafe { &*(lp.0 as *const NMLISTVIEW) };
+                    if let Ok(sh) = shared.try_borrow() {
+                        (sh.notify)(ListEvent::ColumnClick(nm.iSubItem as u32));
+                    }
+                    LRESULT(0)
+                }
+                NM_RCLICK => {
+                    if let Ok(sh) = shared.try_borrow() {
+                        (sh.notify)(ListEvent::RowMenu);
+                    }
+                    LRESULT(1)
+                }
+                LVN_ITEMACTIVATE => {
+                    if let Ok(sh) = shared.try_borrow() {
+                        (sh.notify)(ListEvent::Activate);
+                    }
+                    LRESULT(0)
+                }
+                HDN_ENDTRACKW | HDN_ENDDRAG | HDN_DIVIDERDBLCLICKW => {
+                    if let Ok(sh) = shared.try_borrow() {
+                        (sh.notify)(ListEvent::ColumnsChanged);
+                    }
+                    LRESULT(0)
+                }
+                _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+            }
+        }
+        // The menu key and Shift+F10 on the list.
+        WM_CONTEXTMENU if !shared.is_null() => {
+            let shared = unsafe { &*shared };
+            if let Ok(sh) = shared.try_borrow() {
+                (sh.notify)(ListEvent::RowMenu);
+            }
+            LRESULT(0)
+        }
+        WM_SIZE => {
+            let lv = unsafe { GetDlgItem(Some(hwnd), 1) }.unwrap_or_default();
+            unsafe {
+                let _ = SetWindowPos(lv, None, 0, 0, (lp.0 & 0xffff) as i32, ((lp.0 >> 16) & 0xffff) as i32, SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+    }
+}
+
+/// The original subclasses the header (`WdcListViewHeaderProc`) for its right-click menu.
+unsafe extern "system" fn header_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _id: usize, data: usize) -> LRESULT {
+    if msg == WM_CONTEXTMENU || msg == WM_RBUTTONUP {
+        let shared = data as *const RefCell<Shared>;
+        if !shared.is_null() {
+            if let Ok(sh) = unsafe { &*shared }.try_borrow() {
+                (sh.notify)(ListEvent::HeaderMenu);
+            }
+        }
+        return LRESULT(0);
+    }
+    unsafe { DefSubclassProc(hwnd, msg, wp, lp) }
+}

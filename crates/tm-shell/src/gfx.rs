@@ -242,6 +242,8 @@ pub struct IconResult {
 pub struct IconCache {
     shared: std::sync::Arc<IconShared>,
     bitmaps: HashMap<(String, u32), Option<ID2D1Bitmap1>>,
+    /// The extracted PBGRA pixels, for GDI consumers (the Details list's image list).
+    pixels: HashMap<(String, u32), std::sync::Arc<Vec<u8>>>,
 }
 
 struct IconShared {
@@ -289,7 +291,7 @@ impl IconCache {
             results: std::sync::Mutex::new(Vec::new()),
             notify: Box::new(notify),
         });
-        IconCache { shared, bitmaps: HashMap::new() }
+        IconCache { shared, bitmaps: HashMap::new(), pixels: HashMap::new() }
     }
 
     fn request(&self, key: String, size: u32) {
@@ -332,14 +334,27 @@ impl IconCache {
         for r in results {
             any = true;
             let bmp = r.pixels.as_ref().and_then(|p| gfx.bitmap_from_pbgra(r.size, r.size, p));
+            if let Some(p) = r.pixels {
+                self.pixels.insert((r.key.clone(), r.size), std::sync::Arc::new(p));
+            }
             self.bitmaps.insert((r.key, r.size), bmp);
         }
         any
     }
 
+    /// The icon's PBGRA pixels at `size`, or None while it is loading (requests it).
+    pub fn pixels(&mut self, path: &str, size: u32) -> Option<std::sync::Arc<Vec<u8>>> {
+        if let Some(p) = self.pixels.get(&(path.to_string(), size)) {
+            return Some(p.clone());
+        }
+        let _ = self.get(path, size);
+        None
+    }
+
     /// Drops every bitmap (DPI change).
     pub fn clear(&mut self) {
         self.bitmaps.clear();
+        self.pixels.clear();
     }
 }
 

@@ -8,6 +8,7 @@
 use crate::data::{DataPump, UiData, WM_APP_DATA};
 use crate::gfx::{Gfx, IconCache};
 use crate::grid::{Grid, Outcome};
+use crate::listview::{DetailsList, ListEvent};
 use crate::menus;
 use crate::perf::PerfPage;
 use crate::theme::{self, AppTheme, Mode, Palette};
@@ -160,6 +161,7 @@ enum Ev {
     Pointer(PageId, PtrKind, f32, f32),
     Header(PageId, PtrKind, f32, f32),
     GridFocus(PageId, bool),
+    List(ListEvent),
     Key(PageId, u16),
     GroupByType,
     ExpandAll(bool),
@@ -182,6 +184,7 @@ enum PtrKind {
 
 enum Content {
     Grid(Grid),
+    Details(DetailsList),
     Perf(PerfPage),
     Plain,
 }
@@ -782,6 +785,25 @@ impl Shell {
                 }
                 Content::Grid(g)
             }
+            PageId::Details => {
+                // The list is a SysListView32 in its own window over GridHost; the page's XAML
+                // ScrollViewer isn't used.
+                find::<UIElement>(&root, "Scroller")?.SetVisibility(Visibility::Collapsed)?;
+                let host: FrameworkElement = find(&root, "GridHost")?;
+                host.SizeChanged(&SizeChangedEventHandler::new(|_, _| {
+                    post(Ev::Resize(PageId::Details));
+                    Ok(())
+                }))?;
+                if let Ok(b) = find::<ButtonBase>(&root, "ResetFilter") {
+                    b.Click(&RoutedEventHandler::new(|_, _| {
+                        post(Ev::ResetFilter);
+                        Ok(())
+                    }))?;
+                }
+                let saved = self.settings.table(0, crate::listview::VARIANT);
+                let list = DetailsList::new(self.hwnd, host, self.mode == Mode::Dark, saved, |e| post(Ev::List(e)))?;
+                Content::Details(list)
+            }
             PageId::Performance => {
                 let host: FrameworkElement = find(&root, "GridHost")?;
                 let host_el: UIElement = host.cast()?;
@@ -815,8 +837,10 @@ impl Shell {
         self.load_page(p)?;
         for (id, page) in self.pages.iter_mut() {
             page.root.SetVisibility(if *id == p { Visibility::Visible } else { Visibility::Collapsed })?;
-            if let Content::Grid(g) = &mut page.content {
-                g.set_visible(*id == p);
+            match &mut page.content {
+                Content::Grid(g) => g.set_visible(*id == p),
+                Content::Details(l) => l.set_visible(*id == p),
+                _ => {}
             }
         }
         let first = self.current.is_none();
@@ -838,11 +862,21 @@ impl Shell {
     }
 
     fn feed(&mut self, p: PageId, d: Arc<UiData>) {
+        let icons = &mut self.icons;
         if let Some(page) = self.pages.get_mut(&p) {
             match &mut page.content {
                 Content::Grid(g) => g.set_data(d),
+                Content::Details(l) => l.set_data(d, icons),
                 Content::Perf(pp) => pp.set_data(d),
                 Content::Plain => {}
+            }
+        }
+        if p == PageId::Details {
+            if let Some(pid) = self.pending_details_pid.take() {
+                if let Some(Page { content: Content::Details(l), .. }) = self.pages.get_mut(&p) {
+                    l.select_pid(pid);
+                    l.focus();
+                }
             }
         }
     }
@@ -867,8 +901,15 @@ impl Shell {
     fn apply_filter(&mut self) {
         let f = self.filter_text();
         if let Some(p) = self.current {
-            if let Some(Page { content: Content::Grid(g), .. }) = self.pages.get_mut(&p) {
-                g.set_filter(&f);
+            match self.pages.get_mut(&p) {
+                Some(Page { content: Content::Grid(g), .. }) => g.set_filter(&f),
+                Some(Page { content: Content::Details(l), root }) => {
+                    // "No results": the XAML empty state shows where the list was.
+                    let empty = l.set_filter(&f);
+                    l.set_visible(!empty);
+                    let _ = find::<UIElement>(root, "EmptyState").and_then(|e| e.SetVisibility(if empty { Visibility::Visible } else { Visibility::Collapsed }));
+                }
+                _ => {}
             }
         }
     }
@@ -882,9 +923,13 @@ impl Shell {
 
     fn update_commands(&mut self) {
         let Some(p) = self.current else { return };
-        let (sel, proc_sel) = match self.grid_mut(p) {
-            Some(g) => (g.has_selection(), g.selection_is_process()),
-            None => (false, false),
+        let (sel, proc_sel) = match self.pages.get(&p).map(|pg| &pg.content) {
+            Some(Content::Grid(g)) => (g.has_selection(), g.selection_is_process()),
+            Some(Content::Details(l)) => {
+                let any = !l.selected_pids().is_empty();
+                (any, any)
+            }
+            _ => (false, false),
         };
         // End task and Efficiency mode act on processes; the actions themselves are phase 6.
         self.page_vm.set_bool("CanEndTask", proc_sel);
@@ -912,6 +957,7 @@ impl Shell {
         if let Some(page) = self.pages.get_mut(&p) {
             let r = match &mut page.content {
                 Content::Grid(g) if g.needs_redraw() => g.render(gfx, &pal, icons),
+                Content::Details(_) => Ok(()),
                 Content::Perf(pp) if pp.needs_redraw() => pp.render(gfx, &pal),
                 _ => Ok(()),
             };
@@ -934,7 +980,7 @@ impl Shell {
             match &mut page.content {
                 Content::Grid(g) => g.invalidate(),
                 Content::Perf(pp) => pp.invalidate(),
-                Content::Plain => {}
+                Content::Details(_) | Content::Plain => {}
             }
         }
     }
@@ -948,9 +994,11 @@ impl Shell {
         window::set_preferred_app_mode(self.app_theme.index());
         window::set_dark(self.hwnd, mode == Mode::Dark);
         self.caption_visuals();
-        for page in self.pages.values() {
-            if let Content::Grid(g) = &page.content {
-                g.set_theme(mode == Mode::Dark);
+        for page in self.pages.values_mut() {
+            match &mut page.content {
+                Content::Grid(g) => g.set_theme(mode == Mode::Dark),
+                Content::Details(l) => l.set_theme(mode == Mode::Dark),
+                _ => {}
             }
         }
         self.invalidate_all();
@@ -1186,6 +1234,10 @@ impl Shell {
     }
 
     fn save_settings(&mut self) {
+        if let Some(Page { content: Content::Details(l), .. }) = self.pages.get_mut(&PageId::Details) {
+            let t = l.table_setting();
+            self.settings.set_table(0, crate::listview::VARIANT, &t);
+        }
         if let Some(r) = window::normal_rect(self.hwnd) {
             self.settings.set_full_position(tm_settings::Rect { left: r.left, top: r.top, right: r.right, bottom: r.bottom });
         }
@@ -1299,6 +1351,7 @@ impl Shell {
             }
             Ev::Resize(p) => match self.pages.get_mut(&p).map(|pg| &mut pg.content) {
                 Some(Content::Grid(g)) => g.on_resize(),
+                Some(Content::Details(l)) => l.layout(),
                 Some(Content::Perf(pp)) => pp.invalidate(),
                 _ => {}
             },
@@ -1353,6 +1406,7 @@ impl Shell {
                 }
                 self.grid_outcome(p, out);
             }
+            Ev::List(e) => self.on_list(e),
             Ev::GridFocus(p, f) => {
                 if let Some(g) = self.grid_mut(p) {
                     g.set_focused(f);
@@ -1393,6 +1447,10 @@ impl Shell {
             Ev::TitleLayout => self.update_title_layout(),
             Ev::DpiChanged => {
                 self.icons.clear();
+                let icons = &mut self.icons;
+                if let Some(Page { content: Content::Details(l), .. }) = self.pages.get_mut(&PageId::Details) {
+                    l.dpi_changed(icons);
+                }
                 self.title_icon_drawn = false;
                 self.invalidate_all();
                 self.update_filter_rect();
@@ -1410,6 +1468,121 @@ impl Shell {
                         let _ = CompositionTarget::RemoveRendering(tok);
                     }
                 }
+            }
+        }
+    }
+
+    fn details(&mut self) -> Option<&mut DetailsList> {
+        match self.pages.get_mut(&PageId::Details) {
+            Some(Page { content: Content::Details(l), .. }) => Some(l),
+            _ => None,
+        }
+    }
+
+    /// Notifications of the Details list.
+    fn on_list(&mut self, e: ListEvent) {
+        match e {
+            ListEvent::Selection => self.update_commands(),
+            ListEvent::ColumnClick(i) => {
+                if let Some(l) = self.details() {
+                    l.click_column(i);
+                }
+                self.save_settings();
+            }
+            ListEvent::ColumnsChanged => self.save_settings(),
+            ListEvent::HeaderMenu => {
+                // Menu 30201: Hide column, Select columns.
+                let mut pt = POINT::default();
+                unsafe {
+                    let _ = GetCursorPos(&mut pt);
+                }
+                let col = self.details().and_then(|l| l.column_at(pt.x));
+                let Some(menu) = tm_res::menu(30201) else { return };
+                let m = menus::build(&menu, &|id| if id == 30413 && col.is_none_or(|c| c == 0) { menus::State::DISABLED } else { menus::State::SHOW }, &|_| true, &[]);
+                match menus::track(self.hwnd, m) {
+                    30413 => {
+                        if let (Some(c), Some(l)) = (col, self.details()) {
+                            l.hide_column(c);
+                        }
+                        self.save_settings();
+                    }
+                    30414 => self.select_columns_dialog(),
+                    _ => {}
+                }
+            }
+            ListEvent::RowMenu => self.details_row_menu(),
+            ListEvent::Activate => {}
+        }
+    }
+
+    /// The Details row menu (`WdcListView`'s menu ids: 30218, the variant with Restart, for
+    /// Explorer; 30200 otherwise), filtered like the Processes menu for a process row.
+    fn details_row_menu(&mut self) {
+        let pids = self.details().map(|l| l.selected_pids()).unwrap_or_default();
+        let Some(&pid) = pids.first() else { return };
+        let t = self.item_type(tm_model::views::RowKind::Process, Some(pid), None);
+        let proc_ = self.data.as_ref().and_then(|d| d.snap.processes.iter().find(|q| q.pid == pid));
+        let ctx = menus::RowContext {
+            item_type: t,
+            pid: Some(pid),
+            expandable: false,
+            expanded: false,
+            efficiency_on: proc_.is_some_and(tm_model::views::is_efficiency_mode),
+            efficiency_denied: false,
+            resource_pct: [false; 3],
+        };
+        let id = if t & menus::item::RESTARTABLE != 0 { 30218 } else { 30200 };
+        let Some(menu) = tm_res::menu(id) else { return };
+        let m = menus::build(&menu, &|c| menus::details_row_state(c, &ctx), &|c| menus::processes_submenu_shown(c, &ctx), &[]);
+        let c = menus::track(self.hwnd, m);
+        if c != 0 {
+            self.details_command(pid, c);
+        }
+    }
+
+    fn details_command(&mut self, pid: u32, c: u32) {
+        use menus::cmd;
+        let proc_ = self.data.as_ref().and_then(|d| d.snap.processes.iter().find(|q| q.pid == pid)).cloned();
+        let path = proc_.as_ref().map(|q| q.info.image_path.clone()).unwrap_or_default();
+        match c {
+            cmd::OPEN_FILE_LOCATION if !path.is_empty() => open_file_location(&path),
+            cmd::PROPERTIES if !path.is_empty() => unsafe {
+                let _ = windows::Win32::UI::Shell::SHObjectProperties(Some(self.hwnd), windows::Win32::UI::Shell::SHOP_FILEPATH, &HSTRING::from(path.as_str()), None);
+            },
+            cmd::SEARCH_ONLINE_DETAILS | cmd::SEARCH_ONLINE => {
+                let (a, b) = proc_.map(|q| (q.name.clone(), q.info.description.clone())).unwrap_or_default();
+                search_online(&a, &b);
+            }
+            cmd::PROVIDE_FEEDBACK => unsafe {
+                let _ = windows::Win32::UI::Shell::ShellExecuteW(Some(self.hwnd), windows::core::w!("open"), windows::core::w!("feedback-hub:?tabid=2&origin=taskmanager"), None, None, SW_SHOWNORMAL);
+            },
+            _ => log!("command {c} is not implemented yet (phase 6)"),
+        }
+    }
+
+    /// Select columns (menu 30414): the original's column picker. Phase 3 uses a checkable
+    /// popup of every Details column until the dialog is rebuilt.
+    fn select_columns_dialog(&mut self) {
+        let Some(mask) = self.details().map(|l| l.shown_mask()) else { return };
+        unsafe {
+            let m = CreatePopupMenu().unwrap_or_default();
+            for d in tm_model::columns::DETAILS.iter() {
+                let mut f = MF_STRING;
+                if mask & (1u64 << d.bit) != 0 {
+                    f |= MF_CHECKED;
+                }
+                if d.bit == 0 {
+                    f |= MF_GRAYED;
+                }
+                let _ = AppendMenuW(m, f, (d.bit + 1) as usize, &HSTRING::from(tm_res::mui(d.header)));
+            }
+            let c = menus::track(self.hwnd, m);
+            if c > 1 {
+                let bit = c - 1;
+                if let Some(l) = self.details() {
+                    l.set_shown(mask ^ (1u64 << bit));
+                }
+                self.save_settings();
             }
         }
     }
@@ -1551,6 +1724,12 @@ impl Shell {
             cmd::GO_TO_DETAILS => {
                 self.pending_details_pid = pid;
                 let _ = select_nav_item(&self.root, &self.nav, PageId::Details);
+                if self.current == Some(PageId::Details) {
+                    if let (Some(pid), Some(l)) = (self.pending_details_pid.take(), self.details()) {
+                        l.select_pid(pid);
+                        l.focus();
+                    }
+                }
             }
             cmd::OPEN_FILE_LOCATION if !path.is_empty() => open_file_location(&path),
             cmd::PROPERTIES if !path.is_empty() => unsafe {
@@ -1881,6 +2060,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 with_shell(|sh| {
                     if sh.icons.pump(&sh.gfx) {
                         sh.invalidate_all();
+                        let icons = &mut sh.icons;
+                        if let Some(Page { content: Content::Details(l), .. }) = sh.pages.get_mut(&PageId::Details) {
+                            l.load_icons(icons);
+                        }
                     }
                 });
                 drain_events();

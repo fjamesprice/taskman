@@ -144,6 +144,17 @@ impl ListColumn {
     }
 }
 
+/// One `TableSetting.Tables[]` entry (the Details and Services ListViews): a bit mask of the
+/// shown columns, a width and an order per column bit, the sort column bit and direction.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct TableSetting {
+    pub selected: u64,
+    pub widths: Vec<u32>,
+    pub order: Vec<u32>,
+    pub sort: u32,
+    pub descending: bool,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Settings {
     /// The whole document; typed accessors read from it.
@@ -258,6 +269,45 @@ impl Settings {
             Some(l) => *l = Value::Object(o),
             None => arr.push(Value::Object(o)),
         }
+    }
+
+    /// `TableSetting.Tables[index]` (0 Details, 1 Services) for one column-layout variant
+    /// (`TwoCpuMetrics`, `Isolation` or `IsolationWithNpu`, picked by the feature state).
+    pub fn table(&self, index: usize, variant: &str) -> Option<TableSetting> {
+        let t = self.doc.get("TableSetting")?.get("Tables")?.as_array()?.get(index)?;
+        let arr = |k: &str| -> Option<Vec<u32>> { Some(t.get(format!("{k}_{variant}").as_str())?.as_array()?.iter().map(|v| v.as_u64().unwrap_or(0) as u32).collect()) };
+        Some(TableSetting {
+            selected: t.get(format!("SelectedColumns_{variant}").as_str())?.as_u64()?,
+            widths: arr("ColumnWidths")?,
+            order: arr("ColumnOrder")?,
+            sort: t.get("Sort").and_then(Value::as_u64).unwrap_or(0) as u32,
+            descending: t.get("Descending").and_then(Value::as_bool).unwrap_or(false),
+        })
+    }
+
+    /// Writes one variant of `TableSetting.Tables[index]`, keeping the other variants' keys.
+    pub fn set_table(&mut self, index: usize, variant: &str, t: &TableSetting) {
+        let ts = self.doc.entry("TableSetting").or_insert_with(|| Value::Object(Map::new()));
+        if !ts.is_object() {
+            *ts = Value::Object(Map::new());
+        }
+        let tables = ts.as_object_mut().unwrap().entry("Tables").or_insert_with(|| Value::Array(Vec::new()));
+        if !tables.is_array() {
+            *tables = Value::Array(Vec::new());
+        }
+        let arr = tables.as_array_mut().unwrap();
+        while arr.len() <= index {
+            arr.push(Value::Object(Map::new()));
+        }
+        if !arr[index].is_object() {
+            arr[index] = Value::Object(Map::new());
+        }
+        let o = arr[index].as_object_mut().unwrap();
+        o.insert(format!("SelectedColumns_{variant}"), Value::from(t.selected));
+        o.insert(format!("ColumnWidths_{variant}"), Value::Array(t.widths.iter().map(|&w| Value::from(w)).collect()));
+        o.insert(format!("ColumnOrder_{variant}"), Value::Array(t.order.iter().map(|&w| Value::from(w)).collect()));
+        o.insert("Sort".into(), Value::from(t.sort));
+        o.insert("Descending".into(), Value::from(t.descending));
     }
 
     /// Serializes without a BOM. Task Manager writes plain UTF-8 and its

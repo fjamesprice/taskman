@@ -1214,7 +1214,7 @@ fn compare_rows(a: &Row, b: &Row, cell: &str, ascending: bool) -> Ordering {
     o.then_with(|| compare_text(name_of(a), name_of(b)))
 }
 
-fn compare_text(a: &str, b: &str) -> Ordering {
+pub fn compare_text(a: &str, b: &str) -> Ordering {
     use windows::Win32::Globalization::{CompareStringEx, COMPARE_STRING_FLAGS};
     let wa: Vec<u16> = a.encode_utf16().collect();
     let wb: Vec<u16> = b.encode_utf16().collect();
