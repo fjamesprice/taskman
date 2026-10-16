@@ -108,6 +108,69 @@ pub struct DynamicInfo {
     pub power_throttled: bool,
 }
 
+/// `query_static`, plus the image path of a process this one can't open. Task Manager runs
+/// elevated and opens nearly everything; the clone usually runs unelevated, where service
+/// processes refuse even PROCESS_QUERY_LIMITED_INFORMATION. Without a path they would lose
+/// their file description and fall out of "Windows processes" (svchost.exe and the other
+/// critical paths), so the path comes from SystemProcessIdInformation, which needs no handle.
+pub fn query_static_pid(pid: u32, h: Option<&ProcHandle>) -> StaticInfo {
+    let mut s = query_static(h);
+    if s.image_path.is_empty() && pid > 4 {
+        if let Some(p) = image_path_by_pid(pid) {
+            let (d, c) = version_strings(&p);
+            s.description = d;
+            s.company = c;
+            s.image_path = p;
+        }
+    }
+    s
+}
+
+/// `NtQuerySystemInformation(SystemProcessIdInformation)`: the NT image path of any process,
+/// converted to a drive-letter path.
+pub fn image_path_by_pid(pid: u32) -> Option<String> {
+    #[repr(C)]
+    struct Info {
+        pid: usize,
+        len: u16,
+        max: u16,
+        buf: *mut u16,
+    }
+    let mut buf = vec![0u16; 1024];
+    let mut info = Info { pid: pid as usize, len: 0, max: (buf.len() * 2) as u16, buf: buf.as_mut_ptr() };
+    let st = unsafe { tm_sys::nt::NtQuerySystemInformation(0x58, &mut info as *mut _ as *mut _, std::mem::size_of::<Info>() as u32, core::ptr::null_mut()) };
+    if st < 0 || info.len == 0 {
+        return None;
+    }
+    let nt = String::from_utf16_lossy(&buf[..info.len as usize / 2]);
+    dos_path(&nt)
+}
+
+/// `\Device\HarddiskVolume3\Windows\x.exe` -> `C:\Windows\x.exe` through the drive letters'
+/// device names (QueryDosDeviceW), cached for the process lifetime.
+fn dos_path(nt: &str) -> Option<String> {
+    use std::sync::OnceLock;
+    static DEVICES: OnceLock<Vec<(String, String)>> = OnceLock::new();
+    let devices = DEVICES.get_or_init(|| {
+        let mut v = Vec::new();
+        for l in b'A'..=b'Z' {
+            let drive = format!("{}:", l as char);
+            let mut target = vec![0u16; 512];
+            let n = unsafe { windows::Win32::Storage::FileSystem::QueryDosDeviceW(PCWSTR(wide(&drive).as_ptr()), Some(&mut target)) };
+            if n > 0 {
+                let end = target.iter().position(|&c| c == 0).unwrap_or(n as usize);
+                v.push((String::from_utf16_lossy(&target[..end]).to_lowercase(), drive));
+            }
+        }
+        v
+    });
+    let lower = nt.to_lowercase();
+    devices.iter().find_map(|(dev, drive)| {
+        let rest = lower.strip_prefix(dev.as_str())?;
+        rest.starts_with('\\').then(|| format!("{drive}{}", &nt[dev.len()..]))
+    })
+}
+
 pub fn query_static(h: Option<&ProcHandle>) -> StaticInfo {
     let mut s = StaticInfo::default();
     let Some(h) = h else { return s };

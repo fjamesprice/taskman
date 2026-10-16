@@ -151,7 +151,7 @@ fn thread_cpu_100ns() -> i64 {
 fn query_static_parallel(keys: &[(u32, i64)]) -> HashMap<(u32, i64), (Option<procinfo::ProcHandle>, StaticInfo)> {
     let one = |&(pid, ct): &(u32, i64)| {
         let handle = if pid > 4 { procinfo::open_process(pid) } else { None };
-        let info = procinfo::query_static(handle.as_ref());
+        let info = procinfo::query_static_pid(pid, handle.as_ref());
         ((pid, ct), (handle, info))
     };
     if keys.len() < 16 {
