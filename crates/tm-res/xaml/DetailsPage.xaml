@@ -12,7 +12,7 @@
   </Grid.RowDefinitions>
   <Grid Style="{StaticResource PageCommandBarFrameStyle}">
     <Grid.ColumnDefinitions>
-      <ColumnDefinition Width="Auto" />
+      <ColumnDefinition Width="{StaticResource PageCommandBarTitleColumnWidth}" />
       <ColumnDefinition Width="*" />
     </Grid.ColumnDefinitions>
     <TextBlock x:Name="DetailsPage_CommandBarTitle" Text="@{DetailsPage_TitleString/Text}" Style="{StaticResource PageCommandBarTitleStyle}" />

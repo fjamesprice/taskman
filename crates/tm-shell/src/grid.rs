@@ -77,7 +77,7 @@ struct Geometry {
     font: f32,
 }
 
-const PROCESSES_GEOMETRY: Geometry = Geometry { header_h: 50.0, row_h: 28.0, chevron_x: 20.0, icon_x: 37.0, text_x: 59.0, indent: 22.0, pad: 7.0, font: 12.0 };
+const PROCESSES_GEOMETRY: Geometry = Geometry { header_h: 50.0, row_h: 28.0, chevron_x: 20.0, icon_x: 37.0, text_x: 59.0, indent: 22.0, pad: 6.0, font: 12.0 };
 const DETAILS_GEOMETRY: Geometry = Geometry { header_h: 32.0, row_h: 24.0, chevron_x: 0.0, icon_x: 8.0, text_x: 30.0, indent: 0.0, pad: 7.0, font: 12.0 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -540,7 +540,7 @@ impl Grid {
             let f_right = gfx.format(geo.font, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING, true);
             let f_section = gfx.format(14.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, true);
             let f_total = gfx.format(16.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING, false);
-            let f_glyph = gfx.icon_format(8.0);
+            let f_glyph = gfx.icon_format(10.0);
             let f_leaf = gfx.icon_format(14.0);
 
             // Column x positions in content space.
@@ -561,6 +561,8 @@ impl Grid {
                 let r = &rows[i];
                 let y = top + i as f32 * geo.row_h - sy;
                 let row_rect = rect(0.0, y, w, y + geo.row_h);
+                // Text sits 1 px above the row centre (observed).
+                let (ty, tb) = (y - 1.0, y + geo.row_h - 1.0);
                 // Heat cells first, then the hover/selection overlay over the whole row.
                 for (ci, _) in columns.iter().enumerate() {
                     let v = r.heat[ci];
@@ -607,7 +609,7 @@ impl Grid {
                         }
                         set(pal.text);
                         utf16(s, &mut text);
-                        dc.DrawText(&text, &f_left, &rect(l + geo.text_x + indent, y, rr - geo.pad, y + geo.row_h), &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+                        dc.DrawText(&text, &f_left, &rect(l + geo.text_x + indent, ty, rr - geo.pad, tb), &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
                         continue;
                     }
                     if ci == 0 && kind == GridKind::Details {
@@ -620,7 +622,7 @@ impl Grid {
                         }
                         set(pal.text);
                         utf16(s, &mut text);
-                        dc.DrawText(&text, &f_left, &rect(l + geo.text_x, y, rr - geo.pad, y + geo.row_h), &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+                        dc.DrawText(&text, &f_left, &rect(l + geo.text_x, ty, rr - geo.pad, tb), &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
                         continue;
                     }
                     if s.is_empty() && !(col.id == "Status" && r.efficiency) {
@@ -631,7 +633,7 @@ impl Grid {
                     set(if lvl >= 4 { pal.heat_text_strong } else if secondary { pal.text_secondary } else { pal.text });
                     utf16(s, &mut text);
                     let f = if col.right { &f_right } else { &f_left };
-                    dc.DrawText(&text, f, &rect(l + geo.pad, y, rr - geo.pad, y + geo.row_h), &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+                    dc.DrawText(&text, f, &rect(l + geo.pad + 1.0, ty, rr - geo.pad, tb), &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
                     if col.id == "Status" && r.efficiency {
                         // The green leaf at the right edge of the Status cell (observed).
                         set(Rgba::hex(if pal.mode == crate::theme::Mode::Light { 0x0F7B0F } else { 0x6CCB5F }));
@@ -658,17 +660,17 @@ impl Grid {
                     continue;
                 }
                 let two_line = kind == GridKind::Processes && col.heat;
-                let label_rect = if kind == GridKind::Processes { rect(l, geo.header_h - 24.0, rr, geo.header_h - 4.0) } else { rect(l, 0.0, rr, geo.header_h) };
+                let label_rect = if kind == GridKind::Processes { rect(l, geo.header_h - 23.0, rr, geo.header_h - 3.0) } else { rect(l, 0.0, rr, geo.header_h) };
                 set(pal.text_secondary);
                 utf16(&col.header, &mut text);
-                let lpad = if ci == 0 && kind == GridKind::Processes { 17.0 } else { geo.pad };
+                let lpad = if ci == 0 && kind == GridKind::Processes { 16.0 } else { geo.pad + 1.0 };
                 let f = if col.right { &f_right } else { &f_left };
                 dc.DrawText(&text, f, &rect(label_rect.left + lpad, label_rect.top, label_rect.right - geo.pad, label_rect.bottom), &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
                 if two_line {
                     if let Some(t) = totals.get(col.id) {
                         set(pal.text);
                         utf16(t, &mut text);
-                        dc.DrawText(&text, &f_total, &rect(l + geo.pad, 6.0, rr - geo.pad, 28.0), &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+                        dc.DrawText(&text, &f_total, &rect(l + geo.pad, 5.0, rr - geo.pad, 27.0), &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
                     }
                 }
             }

@@ -14,7 +14,7 @@
   </Grid.RowDefinitions>
   <Grid Style="{StaticResource PageCommandBarFrameStyle}">
     <Grid.ColumnDefinitions>
-      <ColumnDefinition Width="Auto" />
+      <ColumnDefinition Width="{StaticResource PageCommandBarTitleColumnWidth}" />
       <ColumnDefinition Width="*" />
     </Grid.ColumnDefinitions>
     <TextBlock x:Name="ProcessesPage_CommandBarTitle" Text="@{ProcessesPage_TitleString/Text}" Style="{StaticResource PageCommandBarTitleStyle}" />

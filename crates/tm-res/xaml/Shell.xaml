@@ -17,27 +17,27 @@
   <!-- Title bar. Everything here except the filter box is a drag region (see window.rs). -->
   <Grid x:Name="TitleBar" Background="Transparent">
     <Grid.ColumnDefinitions>
-      <ColumnDefinition x:Name="FilterControl_LeftPadding" Width="57" />
+      <ColumnDefinition x:Name="FilterControl_LeftPadding" Width="56" />
       <ColumnDefinition x:Name="FilterControl_TitleColumn" Width="Auto" />
       <ColumnDefinition x:Name="FilterControl_MiddleColumn" Width="0" />
       <ColumnDefinition x:Name="FilterControl_BoxColumn" Width="Auto" />
       <ColumnDefinition x:Name="FilterControl_RightColumn" Width="*" />
     </Grid.ColumnDefinitions>
-    <Border x:Name="AppIconHost" Width="16" Height="16" Margin="19,16,0,0"
+    <Border x:Name="AppIconHost" Width="16" Height="16" Margin="18,16,0,0"
             HorizontalAlignment="Left" VerticalAlignment="Top" />
     <TextBlock x:Name="FilterControl_AppTitleTextBlock" Grid.Column="1"
                Text="@{TaskManager_Filter_AppTitleTextBlock/Text}"
                Style="{StaticResource FilterControl_AppTitleNameStyle}" />
     <TextBox x:Name="FilterControl_AutoSuggestBox" Grid.Column="3"
              Width="290" Height="32" VerticalAlignment="Center"
-             Padding="39,5,6,6"
+             Padding="45,5,13,6"
              PlaceholderText="@{TaskManager_Filter_AutoSuggestBox/PlaceholderText}"
              AutomationProperties.Name="@{TaskManager_Filter_AutoSuggestBox/[using:Windows.UI.Xaml.Automation]AutomationProperties/Name}"
              ToolTipService.ToolTip="@{TaskManager_Filter_AutoSuggestBox/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip}"
              IsSpellCheckEnabled="False" />
     <FontIcon x:Name="FilterControl_SearchGlyph" Grid.Column="3" Glyph="&#xE721;"
-              FontFamily="Segoe Fluent Icons" FontSize="14"
-              HorizontalAlignment="Left" VerticalAlignment="Center" Margin="15,0,0,0"
+              FontFamily="Segoe Fluent Icons" FontSize="13"
+              HorizontalAlignment="Left" VerticalAlignment="Center" Margin="14,0,0,1"
               Foreground="{ThemeResource TextFillColorSecondaryBrush}" IsHitTestVisible="False" />
     <!-- Caption buttons. Input reaches the frame (HTMINBUTTON/HTMAXBUTTON/HTCLOSE, so snap
          layouts work); window.rs drives the hover and pressed backgrounds. -->
