@@ -91,7 +91,10 @@ pub fn item_type(snap: Option<&tm_data::snapshot::Snapshot>, kind: tm_model::vie
                     Some(2) => BROKER,
                     _ => 0,
                 };
-                if kind == RowKind::Process && p.info.ui_context.is_none_or(|c| c == 0) && !p.synthetic && p.pid > 4 {
+                // observed (UIA ids, elevated): only processes of the interactive session carry
+                // it; session-0 services and service hosts don't
+                let session = snap.map(|s| s.processes.iter().find(|q| q.pid == std::process::id()).map(|q| q.session_id).unwrap_or(1)).unwrap_or(1);
+                if kind == RowKind::Process && p.info.ui_context == Some(0) && !p.synthetic && p.pid > 4 && p.session_id == session {
                     f |= DESKTOP;
                 }
                 if p.name.eq_ignore_ascii_case("explorer.exe") {
