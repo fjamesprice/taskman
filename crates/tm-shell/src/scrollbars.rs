@@ -3,7 +3,9 @@
 //! `Explorer`). On Windows 11 they rest as a 17 px track with a 2 px thumb line and widen on
 //! hover (observed in the real app: #171717 track, #959595 thumb, always shown when the list
 //! overflows). The XAML ScrollViewer under the list keeps doing the wheel, touch and keyboard
-//! scrolling with its own bars hidden; the two are kept in step here.
+//! scrolling with its own bars hidden; the two are kept in step here. Each bar sits in its own
+//! `CtrlNotifySink` under the list's `DirectUIHWND`, as DirectUI hosts them (`duihost`); the
+//! sink passes the bar's scroll messages on to the top-level window.
 
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, RECT};
@@ -14,7 +16,11 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 pub struct ScrollBars {
     pub vbar: HWND,
     pub hbar: HWND,
+    /// Their `CtrlNotifySink` parents, which are moved, shown and hidden.
+    sinks: (HWND, HWND),
     shown: (bool, bool),
+    /// The shown bars' rectangles in parent client pixels.
+    rects: Vec<RECT>,
 }
 
 /// Scroll position after a WM_VSCROLL / WM_HSCROLL code.
@@ -33,29 +39,16 @@ pub fn target(code: u32, pos: f32, line: f32, page: f32, max: f32, track: i32) -
 }
 
 impl ScrollBars {
+    /// `parent` is the list's `DirectUIHWND`, inside the layered host.
     pub fn new(parent: HWND, dark: bool) -> Self {
-        // Layered (alpha 255) so each bar has its own surface: a plain child draws into the
-        // main window's redirection bitmap, which the XAML island's content covers.
+        // observed: CtrlNotifySink style 0x46000000 (hidden until shown), the bar 0x5000000x
         let make = |style: i32| unsafe {
-            let h = CreateWindowExW(
-                WS_EX_LAYERED,
-                w!("SCROLLBAR"),
-                None,
-                WS_CHILD | WINDOW_STYLE(style as u32),
-                0,
-                0,
-                0,
-                0,
-                Some(parent),
-                None,
-                None,
-                None,
-            )
-            .unwrap_or_default();
-            let _ = SetLayeredWindowAttributes(h, windows::Win32::Foundation::COLORREF(0), 255, LWA_ALPHA);
-            h
+            let h = CreateWindowExW(WINDOW_EX_STYLE(0), w!("SCROLLBAR"), None, WS_CHILD | WINDOW_STYLE(style as u32), 0, 0, 0, 0, Some(parent), None, None, None).unwrap_or_default();
+            (h, h)
         };
-        let s = ScrollBars { vbar: make(SBS_VERT), hbar: make(SBS_HORZ), shown: (false, false) };
+        let (vs, vbar) = make(SBS_VERT);
+        let (hs, hbar) = make(SBS_HORZ);
+        let s = ScrollBars { vbar, hbar, sinks: (vs, hs), shown: (false, false), rects: Vec::new() };
         s.set_theme(dark);
         s
     }
@@ -87,28 +80,42 @@ impl ScrollBars {
     /// Places and shows the bars. `area` is the list area below the header in parent client
     /// pixels; `v`/`h` say which bars the content needs. Positions are in pixels.
     pub fn layout(&mut self, area: RECT, v: Option<(i32, i32, i32)>, h: Option<(i32, i32, i32)>, visible: bool) {
-        let t = Self::thickness(unsafe { GetParent(self.vbar).unwrap_or_default() });
+        let t = Self::thickness(self.vbar);
         let show_v = visible && v.is_some();
         let show_h = visible && h.is_some();
+        self.rects.clear();
         unsafe {
             if let Some((pos, page, max)) = v {
                 let bottom = area.bottom - if show_h { t } else { 0 };
-                let _ = SetWindowPos(self.vbar, Some(HWND_TOP), area.right - t, area.top, t, (bottom - area.top).max(0), SWP_NOACTIVATE);
+                let r = RECT { left: area.right - t, top: area.top, right: area.right, bottom: bottom.max(area.top) };
+                let _ = SetWindowPos(self.sinks.0, Some(HWND_TOP), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE);
                 set_info(self.vbar, pos, page, max);
+                if show_v {
+                    self.rects.push(r);
+                }
             }
             if let Some((pos, page, max)) = h {
                 let right = area.right - if show_v { t } else { 0 };
-                let _ = SetWindowPos(self.hbar, Some(HWND_TOP), area.left, area.bottom - t, (right - area.left).max(0), t, SWP_NOACTIVATE);
+                let r = RECT { left: area.left, top: area.bottom - t, right: right.max(area.left), bottom: area.bottom };
+                let _ = SetWindowPos(self.sinks.1, Some(HWND_TOP), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE);
                 set_info(self.hbar, pos, page, max);
+                if show_h {
+                    self.rects.push(r);
+                }
             }
             if self.shown.0 != show_v {
-                let _ = ShowWindow(self.vbar, if show_v { SW_SHOWNOACTIVATE } else { SW_HIDE });
+                let _ = ShowWindow(self.sinks.0, if show_v { SW_SHOWNOACTIVATE } else { SW_HIDE });
             }
             if self.shown.1 != show_h {
-                let _ = ShowWindow(self.hbar, if show_h { SW_SHOWNOACTIVATE } else { SW_HIDE });
+                let _ = ShowWindow(self.sinks.1, if show_h { SW_SHOWNOACTIVATE } else { SW_HIDE });
             }
         }
         self.shown = (show_v, show_h);
+    }
+
+    /// The shown bars' rectangles in parent client pixels (vertical first).
+    pub fn rects(&self) -> &[RECT] {
+        &self.rects
     }
 
     pub fn shown(&self) -> (bool, bool) {
@@ -117,10 +124,11 @@ impl ScrollBars {
 
     pub fn hide(&mut self) {
         unsafe {
-            let _ = ShowWindow(self.vbar, SW_HIDE);
-            let _ = ShowWindow(self.hbar, SW_HIDE);
+            let _ = ShowWindow(self.sinks.0, SW_HIDE);
+            let _ = ShowWindow(self.sinks.1, SW_HIDE);
         }
         self.shown = (false, false);
+        self.rects.clear();
     }
 }
 
@@ -142,8 +150,8 @@ fn set_info(h: HWND, pos: i32, page: i32, max: i32) {
 impl Drop for ScrollBars {
     fn drop(&mut self) {
         unsafe {
-            let _ = DestroyWindow(self.vbar);
-            let _ = DestroyWindow(self.hbar);
+            let _ = DestroyWindow(self.sinks.0);
+            let _ = DestroyWindow(self.sinks.1);
         }
     }
 }

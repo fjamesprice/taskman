@@ -71,6 +71,58 @@ fn resolve(value: &str, full_name: &str, package_name: &str) -> Option<String> {
     }
 }
 
+/// The name Task Manager gives an immersive app, from the Start menu's app cache: the
+/// original's `ImmersiveIdentityResolver::GetPropertyStore` 0x1400d4190 creates
+/// `CLSID_StartMenuCacheAndAppResolver` ({660b90c8-73a9-4b58-8cae-355b7f55341b}) as
+/// `IStartMenuAppItems` ({02c5ccf3-805f-4654-a7b7-340a74335365}), asks it for the AUMID's
+/// property store (`TmGetImmersivePropertyStoreForAppUserModelID` 0x14009d828: vtable slot 4,
+/// flags 0) and reads `PKEY_Tile_LongDisplayName`, then `PKEY_ItemNameDisplay`
+/// (`GetFriendlyNameFromImmersivePropertyStore` 0x140025590). Unlike `shell:AppsFolder` the
+/// cache also knows apps hidden from the app list (NarratorQuickStart is "Narrator" there).
+/// Needs COM on the calling thread.
+pub fn start_menu_app_name(aumid: &str) -> Option<String> {
+    use windows::core::{Interface, GUID, HRESULT};
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_HANDLER, CLSCTX_INPROC_SERVER};
+    use windows::Win32::Foundation::PROPERTYKEY;
+    use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
+    if aumid.is_empty() {
+        return None;
+    }
+    let key = format!("startmenu:{aumid}");
+    if let Some(v) = CACHE.lock().unwrap().get_or_insert_with(HashMap::new).get(&key) {
+        return if v.is_empty() { None } else { Some(v.clone()) };
+    }
+    const CLSID: GUID = GUID::from_u128(0x660b90c8_73a9_4b58_8cae_355b7f55341b);
+    const IID_APP_ITEMS: GUID = GUID::from_u128(0x02c5ccf3_805f_4654_a7b7_340a74335365);
+    const LONG_DISPLAY_NAME: PROPERTYKEY = PROPERTYKEY { fmtid: GUID::from_u128(0x86d40b4d_9069_443c_819a_2a54090dccec), pid: 11 };
+    const ITEM_NAME_DISPLAY: PROPERTYKEY = PROPERTYKEY { fmtid: GUID::from_u128(0xb725f130_47ef_101a_a5f1_02608c9eebac), pid: 10 };
+    type GetItem = unsafe extern "system" fn(*mut core::ffi::c_void, u32, PCWSTR, *const GUID, *mut *mut core::ffi::c_void) -> HRESULT;
+    let name = unsafe {
+        (|| -> Option<String> {
+            let unk: windows::core::IUnknown = CoCreateInstance(&CLSID, None, CLSCTX_INPROC_SERVER | CLSCTX_INPROC_HANDLER).ok()?;
+            let mut items = std::ptr::null_mut();
+            unk.query(&IID_APP_ITEMS, &mut items).ok().ok()?;
+            let items = windows::core::IUnknown::from_raw(items);
+            let vtbl = *(items.as_raw() as *const *const usize);
+            let get: GetItem = std::mem::transmute(*vtbl.add(4));
+            let w = wide(aumid);
+            let mut store = std::ptr::null_mut();
+            get(items.as_raw(), 0, PCWSTR(w.as_ptr()), &IPropertyStore::IID, &mut store).ok().ok()?;
+            let store = IPropertyStore::from_raw(store);
+            let read = |k: &PROPERTYKEY| -> Option<String> {
+                let v = store.GetValue(k).ok()?;
+                let s = windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc(&v).ok()?;
+                let r = s.to_string().ok();
+                windows::Win32::System::Com::CoTaskMemFree(Some(s.0 as *const _));
+                r.filter(|t| !t.is_empty())
+            };
+            read(&LONG_DISPLAY_NAME).or_else(|| read(&ITEM_NAME_DISPLAY))
+        })()
+    };
+    CACHE.lock().unwrap().get_or_insert_with(HashMap::new).insert(key, name.clone().unwrap_or_default());
+    name
+}
+
 /// Display name of `shell:AppsFolder\<AUMID>` (what the state repository shows for the
 /// app; observed to match Task Manager's names for immersive processes and package groups,
 /// e.g. "Windows Shell Experience Host" where the manifest says "Windows Shell Experience").
@@ -213,4 +265,20 @@ pub fn app_display_name(aumid: &str, full_name: &str) -> Option<String> {
     })();
     CACHE.lock().unwrap().get_or_insert_with(HashMap::new).insert(aumid.to_string(), name.clone().unwrap_or_default());
     name
+}
+
+#[cfg(test)]
+mod tests {
+    /// Prints each source's name for the AUMIDs in `AUMIDS` (semicolon-separated), for checking
+    /// names against Task Manager: `AUMIDS=... cargo test -p tm-data print_app_names -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn print_app_names() {
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
+        }
+        for a in std::env::var("AUMIDS").unwrap_or_default().split(';').filter(|a| !a.is_empty()) {
+            println!("{a}: start menu {:?}, AppsFolder {:?}", super::start_menu_app_name(a), super::shell_app_name(a));
+        }
+    }
 }

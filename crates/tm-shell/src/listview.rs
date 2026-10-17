@@ -4,11 +4,18 @@
 //! the list themed `DarkMode_Explorer`/`Explorer` and its header `DarkMode_ItemsView`/
 //! `ItemsView`, sort arrows on the header, process icons in an image list.
 //!
-//! The list lives in a layered host window (the original's `DataGridNativeHWNDHost`) placed
-//! over the page's GridHost element: a plain child window would draw into the main window's
-//! redirection bitmap, which the XAML island covers. Display strings sit in a buffer shared
-//! with the host's window procedure, so LVN_GETDISPINFO (sent while painting) never needs the
-//! shell's state; other notifications are handed to the shell through `notify`.
+//! The list lives in the original's window chain (`duihost`; observed with hwnd-tree.ps1):
+//! a layered `NativeHWNDHost` "TaskManagerMain" placed over the page's GridHost element (a
+//! plain child window would draw into the main window's redirection bitmap, which the XAML
+//! island covers), and a `DirectUIHWND` that serves the page's automation tree
+//! (`uia::details_*`), paints the list's 1 px inset and is the list's parent. The original has
+//! a `CtrlNotifySink` between the DirectUIHWND and the list; UI Automation asks a window's
+//! direct parent for the provider that turns it into the DataGrid element, so here the list
+//! sits right in the DirectUIHWND (with a sink, focus events came from a second, bare "Process
+//! details list" element and Narrator read every row two or three times). Display strings sit
+//! in a buffer shared with that window's procedure, so LVN_GETDISPINFO (sent while painting)
+//! never needs the shell's state; other notifications are handed to the shell through
+//! `notify`.
 
 use crate::data::UiData;
 use crate::gfx::IconCache;
@@ -27,6 +34,9 @@ use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const SEL_FOC: LIST_VIEW_ITEM_STATE_FLAGS = LIST_VIEW_ITEM_STATE_FLAGS(LVIS_SELECTED.0 | LVIS_FOCUSED.0);
+
+/// Posted to the main window when the list gains (WPARAM 1) or loses (0) the keyboard focus.
+pub const WM_APP_LIST_FOCUS: u32 = WM_APP + 9;
 
 /// The `TableSetting` layout variant this machine uses (NPU columns present).
 pub const VARIANT: &str = "IsolationWithNpu";
@@ -53,6 +63,7 @@ struct Shared {
 
 pub struct DetailsList {
     host: HWND,
+    dui: HWND,
     lv: HWND,
     header: HWND,
     xaml_host: FrameworkElement,
@@ -79,10 +90,6 @@ struct RowRef {
     path: String,
 }
 
-thread_local! {
-    static CLASS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
 fn wstr(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
@@ -90,25 +97,23 @@ fn wstr(s: &str) -> Vec<u16> {
 impl DetailsList {
     pub fn new(main: HWND, xaml_host: FrameworkElement, dark: bool, saved: Option<TableSetting>, notify: impl Fn(ListEvent) + 'static) -> windows::core::Result<Self> {
         unsafe {
+            use crate::duihost;
             let hinst = windows::Win32::System::LibraryLoader::GetModuleHandleW(None)?;
-            if !CLASS.with(|c| c.get()) {
-                let wc = WNDCLASSEXW {
-                    cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-                    lpfnWndProc: Some(host_proc),
-                    hInstance: hinst.into(),
-                    lpszClassName: w!("TaskmanListHost"),
-                    hCursor: LoadCursorW(None, IDC_ARROW)?,
-                    ..Default::default()
-                };
-                RegisterClassExW(&wc);
-                CLASS.with(|c| c.set(true));
-            }
             let shared = Rc::new(RefCell::new(Shared { texts: Vec::new(), images: Vec::new(), updating: false, notify: Box::new(notify) }));
-            let host = CreateWindowExW(WS_EX_LAYERED, w!("TaskmanListHost"), PCWSTR::null(), WS_CHILD | WS_CLIPCHILDREN, 0, 0, 0, 0, Some(main), None, Some(hinst.into()), None)?;
+            // observed: NativeHWNDHost 0x52000000 / WS_EX_LAYERED, DirectUIHWND 0x56000000; the
+            // host's accessible name is "Task Manager"
+            let host = duihost::create(duihost::NATIVE_HWND_HOST, WS_EX_LAYERED, WS_CHILD | WS_CLIPCHILDREN, w!("TaskManagerMain"), main, duihost::host_proc)?;
             let _ = SetLayeredWindowAttributes(host, COLORREF(0), 255, LWA_ALPHA);
-            SetWindowLongPtrW(host, GWLP_USERDATA, Rc::as_ptr(&shared) as isize);
-            let style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE((LVS_REPORT | LVS_OWNERDATA | LVS_SHOWSELALWAYS) as u32);
-            let lv = CreateWindowExW(WINDOW_EX_STYLE(0), w!("SysListView32"), PCWSTR::null(), style, 0, 0, 0, 0, Some(host), Some(HMENU(1 as _)), Some(hinst.into()), None)?;
+            duihost::set_acc_name(host, tm_res::mui(32420));
+            let dui = duihost::create(duihost::DIRECT_UI_HWND, WINDOW_EX_STYLE(0), WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN, PCWSTR::null(), host, dui_proc)?;
+            SetWindowLongPtrW(dui, GWLP_USERDATA, Rc::as_ptr(&shared) as isize);
+            // observed: style 0x5020004D, i.e. single selection and shared image lists (the
+            // clone's list is owner-data on top)
+            let style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE((LVS_REPORT | LVS_OWNERDATA | LVS_SHOWSELALWAYS | LVS_SINGLESEL | LVS_SHAREIMAGELISTS) as u32);
+            let lv = CreateWindowExW(WINDOW_EX_STYLE(0), w!("SysListView32"), PCWSTR::null(), style, 0, 0, 0, 0, Some(dui), Some(HMENU(1 as _)), Some(hinst.into()), None)?;
+            // UIFILE: list WdcListView, atom(cpuList) resstr(34225): the list's accessible name
+            duihost::set_acc_name(lv, tm_res::mui(34225));
+            crate::uia::details_attach(dui, lv);
             // WdcListView::Setup: LVS_EX_HEADERDRAGDROP | FULLROWSELECT | LABELTIP | DOUBLEBUFFER.
             let ex = (LVS_EX_HEADERDRAGDROP | LVS_EX_FULLROWSELECT | LVS_EX_LABELTIP | LVS_EX_DOUBLEBUFFER) as usize;
             SendMessageW(lv, LVM_SETEXTENDEDLISTVIEWSTYLE, Some(WPARAM(ex)), Some(LPARAM(ex as isize)));
@@ -123,6 +128,7 @@ impl DetailsList {
             let order = saved.as_ref().filter(|t| t.order.len() == DETAILS.len()).map(|t| t.order.clone()).unwrap_or_else(|| (0..DETAILS.len() as u32).collect());
             let mut d = DetailsList {
                 host,
+                dui,
                 lv,
                 header,
                 xaml_host,
@@ -295,11 +301,13 @@ impl DetailsList {
         let (x, y) = ((o.X * s).round() as i32, (o.Y * s).round() as i32);
         let (cw, ch) = ((w * s).round() as i32, (h * s).round() as i32);
         unsafe {
+            // observed: the host starts 1 px in from GridHost's left edge (x 58 of the frame),
+            // and the list is inset 1 px at its top and bottom (UIFILE rect(0rp,1rp,0rp,1rp))
+            let m = (s.round() as i32).max(1);
+            let (x, cw) = (x + m, cw - m);
             let _ = SetWindowPos(self.host, Some(HWND_TOP), x, y, cw, ch, SWP_NOACTIVATE);
-            // observed: the original's list sits 1 px in from the content area's left and top
-            // edges (its DirectUI host's inset)
-            let m = s.round() as i32;
-            let _ = SetWindowPos(self.lv, None, m, m, cw - m, ch - m, SWP_NOZORDER | SWP_NOACTIVATE);
+            let _ = SetWindowPos(self.dui, None, 0, 0, cw, ch, SWP_NOZORDER | SWP_NOACTIVATE);
+            let _ = SetWindowPos(self.lv, None, 0, m, cw, ch - 2 * m, SWP_NOZORDER | SWP_NOACTIVATE);
             // A column whose width is still the LVCOLUMN default 0 (Description) fills the rest.
             if let Some(i) = self.shown.iter().position(|&b| self.widths[b as usize] == 0) {
                 SendMessageW(self.lv, LVM_SETCOLUMNWIDTH, Some(WPARAM(i)), Some(LPARAM(LVSCW_AUTOSIZE_USEHEADER as isize)));
@@ -406,20 +414,22 @@ impl DetailsList {
             sh.updating = true;
         }
         unsafe {
+            let next = |flag: u32| SendMessageW(self.lv, LVM_GETNEXTITEM, Some(WPARAM(usize::MAX)), Some(LPARAM(flag as isize))).0 as i32;
+            let (old_sel, old_foc) = (next(LVNI_SELECTED), next(LVNI_FOCUSED));
             SendMessageW(self.lv, LVM_SETITEMCOUNT, Some(WPARAM(self.rows.len())), Some(LPARAM((LVSICF_NOINVALIDATEALL | LVSICF_NOSCROLL) as isize)));
-            let clear = LVITEMW { stateMask: SEL_FOC, state: LIST_VIEW_ITEM_STATE_FLAGS(0), ..Default::default() };
-            SendMessageW(self.lv, LVM_SETITEMSTATE, Some(WPARAM(usize::MAX)), Some(LPARAM(&clear as *const _ as isize)));
-            for (i, r) in self.rows.iter().enumerate() {
-                let mut st = LIST_VIEW_ITEM_STATE_FLAGS(0);
-                if sel.contains(&r.pid) {
-                    st.0 |= LVIS_SELECTED.0;
-                }
-                if focus_pid == Some(r.pid) {
-                    st.0 |= LVIS_FOCUSED.0;
-                }
-                if st.0 != 0 {
-                    let it = LVITEMW { stateMask: SEL_FOC, state: st, ..Default::default() };
-                    SendMessageW(self.lv, LVM_SETITEMSTATE, Some(WPARAM(i)), Some(LPARAM(&it as *const _ as isize)));
+            // The states change only when the selected or focused process moved: every state
+            // change raises selection and focus events, and Narrator read the row again on each
+            // refresh while the clone re-applied them every time.
+            let new_sel = self.rows.iter().position(|r| sel.contains(&r.pid)).map_or(-1, |i| i as i32);
+            let new_foc = focus_pid.and_then(|p| self.rows.iter().position(|r| r.pid == p)).map_or(-1, |i| i as i32);
+            if (old_sel, old_foc) != (new_sel, new_foc) || next(LVNI_SELECTED) != new_sel || next(LVNI_FOCUSED) != new_foc {
+                let clear = LVITEMW { stateMask: SEL_FOC, state: LIST_VIEW_ITEM_STATE_FLAGS(0), ..Default::default() };
+                SendMessageW(self.lv, LVM_SETITEMSTATE, Some(WPARAM(usize::MAX)), Some(LPARAM(&clear as *const _ as isize)));
+                for (i, flag) in [(new_sel, LVIS_SELECTED.0), (new_foc, LVIS_FOCUSED.0)] {
+                    if i >= 0 {
+                        let it = LVITEMW { stateMask: LIST_VIEW_ITEM_STATE_FLAGS(flag), state: LIST_VIEW_ITEM_STATE_FLAGS(flag), ..Default::default() };
+                        SendMessageW(self.lv, LVM_SETITEMSTATE, Some(WPARAM(i as usize)), Some(LPARAM(&it as *const _ as isize)));
+                    }
                 }
             }
             let _ = InvalidateRect(Some(self.lv), None, false);
@@ -573,7 +583,8 @@ impl DetailsList {
 impl Drop for DetailsList {
     fn drop(&mut self) {
         unsafe {
-            SetWindowLongPtrW(self.host, GWLP_USERDATA, 0);
+            SetWindowLongPtrW(self.dui, GWLP_USERDATA, 0);
+            crate::uia::details_detach(self.dui);
             let _ = DestroyWindow(self.host);
             if !self.himl.is_invalid() {
                 let _ = ImageList_Destroy(Some(self.himl));
@@ -623,14 +634,16 @@ fn add_icon(himl: HIMAGELIST, pbgra: &[u8], px: u32, cell: u32) -> Option<i32> {
     }
 }
 
-unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+/// The `DirectUIHWND`: serves the automation tree, paints the 1 px the list is inset by and
+/// takes the list's notifications.
+unsafe extern "system" fn dui_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let shared = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const RefCell<Shared>;
     match msg {
-        // The 1 px the list is inset by shows the list's own background (observed: #191919 in
-        // dark, white in light), not black.
+        // The inset shows the list's own background (observed: #191919 in dark, white in
+        // light), not black.
         WM_ERASEBKGND => unsafe {
             let hdc = HDC(wp.0 as *mut _);
-            let lv = GetWindow(hwnd, GW_CHILD).unwrap_or_default();
+            let lv = GetDlgItem(Some(hwnd), 1).unwrap_or_default();
             let bk = SendMessageW(lv, LVM_GETBKCOLOR, None, None).0 as u32;
             let br = CreateSolidBrush(COLORREF(bk));
             let mut rc = RECT::default();
@@ -639,6 +652,7 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             let _ = DeleteObject(br.into());
             LRESULT(1)
         },
+        WM_GETOBJECT => crate::uia::details_get_object(hwnd, wp, lp).unwrap_or_else(|| unsafe { DefWindowProcW(hwnd, msg, wp, lp) }),
         WM_NOTIFY if !shared.is_null() => {
             let shared = unsafe { &*shared };
             let hdr = unsafe { &*(lp.0 as *const NMHDR) };
@@ -713,13 +727,6 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             }
             LRESULT(0)
         }
-        WM_SIZE => {
-            let lv = unsafe { GetDlgItem(Some(hwnd), 1) }.unwrap_or_default();
-            unsafe {
-                let _ = SetWindowPos(lv, None, 0, 0, (lp.0 & 0xffff) as i32, ((lp.0 >> 16) & 0xffff) as i32, SWP_NOZORDER | SWP_NOACTIVATE);
-            }
-            LRESULT(0)
-        }
         _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
     }
 }
@@ -729,6 +736,12 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
 /// dark; the header theme alone would draw them grey), and after painting the focused header
 /// item gets a focus rectangle while the header has the keyboard focus.
 unsafe extern "system" fn list_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _id: usize, _data: usize) -> LRESULT {
+    // The shell remembers whether the list had the focus, to give it back on reactivation.
+    if msg == WM_SETFOCUS || msg == WM_KILLFOCUS {
+        unsafe {
+            let _ = PostMessageW(Some(GetAncestor(hwnd, GA_ROOT)), WM_APP_LIST_FOCUS, WPARAM((msg == WM_SETFOCUS) as usize), LPARAM(0));
+        }
+    }
     if msg == WM_NOTIFY {
         let nm = unsafe { &*(lp.0 as *const NMHDR) };
         let header = HWND(unsafe { SendMessageW(hwnd, LVM_GETHEADER, None, None) }.0 as *mut _);

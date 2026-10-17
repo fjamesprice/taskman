@@ -14,6 +14,7 @@
 
 mod compare;
 mod grid;
+mod inspect;
 mod listview;
 mod taskmgr;
 mod uia;
@@ -476,7 +477,8 @@ fn rerender(clone: &Value, self_pid: u32) -> Option<Value> {
             if i.package_publisher.is_empty() {
                 i.package_publisher = tm_data::appname::package_publisher(&i.package_full_name).unwrap_or_default();
             }
-            i.app_display_name = tm_data::appname::shell_app_name(&i.aumid)
+            i.app_display_name = tm_data::appname::start_menu_app_name(&i.aumid)
+                .or_else(|| tm_data::appname::shell_app_name(&i.aumid))
                 .or_else(|| tm_data::appname::app_display_name(&i.aumid, &i.package_full_name))
                 .unwrap_or_default();
             p.info = std::sync::Arc::new(i);
@@ -782,6 +784,12 @@ fn run_numbers(a: &Args, log: &mut Log, name: &str) -> Result<(), String> {
 }
 
 fn main() {
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    match raw.first().map(String::as_str) {
+        Some("uia") => return inspect::cmd_uia(&raw[1..]),
+        Some("keys") => return inspect::cmd_keys(&raw[1..]),
+        _ => {}
+    }
     let a = parse();
     if a.cmd == "help" || a.cmd == "--help" || a.cmd == "-h" {
         eprintln!("{}", include_str!("usage.txt"));

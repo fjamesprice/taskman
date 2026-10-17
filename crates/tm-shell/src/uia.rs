@@ -20,10 +20,16 @@
 //! ```
 //!
 //! DirectUI elements expose the Value pattern on everything; so do these. The provider is
-//! served by a transparent child window (`TaskmanGridAccess`) that holds the keyboard focus
-//! while the list has it, the way the original's DirectUI host window does, so UI Automation's
-//! focus lands on the selected row. The provider reads a snapshot (`Model`) the grid refreshes;
-//! actions (select, expand, sort, scroll) are queued for the UI thread.
+//! served by the original's window chain (`duihost`): a `NativeHWNDHost` named
+//! "TaskManagerMain" (accessible name "Task Manager"), and in it a `DirectUIHWND` that holds the
+//! keyboard focus while the list has it, the way the original's DirectUI host window does, so UI
+//! Automation's focus lands on the selected row. The list's scroll bars are SCROLLBAR controls
+//! in `CtrlNotifySink` windows under it, hosted by the scroll-bar elements (an HWND override)
+//! as DirectUI hosts its `CCVScrollBar`. The host is layered and its window region is the
+//! scroll bars, so the XAML-drawn list shows everywhere else. The provider reads a snapshot
+//! (`Model`) the grid refreshes; actions (select, expand, sort, scroll) are queued for the UI
+//! thread. Checked against the original with `tm-parity uia` (native UI Automation; the .NET
+//! client skips the scroll bars' and the Details list's proxies).
 
 #![allow(non_upper_case_globals)]
 
@@ -64,6 +70,8 @@ pub struct Col {
     pub label: String,
     pub name: String,
     pub total: Option<String>,
+    /// The header item's help text (the column's tooltip string, `ColumnDef::tooltip`).
+    pub help: String,
     pub x0: f32,
     pub x1: f32,
 }
@@ -72,6 +80,8 @@ pub struct Col {
 pub struct Group {
     pub id: &'static str,
     pub name: String,
+    /// The header's text with the count ("Apps (15)"), its Value.
+    pub value: String,
     pub items: Vec<usize>,
 }
 
@@ -89,6 +99,10 @@ pub struct Item {
     /// Top in content coordinates; NaN when the row isn't laid out (collapsed parent).
     pub y: f32,
     pub h: f32,
+    /// Index among the displayed rows (GridItem.Row of its cells).
+    pub row: usize,
+    /// Help text of the efficiency-mode status icon, when the row shows one.
+    pub status_icon: Option<String>,
 }
 
 #[derive(Default)]
@@ -102,8 +116,11 @@ pub struct Model {
     pub view: (f32, f32),
     pub scroll: (f32, f32),
     pub content: (f32, f32),
-    /// The vertical scroll bar's rectangle (DIPs, GridHost-relative) while it shows.
-    pub vbar: Option<(f32, f32, f32, f32)>,
+    /// The scroll bars' rectangles (screen pixels) while they show, and their windows.
+    pub vbar: Option<RECT>,
+    pub hbar: Option<RECT>,
+    pub vbar_hwnd: isize,
+    pub hbar_hwnd: isize,
     pub columns: Vec<Col>,
     pub grouped: bool,
     pub groups: Vec<Group>,
@@ -135,14 +152,19 @@ enum Node {
     Icon(String),
     Cell(String, usize),
     Clipped(String),
-    /// The common-control scroll bar (CCVScrollBar), the grid's first child while it shows.
+    /// The efficiency-mode leaf after the Status cell.
+    StatusIcon(String),
+    /// The common-control scroll bars (CCVScrollBar, CCHScrollBar), the grid's first children
+    /// while they show, hosting the SCROLLBAR windows.
     VScroll,
+    HScroll,
 }
 
 #[implement(
     IRawElementProviderSimple,
     IRawElementProviderFragment,
     IRawElementProviderFragmentRoot,
+    IRawElementProviderHwndOverride,
     ISelectionItemProvider,
     IExpandCollapseProvider,
     IInvokeProvider,
@@ -158,6 +180,9 @@ enum Node {
 struct Provider {
     node: Node,
     model: Shared,
+    /// Returned from GetOverrideProviderForHwnd for the window this element hosts: it must
+    /// not name that window as its host again.
+    is_override: bool,
 }
 
 fn queue(a: Action, hwnd: isize) {
@@ -169,7 +194,7 @@ fn queue(a: Action, hwnd: isize) {
 }
 
 fn provider(node: Node, model: &Shared) -> IRawElementProviderSimple {
-    Provider { node, model: model.clone() }.into()
+    Provider { node, model: model.clone(), is_override: false }.into()
 }
 
 fn fragment(node: Node, model: &Shared) -> IRawElementProviderFragment {
@@ -194,6 +219,9 @@ impl Model {
             Node::HeaderItem(id) => self.columns.iter().filter(|c| &c.id == id && c.total.is_some()).map(|c| Node::HeatTotal(c.id.clone())).collect(),
             Node::Grid => {
                 let mut v = if self.vbar.is_some() { vec![Node::VScroll] } else { Vec::new() };
+                if self.hbar.is_some() {
+                    v.push(Node::HScroll);
+                }
                 if self.grouped {
                     v.extend(self.groups.iter().map(|g| Node::Group(g.id)));
                 } else {
@@ -202,18 +230,24 @@ impl Model {
                 v
             }
             Node::Group(id) => self.groups.iter().find(|g| g.id == *id).map(|g| g.items.iter().map(|&i| Node::Item(self.items[i].key.clone())).collect()).unwrap_or_default(),
-            Node::Item(k) => match self.item(k) {
-                Some(it) if it.expandable => vec![Node::Details(k.clone()), Node::Clipped(k.clone())],
-                Some(_) => vec![Node::Details(k.clone())],
+            // observed: every row has its clipped pane, leaves too
+            Node::Item(k) if self.index.contains_key(k) => vec![Node::Details(k.clone()), Node::Clipped(k.clone())],
+            Node::Item(_) => vec![],
+            Node::Details(k) => match self.item(k) {
+                Some(it) => {
+                    let mut v = vec![Node::Icon(k.clone())];
+                    for (c, col) in self.columns.iter().enumerate() {
+                        v.push(Node::Cell(k.clone(), c));
+                        if col.id == "TmColAppStatus" && it.status_icon.is_some() {
+                            v.push(Node::StatusIcon(k.clone()));
+                        }
+                    }
+                    v
+                }
                 None => vec![],
             },
-            Node::Details(k) => {
-                let mut v = vec![Node::Icon(k.clone())];
-                v.extend((0..self.columns.len()).map(|c| Node::Cell(k.clone(), c)));
-                v
-            }
             Node::Clipped(k) => self.item(k).map(|it| it.children.iter().map(|&i| Node::Item(self.items[i].key.clone())).collect()).unwrap_or_default(),
-            Node::HeatTotal(_) | Node::Icon(_) | Node::Cell(..) | Node::VScroll => vec![],
+            Node::HeatTotal(_) | Node::Icon(_) | Node::Cell(..) | Node::StatusIcon(_) | Node::VScroll | Node::HScroll => vec![],
         }
     }
 
@@ -225,7 +259,7 @@ impl Model {
             Node::Header | Node::Grid => Node::Root,
             Node::HeaderItem(_) => Node::Header,
             Node::HeatTotal(id) => Node::HeaderItem(id.clone()),
-            Node::Group(_) | Node::VScroll => Node::Grid,
+            Node::Group(_) | Node::VScroll | Node::HScroll => Node::Grid,
             Node::Item(k) => {
                 let it = self.item(k)?;
                 match (it.parent, it.group) {
@@ -235,7 +269,7 @@ impl Model {
                 }
             }
             Node::Details(k) | Node::Clipped(k) => Node::Item(k.clone()),
-            Node::Icon(k) | Node::Cell(k, _) => Node::Details(k.clone()),
+            Node::Icon(k) | Node::Cell(k, _) | Node::StatusIcon(k) => Node::Details(k.clone()),
         })
     }
 
@@ -245,7 +279,9 @@ impl Model {
             Node::Cell(k, c) => self.index.contains_key(k) && *c < self.columns.len(),
             Node::HeaderItem(id) | Node::HeatTotal(id) => self.columns.iter().any(|c| &c.id == id),
             Node::Group(id) => self.grouped && self.groups.iter().any(|g| g.id == *id),
+            Node::StatusIcon(k) => self.item(k).is_some_and(|it| it.status_icon.is_some()),
             Node::VScroll => self.vbar.is_some(),
+            Node::HScroll => self.hbar.is_some(),
             _ => true,
         }
     }
@@ -269,8 +305,13 @@ impl Model {
                     (x0, 0.0, x1, self.header_h)
                 }
             }
-            Node::Grid => (0.0, top, self.view.0, top + self.view.1),
-            Node::VScroll => self.vbar?,
+            // observed: the grid element spans the scroll bars too
+            Node::Grid => (0.0, top, self.size.0, self.size.1),
+            Node::VScroll | Node::HScroll => {
+                let r = if *n == Node::VScroll { self.vbar? } else { self.hbar? };
+                let s = self.scale.max(0.1);
+                ((r.left as f32 - self.origin.0) / s, (r.top as f32 - self.origin.1) / s, (r.right as f32 - self.origin.0) / s, (r.bottom as f32 - self.origin.1) / s)
+            }
             Node::Group(id) => {
                 let g = self.groups.iter().find(|g| g.id == *id)?;
                 let first = g.items.first().and_then(|&i| row(&self.items[i].key))?;
@@ -297,6 +338,12 @@ impl Model {
                 let col = self.columns.get(*c)?;
                 (col.x0 - self.scroll.0, y, col.x1 - self.scroll.0, y + h)
             }
+            // the leaf as drawn: 22 px at the Status cell's right edge
+            Node::StatusIcon(k) => {
+                let (y, h) = row(k)?;
+                let col = self.columns.iter().find(|c| c.id == "TmColAppStatus")?;
+                (col.x1 - self.scroll.0 - 30.0, y, col.x1 - self.scroll.0 - 8.0, y + h)
+            }
         })
     }
 
@@ -310,7 +357,7 @@ impl Model {
         let Some((l, t, r, b)) = self.rect_dip(n) else { return true };
         let top = self.header_h + 1.0;
         match n {
-            Node::Host | Node::Page | Node::Root | Node::Header | Node::HeaderItem(_) | Node::HeatTotal(_) | Node::Grid => r <= 0.0 || l >= self.size.0,
+            Node::Host | Node::Page | Node::Root | Node::Header | Node::HeaderItem(_) | Node::HeatTotal(_) | Node::Grid | Node::VScroll | Node::HScroll => r <= 0.0 || l >= self.size.0,
             _ => b <= top || t >= top + self.view.1 || r <= 0.0 || l >= self.view.0,
         }
     }
@@ -331,7 +378,9 @@ impl Provider_Impl {
 
 impl IRawElementProviderSimple_Impl for Provider_Impl {
     fn ProviderOptions(&self) -> windows::core::Result<ProviderOptions> {
-        Ok(ProviderOptions_ServerSideProvider)
+        // The scroll-bar elements only override their window's own proxy (ScrollBar,
+        // RangeValue and the bar's parts come from it), whichever way they are reached.
+        Ok(if self.is_override || matches!(self.node, Node::VScroll | Node::HScroll) { ProviderOptions_ServerSideProvider | ProviderOptions_OverrideProvider } else { ProviderOptions_ServerSideProvider })
     }
 
     fn GetPatternProvider(&self, id: UIA_PATTERN_ID) -> windows::core::Result<windows::core::IUnknown> {
@@ -341,14 +390,15 @@ impl IRawElementProviderSimple_Impl for Provider_Impl {
         // cells), TableItem on cells, Selection on the list.
         let selected = matches!(&self.node, Node::Item(k) if self.with(|m| m.selected.and_then(|i| m.items.get(i)).is_some_and(|it| &it.key == k)));
         let ok = match (&self.node, id) {
-            (Node::VScroll, _) => false,
+            // the SCROLLBAR window's proxy supplies RangeValue
+            (Node::VScroll | Node::HScroll, _) => false,
             (_, UIA_ValuePatternId) => true,
             (Node::Item(_), UIA_SelectionItemPatternId | UIA_ExpandCollapsePatternId) => true,
             (Node::Item(_), UIA_GridPatternId) => selected,
             (Node::HeaderItem(_), UIA_InvokePatternId) => true,
             (Node::Grid, UIA_GridPatternId | UIA_TablePatternId | UIA_ScrollPatternId | UIA_SelectionPatternId) => true,
             (Node::Cell(..), UIA_GridItemPatternId | UIA_TableItemPatternId) => true,
-            (Node::Group(_) | Node::Item(_) | Node::Details(_) | Node::Icon(_) | Node::Cell(..) | Node::Clipped(_), UIA_ScrollItemPatternId) => true,
+            (Node::Group(_) | Node::Item(_) | Node::Details(_) | Node::Icon(_) | Node::Cell(..) | Node::Clipped(_) | Node::StatusIcon(_), UIA_ScrollItemPatternId) => true,
             _ => false,
         };
         if ok {
@@ -368,7 +418,9 @@ impl IRawElementProviderSimple_Impl for Provider_Impl {
         let n = &self.node;
         Ok(match id {
             UIA_ControlTypePropertyId => match n {
-                Node::Host | Node::Page | Node::Root | Node::Details(_) | Node::Icon(_) | Node::Clipped(_) | Node::VScroll => ct(UIA_PaneControlTypeId),
+                Node::Host | Node::Page | Node::Root | Node::Details(_) | Node::Icon(_) | Node::Clipped(_) | Node::StatusIcon(_) => ct(UIA_PaneControlTypeId),
+                // the SCROLLBAR window's proxy says ScrollBar
+                Node::VScroll | Node::HScroll => VARIANT::default(),
                 Node::Header => ct(UIA_HeaderControlTypeId),
                 Node::HeaderItem(_) => ct(UIA_HeaderItemControlTypeId),
                 Node::HeatTotal(_) => ct(UIA_EditControlTypeId),
@@ -392,7 +444,9 @@ impl IRawElementProviderSimple_Impl for Provider_Impl {
                 Node::Details(_) => s(tm_res::mui(37201)),
                 Node::Icon(_) => s("Icon"),
                 Node::Clipped(_) => s(""),
+                Node::StatusIcon(_) => s(tm_res::mui(36016)),
                 Node::VScroll => s("Vertical"),
+                Node::HScroll => s("Horizontal"),
                 Node::Cell(k, c) => {
                     if *c == 0 {
                         s(m.columns.first().map(|c| c.label.as_str()).unwrap_or(""))
@@ -414,7 +468,9 @@ impl IRawElementProviderSimple_Impl for Provider_Impl {
                 Node::Details(_) => s("TmViewRow"),
                 Node::Icon(_) => s("TmRowIcon"),
                 Node::Clipped(_) => s("clipped"),
+                Node::StatusIcon(_) => s("TmStatusIcon"),
                 Node::VScroll => s("VerticalScrollBar"),
+                Node::HScroll => s("HorizontalScrollBar"),
                 Node::Cell(_, c) => s(match (*c, m.columns.get(*c).map(|x| x.id.as_str())) {
                     (0, Some(id)) => id,
                     (_, Some("TmColAppStatus")) => "TmColAppStatusText",
@@ -432,13 +488,27 @@ impl IRawElementProviderSimple_Impl for Provider_Impl {
                 Node::Item(_) => "TmViewItemSelector",
                 Node::Cell(..) => "TmRowTextElement",
                 Node::VScroll => "CCVScrollBar",
+                Node::HScroll => "CCHScrollBar",
                 _ => "Element",
             }),
             UIA_FrameworkIdPropertyId => s("DirectUI"),
             // observed: the row's layout panes are raw-view only, so in the control view a
             // TreeItem's children are its cells and then its child items
-            UIA_IsControlElementPropertyId | UIA_IsContentElementPropertyId => VARIANT::from(!matches!(n, Node::Host | Node::Page | Node::Root | Node::Details(_) | Node::Icon(_) | Node::Clipped(_))),
-            UIA_IsKeyboardFocusablePropertyId => VARIANT::from(matches!(n, Node::Item(_) | Node::HeaderItem(_) | Node::Grid)),
+            UIA_IsControlElementPropertyId => VARIANT::from(!matches!(n, Node::Host | Node::Page | Node::Root | Node::Details(_) | Node::Icon(_) | Node::Clipped(_) | Node::StatusIcon(_))),
+            // observed: the header, its items and the scroll bars are control elements only
+            UIA_IsContentElementPropertyId => VARIANT::from(!matches!(
+                n,
+                Node::Host | Node::Page | Node::Root | Node::Details(_) | Node::Icon(_) | Node::Clipped(_) | Node::StatusIcon(_) | Node::Header | Node::HeaderItem(_) | Node::VScroll | Node::HScroll
+            )),
+            UIA_HelpTextPropertyId => match n {
+                Node::Root => s(tm_res::mui(37222)),
+                Node::Header => s(tm_res::mui(37223)),
+                Node::Details(_) => s(tm_res::mui(37201)),
+                Node::HeaderItem(id) => s(&m.columns.iter().find(|c| &c.id == id).map(|c| c.help.clone()).unwrap_or_default()),
+                Node::StatusIcon(k) => s(&m.item(k).and_then(|i| i.status_icon.clone()).unwrap_or_default()),
+                _ => VARIANT::default(),
+            },
+            UIA_IsKeyboardFocusablePropertyId => VARIANT::from(matches!(n, Node::Item(_) | Node::HeaderItem(_) | Node::Grid | Node::StatusIcon(_))),
             UIA_HasKeyboardFocusPropertyId => VARIANT::from(m.focused && matches!(n, Node::Item(k) if m.selected.and_then(|i| m.items.get(i)).is_some_and(|it| &it.key == k))),
             UIA_IsOffscreenPropertyId => VARIANT::from(m.offscreen(n)),
             UIA_IsEnabledPropertyId => VARIANT::from(true),
@@ -447,11 +517,36 @@ impl IRawElementProviderSimple_Impl for Provider_Impl {
     }
 
     fn HostRawElementProvider(&self) -> windows::core::Result<IRawElementProviderSimple> {
-        if self.node == Node::Host {
-            let h = self.with(|m| m.hwnd);
+        let h = self.with(|m| match self.node {
+            Node::Host => m.hwnd,
+            Node::VScroll if !self.is_override => m.vbar_hwnd,
+            Node::HScroll if !self.is_override => m.hbar_hwnd,
+            _ => 0,
+        });
+        if h != 0 {
             unsafe { UiaHostProviderFromHwnd(HWND(h as *mut _)) }
         } else {
             Err(windows::core::Error::empty())
+        }
+    }
+}
+
+/// The scroll bars' windows belong to their elements in the grid, not to the window chain they
+/// sit in (DirectUI's HWNDHost does the same for its hosted controls).
+impl IRawElementProviderHwndOverride_Impl for Provider_Impl {
+    fn GetOverrideProviderForHwnd(&self, hwnd: HWND) -> windows::core::Result<IRawElementProviderSimple> {
+        let node = self.with(|m| {
+            if hwnd.0 as isize == m.vbar_hwnd && m.vbar.is_some() {
+                Some(Node::VScroll)
+            } else if hwnd.0 as isize == m.hbar_hwnd && m.hbar.is_some() {
+                Some(Node::HScroll)
+            } else {
+                None
+            }
+        });
+        match node {
+            Some(node) => Ok(provider(node, &self.model)),
+            None => Err(windows::core::Error::empty()),
         }
     }
 }
@@ -620,8 +715,9 @@ impl IValueProvider_Impl for Provider_Impl {
     }
     fn Value(&self) -> windows::core::Result<BSTR> {
         Ok(BSTR::from(self.with(|m| match &self.node {
-            Node::Cell(k, c) => m.item(k).and_then(|i| i.cells.get(*c)).cloned().unwrap_or_default(),
-            Node::HeatTotal(id) => m.columns.iter().find(|c| &c.id == id).and_then(|c| c.total.clone()).unwrap_or_default(),
+            // observed: only the Name cell carries its text as the value
+            Node::Cell(k, c) if m.columns.get(*c).is_some_and(|col| col.id == "TmColFriendlyName") => m.item(k).and_then(|i| i.cells.get(*c)).cloned().unwrap_or_default(),
+            Node::Group(id) => m.groups.iter().find(|g| g.id == *id).map(|g| g.value.clone()).unwrap_or_default(),
             _ => String::new(),
         })))
     }
@@ -632,7 +728,10 @@ impl IValueProvider_Impl for Provider_Impl {
 
 impl IGridItemProvider_Impl for Provider_Impl {
     fn Row(&self) -> windows::core::Result<i32> {
-        Ok(0)
+        Ok(match &self.node {
+            Node::Cell(k, _) => self.with(|m| m.item(k).map_or(0, |i| i.row as i32)),
+            _ => 0,
+        })
     }
     fn Column(&self) -> windows::core::Result<i32> {
         Ok(match &self.node {
@@ -762,7 +861,7 @@ impl ISelectionProvider_Impl for Provider_Impl {
 impl IScrollItemProvider_Impl for Provider_Impl {
     fn ScrollIntoView(&self) -> windows::core::Result<()> {
         let key = match &self.node {
-            Node::Item(k) | Node::Details(k) | Node::Icon(k) | Node::Cell(k, _) | Node::Clipped(k) => Some(k.clone()),
+            Node::Item(k) | Node::Details(k) | Node::Icon(k) | Node::Cell(k, _) | Node::Clipped(k) | Node::StatusIcon(k) => Some(k.clone()),
             Node::Group(id) => self.with(|m| m.groups.iter().find(|g| g.id == *id).and_then(|g| g.items.first()).map(|&i| m.items[i].key.clone())),
             _ => None,
         };
@@ -796,23 +895,15 @@ impl ITableItemProvider_Impl for Provider_Impl {
 
 // ---- the access window -----------------------------------------------------------------------
 
-/// The `NativeHWNDHost` wrapper: invisible and transparent to the mouse.
-unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    match msg {
-        WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
-        _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
-    }
-}
-
-thread_local! {
-    static REGISTERED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// The transparent window that holds the list's keyboard focus and serves its provider.
+/// The `DirectUIHWND` that holds the list's keyboard focus and serves its provider, in its
+/// `NativeHWNDHost`.
 pub struct Access {
+    pub host: HWND,
     pub hwnd: HWND,
     pub model: Shared,
     root: IRawElementProviderSimple,
+    /// The host's window region (host-relative pixels), to skip unchanged updates.
+    region: std::cell::RefCell<Vec<RECT>>,
 }
 
 /// Posted to the main window for key presses in the access window (WPARAM = virtual key).
@@ -825,37 +916,43 @@ pub const WM_APP_GRID_WHEEL: u32 = WM_APP + 8;
 
 impl Access {
     pub fn new(main: HWND) -> windows::core::Result<Self> {
+        use crate::duihost;
         unsafe {
-            let hinst = windows::Win32::System::LibraryLoader::GetModuleHandleW(None)?;
-            if !REGISTERED.with(|c| c.get()) {
-                let wc = WNDCLASSEXW { cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32, lpfnWndProc: Some(access_proc), hInstance: hinst.into(), lpszClassName: w!("TaskmanGridAccess"), ..Default::default() };
-                RegisterClassExW(&wc);
-                let hc = WNDCLASSEXW { cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32, lpfnWndProc: Some(host_proc), hInstance: hinst.into(), lpszClassName: w!("NativeHWNDHost"), ..Default::default() };
-                RegisterClassExW(&hc);
-                REGISTERED.with(|c| c.set(true));
-            }
-            // Layered with alpha 0 and WS_EX_TRANSPARENT: invisible and never under the mouse,
-            // so pointer input goes on to the XAML list beneath it.
-            // The original's DirectUI content lives in a `NativeHWNDHost` window named
-            // "TaskManagerMain"; automation clients see it as the list's parent pane.
-            let host = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE, w!("NativeHWNDHost"), w!("TaskManagerMain"), WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, Some(main), None, Some(hinst.into()), None)?;
-            let _ = SetLayeredWindowAttributes(host, COLORREF(0), 0, LWA_ALPHA);
-            let hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE, w!("TaskmanGridAccess"), w!("Processes"), WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, Some(host), None, Some(hinst.into()), None)?;
-            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA);
+            // observed (hwnd-tree.ps1): NativeHWNDHost "TaskManagerMain", WS_EX_LAYERED, style
+            // 0x52000000; DirectUIHWND 0x56000000 with no text. Layered so its scroll bars get a
+            // surface of their own over the XAML island; the window region (`place`) limits it
+            // to them.
+            let host = duihost::create(duihost::NATIVE_HWND_HOST, WS_EX_LAYERED | WS_EX_NOACTIVATE, WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN, w!("TaskManagerMain"), main, duihost::host_proc)?;
+            let _ = SetLayeredWindowAttributes(host, COLORREF(0), 255, LWA_ALPHA);
+            let _ = windows::Win32::Graphics::Gdi::SetWindowRgn(host, Some(windows::Win32::Graphics::Gdi::CreateRectRgn(0, 0, 0, 0)), false);
+            duihost::set_acc_name(host, tm_res::mui(32420));
+            let hwnd = duihost::create(duihost::DIRECT_UI_HWND, WS_EX_NOACTIVATE, WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN, PCWSTR::null(), host, access_proc)?;
             let model: Shared = Arc::new(Mutex::new(Model { hwnd: hwnd.0 as isize, scale: 1.0, ..Default::default() }));
             let root = provider(Node::Host, &model);
             let raw = Box::into_raw(Box::new(root.clone()));
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
-            Ok(Access { hwnd, model, root })
+            Ok(Access { host, hwnd, model, root, region: std::cell::RefCell::new(Vec::new()) })
         }
     }
 
-    pub fn place(&self, r: RECT, visible: bool) {
+    /// Places the host over the list (main-window client pixels) and limits it to `shown`
+    /// (host-relative pixels: the scroll bars that show).
+    pub fn place(&self, r: RECT, visible: bool, shown: &[RECT]) {
         unsafe {
             let flags = SWP_NOACTIVATE | if visible { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW };
-            let host = GetParent(self.hwnd).unwrap_or_default();
-            let _ = SetWindowPos(host, Some(HWND_TOP), r.left, r.top, r.right - r.left, r.bottom - r.top, flags);
+            let _ = SetWindowPos(self.host, Some(HWND_TOP), r.left, r.top, r.right - r.left, r.bottom - r.top, flags);
             let _ = SetWindowPos(self.hwnd, Some(HWND_TOP), 0, 0, r.right - r.left, r.bottom - r.top, flags);
+            if *self.region.borrow() != shown {
+                use windows::Win32::Graphics::Gdi::{CombineRgn, CreateRectRgn, DeleteObject, RGN_OR};
+                let rgn = CreateRectRgn(0, 0, 0, 0);
+                for b in shown {
+                    let p = CreateRectRgn(b.left, b.top, b.right, b.bottom);
+                    CombineRgn(Some(rgn), Some(rgn), Some(p), RGN_OR);
+                    let _ = DeleteObject(p.into());
+                }
+                let _ = windows::Win32::Graphics::Gdi::SetWindowRgn(self.host, Some(rgn), true);
+                *self.region.borrow_mut() = shown.to_vec();
+            }
         }
     }
 
@@ -922,7 +1019,7 @@ impl Drop for Access {
         unsafe {
             let raw = SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0) as *mut IRawElementProviderSimple;
             let _ = UiaReturnRawElementProvider(self.hwnd, WPARAM(0), LPARAM(0), None::<&IRawElementProviderSimple>);
-            let _ = DestroyWindow(self.hwnd);
+            let _ = DestroyWindow(self.host);
             if !raw.is_null() {
                 drop(Box::from_raw(raw));
             }
@@ -942,6 +1039,9 @@ unsafe extern "system" fn access_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             }
             WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+            // Only the scroll bars show (the host's region); they cover their part.
+            WM_ERASEBKGND => LRESULT(1),
+            WM_VSCROLL | WM_HSCROLL | WM_CTLCOLORSCROLLBAR => SendMessageW(GetAncestor(hwnd, GA_ROOT), msg, Some(wp), Some(lp)),
             WM_KEYDOWN | WM_SYSKEYDOWN => {
                 let main = GetAncestor(hwnd, GA_ROOT);
                 let _ = PostMessageW(Some(main), WM_APP_GRID_KEY, wp, LPARAM(0));
@@ -961,6 +1061,218 @@ unsafe extern "system" fn access_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 LRESULT(0)
             }
             _ => DefWindowProcW(hwnd, msg, wp, lp),
+        }
+    }
+}
+
+// ---- Details ---------------------------------------------------------------------------------
+
+/// The Details page's automation tree, as the original's (`tm-parity uia Taskmgr --id cpuList`):
+///
+/// ```text
+/// Pane "Task Manager" NativeHWNDHost (window text "TaskManagerMain")
+///   Pane "" TmWindow (the DirectUIHWND)
+///     Pane "Tables" processestab_tables, class Page
+///       DataGrid "Process details" cpuList, class WdcListView (the SysListView32)
+///         Header, ScrollBar, ListItem... (the list's own proxy)
+/// ```
+///
+/// The DataGrid is the list's window with this provider as an override of its proxy, which
+/// keeps supplying the patterns (Selection, Scroll, Grid, MultipleView, Table) and the rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum DNode {
+    Host,
+    Page,
+    List,
+}
+
+#[implement(IRawElementProviderSimple, IRawElementProviderFragment, IRawElementProviderFragmentRoot, IRawElementProviderHwndOverride, IValueProvider)]
+struct DetailsProvider {
+    node: DNode,
+    dui: isize,
+    list: isize,
+}
+
+impl DetailsProvider_Impl {
+    fn make(&self, node: DNode) -> IRawElementProviderSimple {
+        DetailsProvider { node, dui: self.dui, list: self.list }.into()
+    }
+}
+
+impl IRawElementProviderSimple_Impl for DetailsProvider_Impl {
+    fn ProviderOptions(&self) -> windows::core::Result<ProviderOptions> {
+        Ok(if self.node == DNode::List { ProviderOptions_ServerSideProvider | ProviderOptions_OverrideProvider } else { ProviderOptions_ServerSideProvider })
+    }
+
+    fn GetPatternProvider(&self, id: UIA_PATTERN_ID) -> windows::core::Result<windows::core::IUnknown> {
+        if self.node != DNode::List && id == UIA_ValuePatternId {
+            let me: IRawElementProviderSimple = self.to_interface();
+            return me.cast();
+        }
+        Err(windows::core::Error::empty())
+    }
+
+    fn GetPropertyValue(&self, id: UIA_PROPERTY_ID) -> windows::core::Result<VARIANT> {
+        let s = |t: &str| VARIANT::from(BSTR::from(t));
+        let n = self.node;
+        Ok(match id {
+            UIA_ControlTypePropertyId => VARIANT::from(if n == DNode::List { UIA_DataGridControlTypeId.0 } else { UIA_PaneControlTypeId.0 }),
+            UIA_NamePropertyId => s(match n {
+                DNode::Host => "",
+                DNode::Page => "Tables",
+                // UIFILE: atom(cpuList) resstr(34225)
+                DNode::List => tm_res::mui(34225),
+            }),
+            UIA_AutomationIdPropertyId => s(match n {
+                DNode::Host => "",
+                DNode::Page => "processestab_tables",
+                DNode::List => "cpuList",
+            }),
+            UIA_ClassNamePropertyId => s(match n {
+                DNode::Host => "TmWindow",
+                DNode::Page => "Page",
+                DNode::List => "WdcListView",
+            }),
+            UIA_FrameworkIdPropertyId => s("DirectUI"),
+            UIA_IsControlElementPropertyId | UIA_IsContentElementPropertyId if n != DNode::List => VARIANT::from(false),
+            UIA_IsKeyboardFocusablePropertyId if n != DNode::List => VARIANT::from(false),
+            UIA_IsEnabledPropertyId if n != DNode::List => VARIANT::from(true),
+            _ => VARIANT::default(),
+        })
+    }
+
+    fn HostRawElementProvider(&self) -> windows::core::Result<IRawElementProviderSimple> {
+        let h = match self.node {
+            DNode::Host => self.dui,
+            DNode::List => self.list,
+            DNode::Page => 0,
+        };
+        if h != 0 {
+            unsafe { UiaHostProviderFromHwnd(HWND(h as *mut _)) }
+        } else {
+            Err(windows::core::Error::empty())
+        }
+    }
+}
+
+impl IRawElementProviderFragment_Impl for DetailsProvider_Impl {
+    fn Navigate(&self, dir: NavigateDirection) -> windows::core::Result<IRawElementProviderFragment> {
+        let target = match (self.node, dir) {
+            (DNode::Host, NavigateDirection_FirstChild | NavigateDirection_LastChild) => Some(DNode::Page),
+            (DNode::Page, NavigateDirection_Parent) => Some(DNode::Host),
+            (DNode::Page, NavigateDirection_FirstChild | NavigateDirection_LastChild) => Some(DNode::List),
+            (DNode::List, NavigateDirection_Parent) => Some(DNode::Page),
+            _ => None,
+        };
+        match target {
+            Some(t) => self.make(t).cast(),
+            None => Err(windows::core::Error::empty()),
+        }
+    }
+
+    fn GetRuntimeId(&self) -> windows::core::Result<*mut SAFEARRAY> {
+        if self.node != DNode::Page {
+            return Ok(std::ptr::null_mut());
+        }
+        unsafe {
+            let sa = SafeArrayCreateVector(VT_I4, 0, 2);
+            let a = UiaAppendRuntimeId as i32;
+            SafeArrayPutElement(sa, &0i32, &a as *const i32 as *const _)?;
+            SafeArrayPutElement(sa, &1i32, &1i32 as *const i32 as *const _)?;
+            Ok(sa)
+        }
+    }
+
+    fn BoundingRectangle(&self) -> windows::core::Result<UiaRect> {
+        if self.node != DNode::Page {
+            return Ok(UiaRect::default());
+        }
+        let mut r = RECT::default();
+        unsafe {
+            let _ = GetWindowRect(HWND(self.dui as *mut _), &mut r);
+        }
+        Ok(UiaRect { left: r.left as f64, top: r.top as f64, width: (r.right - r.left) as f64, height: (r.bottom - r.top) as f64 })
+    }
+
+    fn GetEmbeddedFragmentRoots(&self) -> windows::core::Result<*mut SAFEARRAY> {
+        Ok(std::ptr::null_mut())
+    }
+
+    fn SetFocus(&self) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn FragmentRoot(&self) -> windows::core::Result<IRawElementProviderFragmentRoot> {
+        self.make(DNode::Host).cast()
+    }
+}
+
+impl IRawElementProviderFragmentRoot_Impl for DetailsProvider_Impl {
+    fn ElementProviderFromPoint(&self, _x: f64, _y: f64) -> windows::core::Result<IRawElementProviderFragment> {
+        self.make(DNode::Page).cast()
+    }
+
+    fn GetFocus(&self) -> windows::core::Result<IRawElementProviderFragment> {
+        Err(windows::core::Error::empty())
+    }
+}
+
+/// The list's window belongs to the DataGrid element under the page.
+impl IRawElementProviderHwndOverride_Impl for DetailsProvider_Impl {
+    fn GetOverrideProviderForHwnd(&self, hwnd: HWND) -> windows::core::Result<IRawElementProviderSimple> {
+        if hwnd.0 as isize == self.list {
+            Ok(self.make(DNode::List))
+        } else {
+            Err(windows::core::Error::empty())
+        }
+    }
+}
+
+impl IValueProvider_Impl for DetailsProvider_Impl {
+    fn SetValue(&self, _val: &PCWSTR) -> windows::core::Result<()> {
+        Err(windows::core::Error::from_hresult(HRESULT(UIA_E_INVALIDOPERATION as i32)))
+    }
+    fn Value(&self) -> windows::core::Result<BSTR> {
+        Ok(BSTR::new())
+    }
+    fn IsReadOnly(&self) -> windows::core::Result<windows::core::BOOL> {
+        Ok(true.into())
+    }
+}
+
+const DETAILS_PROP: PCWSTR = w!("TaskmanDetailsUia");
+
+/// Serves the Details tree from the `DirectUIHWND` that holds the list: call from its window
+/// procedure for WM_GETOBJECT. The provider lives in a window property.
+pub fn details_get_object(hwnd: HWND, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+    if lp.0 as i32 != UiaRootObjectId {
+        return None;
+    }
+    unsafe {
+        let raw = GetPropW(hwnd, DETAILS_PROP).0 as *const IRawElementProviderSimple;
+        if raw.is_null() {
+            return None;
+        }
+        Some(UiaReturnRawElementProvider(hwnd, wp, lp, &*raw))
+    }
+}
+
+/// Attaches the Details provider to its `DirectUIHWND` (`dui`) for the list window `list`.
+pub fn details_attach(dui: HWND, list: HWND) {
+    let p: IRawElementProviderSimple = DetailsProvider { node: DNode::Host, dui: dui.0 as isize, list: list.0 as isize }.into();
+    let raw = Box::into_raw(Box::new(p));
+    unsafe {
+        let _ = SetPropW(dui, DETAILS_PROP, Some(HANDLE(raw as *mut _)));
+    }
+}
+
+/// Releases the provider before the window goes away.
+pub fn details_detach(dui: HWND) {
+    unsafe {
+        let raw = RemovePropW(dui, DETAILS_PROP).unwrap_or_default().0 as *mut IRawElementProviderSimple;
+        let _ = UiaReturnRawElementProvider(dui, WPARAM(0), LPARAM(0), None::<&IRawElementProviderSimple>);
+        if !raw.is_null() {
+            drop(Box::from_raw(raw));
         }
     }
 }

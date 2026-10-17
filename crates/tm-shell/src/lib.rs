@@ -6,6 +6,7 @@ pub mod log;
 pub mod listview;
 
 pub mod data;
+pub mod duihost;
 pub mod gfx;
 pub mod immersive_menu;
 pub mod grid;

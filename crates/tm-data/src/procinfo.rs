@@ -199,7 +199,8 @@ pub fn query_static(h: Option<&ProcHandle>) -> StaticInfo {
         s.aumid = aumid(h).unwrap_or_default();
         if !s.aumid.is_empty() {
             s.package_identity = package_identity(&s.aumid, &s.package_full_name);
-            s.app_display_name = crate::appname::shell_app_name(&s.aumid)
+            s.app_display_name = crate::appname::start_menu_app_name(&s.aumid)
+                .or_else(|| crate::appname::shell_app_name(&s.aumid))
                 .or_else(|| crate::appname::app_display_name(&s.aumid, &s.package_full_name))
                 .unwrap_or_default();
             s.package_display_name = crate::appname::package_display_name(&s.package_full_name).unwrap_or_default();

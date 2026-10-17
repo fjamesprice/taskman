@@ -9,5 +9,10 @@ tm-parity: compare the Task Manager clone with the real Task Manager (run elevat
       the clone (taskman.exe next to tm-parity.exe): 5 startups, then steady state maximized; no elevation needed
   tm-parity compare DIR      re-run the comparison on saved capture-*.json files (no elevation needed)
 
+  tm-parity uia <process> (--class C | --id I | --name N) [--depth D] [--max M] [--control] [--up K]
+      ancestry and subtree of an automation element with every common property (native UIA)
+  tm-parity keys <process> right,right,tab,shift+tab,... [--wait MS]
+      presses keys in the window and prints the UIA focus events and the focused element after each
+
 The real settings.json is backed up into the output folder and restored when the run ends.
 Every running Task Manager is closed first (unless --attach).

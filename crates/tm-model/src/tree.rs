@@ -263,7 +263,12 @@ impl<'a> Grouping<'a> {
             }
             members.entry(root_of(i)).or_default().push(i);
         }
-        let groups: Vec<ItemGroup> = (0..n).map(|i| self.item_group(i, tables, &win_by_pid)).collect();
+        // `WdcApplicationsMonitor::IncrementWindowAUMIDCount`: the explicit AUMIDs of the windows
+        // in Task Manager's window list (frames included).
+        let by_hwnd: HashMap<usize, &WindowInfo> = self.windows.iter().map(|w| (w.hwnd, w)).collect();
+        let window_aumids: std::collections::HashSet<&str> =
+            self.windows.iter().filter(|w| !w.aumid.is_empty() && matches!(w.band, 0 | 1 | 2 | 16) && include_window(w, &by_hwnd)).map(|w| w.aumid.as_str()).collect();
+        let groups: Vec<ItemGroup> = (0..n).map(|i| self.item_group(i, tables, &win_by_pid, &window_aumids)).collect();
         let mut tree = Tree::default();
         for (root, mut ms) in members {
             ms.sort_by_key(|&m| (m != root, self.procs[m].create_time));
@@ -290,7 +295,7 @@ impl<'a> Grouping<'a> {
     }
 
     /// `SetProcessItemGroup` 0x1400d6f7c with the flag bits that are known.
-    fn item_group(&self, i: usize, t: &PathTables, wins: &HashMap<u32, Vec<usize>>) -> ItemGroup {
+    fn item_group(&self, i: usize, t: &PathTables, wins: &HashMap<u32, Vec<usize>>, window_aumids: &std::collections::HashSet<&str>) -> ItemGroup {
         let p = &self.procs[i];
         let has_windows = wins.get(&p.pid).is_some_and(|w| !w.is_empty());
         // Flag 0x10 comes first: Explorer's rows carry it (ids 0x200012), so Explorer is an App
@@ -313,6 +318,11 @@ impl<'a> Grouping<'a> {
             return ItemGroup::Background;
         }
         if has_windows {
+            return ItemGroup::App;
+        }
+        // observed in SetProcessItemGroup: a process whose AUMID some listed window carries is an
+        // App (NarratorQuickStart, whose only window is the ApplicationFrameHost frame)
+        if !p.info.aumid.is_empty() && window_aumids.contains(p.info.aumid.as_str()) {
             return ItemGroup::App;
         }
         ItemGroup::Background

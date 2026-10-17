@@ -30,6 +30,9 @@ pub struct WindowInfo {
     pub band: u32,
     /// Taskbar tabs of this frame (`PKEY_Taskbar_TabList`): (tab HWND, title).
     pub tabs: Vec<(usize, String)>,
+    /// The window's explicit AppUserModelID (`CallerIdentity::GetWeakWindowAppId` 0x14007b720:
+    /// the global atom in property "{9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3} 5"), or empty.
+    pub aumid: String,
 }
 
 #[link(name = "user32", kind = "raw-dylib")]
@@ -44,6 +47,19 @@ const PKEY_TASKBAR_TABLIST: windows::Win32::Foundation::PROPERTYKEY =
 
 /// Atom 0xA91B: the tab window property that names its frame (`EnumerateWindowTabs`).
 const TAB_FRAME_ATOM: u16 = 0xA91B;
+
+fn weak_app_id(h: HWND) -> String {
+    use windows::Win32::System::DataExchange::GlobalGetAtomNameW;
+    unsafe {
+        let a = GetPropW(h, windows::core::w!("{9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3} 5"));
+        if a.0.is_null() {
+            return String::new();
+        }
+        let mut buf = [0u16; 256];
+        let n = GlobalGetAtomNameW(a.0 as usize as u16, &mut buf);
+        String::from_utf16_lossy(&buf[..n as usize])
+    }
+}
 
 fn text(h: HWND) -> String {
     let mut buf = [0u16; 512];
@@ -110,6 +126,7 @@ pub fn enumerate() -> Vec<WindowInfo> {
         if GetWindowBand(h, &mut band) != 0 {
             w.band = band;
         }
+        w.aumid = weak_app_id(h);
         if w.owner == 0 {
             w.tabs = tabs(h);
         }

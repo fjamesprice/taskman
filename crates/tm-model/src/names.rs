@@ -62,11 +62,13 @@ pub fn process_name(p: &Process) -> String {
             wow_suffix(p, d.to_string())
         }
     };
-    // Immersive naming is skipped for isolated processes (WAI+0x4dc test in
-    // ResolveImageFriendlyName); on the reference machine that matches the AppContainer
-    // token flag exactly (SearchHost, SmartScreen, ShellExperienceHost use the desktop name).
+    // Immersive UI context: the Start menu cache's name (`ResolveImageFriendlyName_Immersive`).
+    // The isolation word that can skip this (WAI+0x4dc in ResolveImageFriendlyName) is only
+    // ever set for the old Edge's processes (`ResolveImageFriendlyName_MsEdgeSpartan`, every
+    // store to +0x4dc in the binary), so AppContainer processes take it too (observed:
+    // SearchHost "Search", NarratorQuickStart "Narrator").
     match p.info.ui_context {
-        Some(1) if !p.info.is_app_container => {
+        Some(1) => {
             let n = p.info.app_display_name.trim();
             if n.is_empty() {
                 strip_ext(&p.name).to_string()

@@ -183,6 +183,13 @@ impl Grid {
             }
         }
         let name_sorted = cols.first().is_some_and(cols::is_sorted);
+        let access = Access::new(parent)?;
+        let bars = ScrollBars::new(access.hwnd, dark);
+        {
+            let mut m = access.model.lock().unwrap();
+            m.vbar_hwnd = bars.vbar.0 as isize;
+            m.hbar_hwnd = bars.hbar.0 as isize;
+        }
         let mut g = Grid {
             defs,
             cols,
@@ -212,8 +219,8 @@ impl Grid {
             scroll_y: 0.0,
             extent: (0.0, 0.0),
             header_h: 0.0,
-            bars: ScrollBars::new(parent, dark),
-            access: Access::new(parent)?,
+            bars,
+            access,
             snap_types: HashMap::new(),
             hidden: HashMap::new(),
             visible: false,
@@ -640,12 +647,12 @@ impl Grid {
         };
         let s = sf.scale;
         let px = |d: f32| (d * s).round() as i32;
-        let area = windows::Win32::Foundation::RECT {
-            left: px(origin.X),
-            top: px(origin.Y + self.header_h + 1.0),
-            right: px(origin.X + w),
-            bottom: px(origin.Y + h),
-        };
+        // observed: the original's DirectUI host starts 1 px in from the content card's inner
+        // edge (x 58 of the frame, where the clone's GridHost is at 57); the drawn columns line
+        // up already, so only the host window and the automation rectangles move
+        let inset = px(1.0).max(1);
+        let full = windows::Win32::Foundation::RECT { left: px(origin.X) + inset, top: px(origin.Y), right: px(origin.X + w), bottom: px(origin.Y + h) };
+        let area = windows::Win32::Foundation::RECT { left: 0, top: px(origin.Y + self.header_h + 1.0) - full.top, right: full.right - full.left, bottom: full.bottom - full.top };
         let view_w = w - if v { t } else { 0.0 };
         let view_h = list_h - if hz { t } else { 0.0 };
         let content_w = self.xs().last().copied().unwrap_or(0.0);
@@ -654,9 +661,8 @@ impl Grid {
         let hi = hz.then(|| (self.scroll_x.round() as i32, view_w.max(1.0) as i32, content_w.ceil() as i32 - 1));
         let visible = self.visible;
         self.bars.layout(area, vi, hi, visible);
-        // The access window covers the list.
-        let full = windows::Win32::Foundation::RECT { left: px(origin.X), top: px(origin.Y), right: px(origin.X + w), bottom: px(origin.Y + h) };
-        self.access.place(full, visible);
+        // The host covers the list; it shows only where the bars are.
+        self.access.place(full, visible, self.bars.rects());
         let mut sc = windows::Win32::Foundation::POINT { x: full.left, y: full.top };
         unsafe {
             let parent = windows::Win32::UI::WindowsAndMessaging::GetAncestor(self.access.hwnd, windows::Win32::UI::WindowsAndMessaging::GA_ROOT);
@@ -665,12 +671,16 @@ impl Grid {
         let mut m = self.access.model.lock().unwrap();
         m.origin = (sc.x as f32, sc.y as f32);
         m.scale = s;
-        m.size = (w, h);
+        m.size = (w - inset as f32 / s, h);
         m.header_h = self.header_h;
         m.view = (view_w, view_h);
         m.scroll = (self.scroll_x, self.scroll_y);
         m.content = (content_w, content_h);
-        m.vbar = v.then(|| (w - t, self.header_h + 1.0, w, h));
+        let screen = |r: &windows::Win32::Foundation::RECT| windows::Win32::Foundation::RECT { left: r.left + sc.x, top: r.top + sc.y, right: r.right + sc.x, bottom: r.bottom + sc.y };
+        let rects = self.bars.rects();
+        let (sv, sh) = self.bars.shown();
+        m.vbar = sv.then(|| screen(&rects[0]));
+        m.hbar = sh.then(|| screen(&rects[if sv { 1 } else { 0 }]));
     }
 
     /// A wheel turn forwarded by the access window: 3 rows per notch vertically (the system's
@@ -708,7 +718,8 @@ impl Grid {
                     name = format!("{name} {}", tm_res::mui(if cols::is_ascending(&self.cols[ci]) { 37150 } else { 37151 }));
                 }
                 let name = format!("{name}. {}", tm_res::mui(48128));
-                uia::Col { id: d.element_id.to_string(), label, name, total, x0: xs[v], x1: xs[v + 1] }
+                let help = if d.tooltip != 0 { tm_res::mui(d.tooltip).to_string() } else { String::new() };
+                uia::Col { id: d.element_id.to_string(), label, name, total, help, x0: xs[v], x1: xs[v + 1] }
             })
             .collect();
         let mut items: Vec<uia::Item> = Vec::new();
@@ -734,7 +745,7 @@ impl Grid {
                     _ => "TmGroupHeader_Windows",
                 };
                 let name = r.cells[0].rsplit_once(" (").map(|(b, _)| b.to_string()).unwrap_or_else(|| r.cells[0].clone());
-                groups.push(uia::Group { id, name, items: Vec::new() });
+                groups.push(uia::Group { id, name, value: r.cells[0].clone(), items: Vec::new() });
                 continue;
             }
             let idx = items.len();
@@ -763,6 +774,9 @@ impl Grid {
                 expanded: r.expanded,
                 y: laid.map_or(f32::NAN, |i| self.row_y[i]),
                 h: laid.map_or(ROW_H, |i| self.row_y[i + 1] - self.row_y[i]),
+                row: shown.len(),
+                // TmStatusIcon's help: 39012 on a group row, 39013 on a process
+                status_icon: r.efficiency.then(|| tm_res::mui(if r.row_kind == RowKind::Group { 39012 } else { 39013 }).to_string()),
             });
             if laid.is_some() {
                 shown.push(idx);
@@ -1465,6 +1479,7 @@ impl Grid {
             let w = w + if bv { bt } else { 0.0 };
             dc.PushAxisAlignedClip(&rect(0.0, 0.0, w, top), D2D1_ANTIALIAS_MODE_ALIASED);
             let sorted = s.sorted_col();
+            let mut box_rect = None;
             let moving = match s.drag {
                 Some(Drag::Move { col, x, grab }) => Some((col, x - grab)),
                 _ => None,
@@ -1482,14 +1497,19 @@ impl Grid {
                 }
                 let def = &s.defs[ci];
                 let boxed = s.focused && s.hdr_focus == Some(v);
+                // observed: the header item spans the column's pixels from 1 px right of the
+                // clone's column edge through the separator (the original's DirectUI host is 1 px
+                // further in)
+                let (bl, br) = (l + 1.0, rr + 1.0);
                 if boxed {
                     set(pal.header_hover);
-                    dc.FillRectangle(&rect(l, 0.0, rr, hh), &brush);
-                    set(pal.focus);
-                    dc.DrawRectangle(&rect(l + 0.5, 0.5, rr - 0.5, hh - 0.5), &brush, 1.0, None);
+                    dc.FillRectangle(&rect(bl, 0.0, br, hh), &brush);
+                    // the border goes over the separators (observed: white on the separator's
+                    // pixel)
+                    box_rect = Some(rect(bl + 0.5, 0.5, br - 0.5, hh - 0.5));
                 } else if s.hdr_hover == Some(v) || moving.is_some_and(|m| m.0 == ci) {
                     set(pal.header_hover);
-                    dc.FillRectangle(&rect(l, 0.0, rr, hh), &brush);
+                    dc.FillRectangle(&rect(bl, 0.0, br, hh), &brush);
                 }
                 let two_line = def.heat();
                 // The focus border sits inside the item and pushes its content in by 1 px: the
@@ -1525,6 +1545,10 @@ impl Grid {
                 }
             }
             dc.DrawLine(Vector2 { X: 0.0, Y: hh + 0.5 }, Vector2 { X: w, Y: hh + 0.5 }, &brush, 1.0, None);
+            if let Some(b) = box_rect {
+                set(pal.focus);
+                dc.DrawRectangle(&b, &brush, 1.0, None);
+            }
             dc.PopAxisAlignedClip();
             Ok(())
         });

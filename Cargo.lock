@@ -188,6 +188,7 @@ dependencies = [
  "tm-settings",
  "tm-sys",
  "windows",
+ "windows-core",
 ]
 
 [[package]]

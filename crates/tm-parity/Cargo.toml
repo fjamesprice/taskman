@@ -12,6 +12,7 @@ tm-model = { path = "../tm-model" }
 tm-settings = { path = "../tm-settings" }
 serde = { workspace = true }
 serde_json.workspace = true
+windows-core.workspace = true
 
 [dependencies.windows]
 workspace = true
@@ -32,6 +33,7 @@ features = [
     "Win32_System_Variant",
     "Win32_UI_Accessibility",
     "Win32_UI_Controls",
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_Graphics_Gdi",
     "Win32_UI_WindowsAndMessaging",
 ]

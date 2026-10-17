@@ -2232,6 +2232,17 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 drain_events();
                 LRESULT(0)
             }
+            crate::listview::WM_APP_LIST_FOCUS => {
+                let on = wp.0 != 0;
+                with_shell(|sh| {
+                    if on {
+                        sh.list_had_focus = true;
+                    } else if GetForegroundWindow() == sh.hwnd {
+                        sh.list_had_focus = false;
+                    }
+                });
+                LRESULT(0)
+            }
             crate::uia::WM_APP_GRID_KEY => {
                 let vk = wp.0 as u16;
                 use windows::Win32::UI::Input::KeyboardAndMouse::VK_TAB;
