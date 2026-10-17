@@ -168,8 +168,10 @@ impl Palette {
                     text_secondary: Rgba::hex(0xCDCDCD),
                     divider: Rgba::hex(0x2D2D2D),
                     header_hover: Rgba::hex(0x272727),
-                    row_hover: Rgba(1.0, 1.0, 1.0, 0.0605),
-                    row_selected: Rgba(1.0, 1.0, 1.0, 0.0837),
+                    // observed: each layer (group hover, row hover, selection) is white at
+                    // 15/255 (#191919 -> #272727 -> #343434)
+                    row_hover: Rgba(1.0, 1.0, 1.0, 15.0 / 255.0),
+                    row_selected: Rgba(1.0, 1.0, 1.0, 15.0 / 255.0),
                     selected_text: Rgba::hex(0xFFFFFF),
                     chevron: Rgba::hex(0xD9D9D9),
                     focus: Rgba::hex(0xFFFFFF),

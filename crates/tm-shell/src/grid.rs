@@ -40,7 +40,7 @@ const GROUP_H: f32 = 38.0;
 const CHEVRON_X: f32 = 20.0;
 const ICON_X: f32 = 37.0;
 const TEXT_X: f32 = 59.0;
-const INDENT: f32 = 22.0;
+const INDENT: f32 = 24.0;
 const PAD: f32 = 6.0;
 const FONT: f32 = 12.0;
 /// Pixels either side of a column edge that start a resize.
@@ -167,7 +167,15 @@ impl Grid {
         let empty_state: FrameworkElement = windows::core::Interface::cast(&find("EmptyState")?)?;
         let surface = Surface::new_opaque(gfx, &host)?;
         let defs = cols::processes_catalog(npu);
-        let cols = cols::merge_saved(&defs, saved.as_deref());
+        let mut cols = cols::merge_saved(&defs, saved.as_deref());
+        // The original greys NPU and NPU engine out of the column menu on a machine without an
+        // NPU (flag 0x04000000 in its own ListSettings here). The clone has no NPU collection
+        // yet, so they are unavailable everywhere.
+        for (d, c) in defs.iter().zip(cols.iter_mut()) {
+            if d.element_id.starts_with("TmColNpu") {
+                c.flags |= tm_model::columns::flags::UNAVAILABLE;
+            }
+        }
         let name_sorted = cols.first().is_some_and(cols::is_sorted);
         let mut g = Grid {
             defs,
@@ -925,10 +933,41 @@ impl Grid {
 
     fn toggle(&mut self, i: usize) {
         let key = self.rows[i].key.clone();
-        if !self.expanded.remove(&key) {
-            self.expanded.insert(key);
+        let expanding = !self.expanded.remove(&key);
+        if expanding {
+            self.expanded.insert(key.clone());
         }
         self.rebuild();
+        if expanding {
+            self.reveal_children(&key);
+        }
+    }
+
+    /// After an expand the original scrolls the new children into view, as far as keeping the
+    /// parent row at the top allows (observed with Firefox's 40 children).
+    fn reveal_children(&mut self, key: &str) {
+        let Some(p) = self.rows.iter().position(|r| r.key == key) else { return };
+        let depth = self.rows[p].depth;
+        let mut last = p;
+        while last + 1 < self.rows.len() && self.rows[last + 1].depth > depth {
+            last += 1;
+        }
+        if last == p {
+            return;
+        }
+        let view_h = self.surf().size().1 - self.header_h - 1.0;
+        let bottom = self.row_y[last + 1];
+        if bottom <= self.scroll_y + view_h {
+            return;
+        }
+        let y = (bottom - view_h).min(self.row_y[p]);
+        if let Ok(e) = windows::core::Interface::cast::<tm_xaml::Windows::UI::Xaml::UIElement>(&self.scroller) {
+            let _ = e.UpdateLayout();
+        }
+        let v = windows::Foundation::PropertyValue::CreateDouble(y as f64)
+            .ok()
+            .and_then(|v| windows::core::Interface::cast::<windows::Foundation::IReference<f64>>(&v).ok());
+        let _ = self.scroller.ChangeViewWithOptionalAnimation(None, v.as_ref(), None, true);
     }
 
     fn leave_header(&mut self) {
@@ -1251,6 +1290,21 @@ impl Grid {
             }
             let (w, h) = (rw, rh_);
             dc.PushAxisAlignedClip(&rect(0.0, top, w, h), D2D1_ANTIALIAS_MODE_ALIASED);
+            // observed: with the pointer over any row of an expanded item, the item and all its
+            // rows take one hover layer; the hovered or selected row a second one (they don't
+            // stack with each other)
+            let hover_block = s.hover.and_then(|hv| {
+                let mut a = hv;
+                while a > 0 && s.rows[a].depth > 0 {
+                    a -= 1;
+                }
+                let mut last = a;
+                while last + 1 < s.rows.len() && s.rows[last + 1].depth > 0 {
+                    last += 1;
+                }
+                (last > a && s.rows[a].kind == VKind::Item).then_some((a, last))
+            });
+            let mut focus_rect = None;
             let first = s.row_at(sy).unwrap_or(0);
             for i in first..s.rows.len() {
                 let r = &s.rows[i];
@@ -1261,6 +1315,27 @@ impl Grid {
                 let rh = s.row_y[i + 1] - s.row_y[i];
                 let row_rect = rect(0.0, y, w, y + rh);
                 let (ty, tb) = (y - 1.0, y + rh - 1.0);
+                if hover_block.is_some_and(|(a, b)| (a..=b).contains(&i)) {
+                    set(pal.row_hover);
+                    dc.FillRectangle(&row_rect, &brush);
+                }
+                let selected = s.selected.as_deref() == Some(r.key.as_str());
+                if selected {
+                    set(pal.row_selected);
+                    dc.FillRectangle(&row_rect, &brush);
+                    // observed: a 1 px focus rectangle from 7 px into the Name column (after
+                    // the indent) to 1 px past the last column, 1 px above and below the row
+                    if s.focused && s.hdr_focus.is_none() {
+                        let l = xs[0] - sx + 7.0 + r.depth as f32 * INDENT;
+                        let rr = xs[s.vis.len()] - sx + 1.0;
+                        focus_rect = Some(rect(l + 0.5, y - 0.5, rr + 0.5, y + rh + 0.5));
+                    }
+                } else if s.hover == Some(i) && r.kind == VKind::Item {
+                    set(pal.row_hover);
+                    dc.FillRectangle(&row_rect, &brush);
+                }
+                // observed: the heat tint goes over the hover and selection layers (a hovered
+                // heat cell is the tint over #343434, not white over the tinted cell)
                 for (v, &ci) in s.vis.iter().enumerate() {
                     let val = r.heat[ci];
                     if val.is_nan() {
@@ -1268,13 +1343,6 @@ impl Grid {
                     }
                     set(pal.heat[heat_level(val, s.defs[ci].cell == "Memory")]);
                     dc.FillRectangle(&rect(xs[v] - sx, y, xs[v + 1] - sx, y + rh), &brush);
-                }
-                if s.selected.as_deref() == Some(r.key.as_str()) {
-                    set(pal.row_selected);
-                    dc.FillRectangle(&row_rect, &brush);
-                } else if s.hover == Some(i) && r.kind == VKind::Item {
-                    set(pal.row_hover);
-                    dc.FillRectangle(&row_rect, &brush);
                 }
                 if r.kind == VKind::Section {
                     // TmGroupHeaderName: padding left 14 + the list's 3 px, top 10, bottom 7.
@@ -1337,6 +1405,10 @@ impl Grid {
                 if x > 0.0 && x < w {
                     dc.DrawLine(Vector2 { X: x, Y: top }, Vector2 { X: x, Y: h }, &brush, 1.0, None);
                 }
+            }
+            if let Some(fr) = focus_rect {
+                set(pal.focus);
+                dc.DrawRectangle(&fr, &brush, 1.0, None);
             }
             dc.PopAxisAlignedClip();
 
