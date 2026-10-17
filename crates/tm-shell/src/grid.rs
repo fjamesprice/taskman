@@ -164,6 +164,13 @@ pub struct Grid {
     hidden: HashMap<String, Vec<VRow>>,
     /// The page is the one shown (the scroll bars are windows and must hide with it).
     visible: bool,
+    /// Each row's place in the last displayed order. Ties under the sort keep it, as in the
+    /// original, whose `TmListSorter` sorts a persistent list stably (`_SortAll`, and per
+    /// refresh `SortEntries` over the changed entries merged by list position in
+    /// `MergeSublists`), with new entries linked at the end; so after sorting by CPU and back
+    /// by Name, equal names stay in their CPU order.
+    order_rank: HashMap<String, u64>,
+    next_rank: u64,
     text: Vec<u16>,
     dirty: bool,
 }
@@ -230,6 +237,8 @@ impl Grid {
             snap_types: HashMap::new(),
             hidden: HashMap::new(),
             visible: false,
+            order_rank: HashMap::new(),
+            next_rank: 0,
             text: Vec::with_capacity(128),
             dirty: true,
         };
@@ -447,9 +456,21 @@ impl Grid {
         let mut out = Vec::with_capacity(512);
         let want_hidden = crate::uia::Access::listening();
         let mut hidden: HashMap<String, Vec<VRow>> = HashMap::new();
+        // Rows seen for the first time join the order at its end, in the data's order.
+        for r in data.processes.sections.iter().flat_map(|s| s.rows.iter()) {
+            let k = row_key(r);
+            if !self.order_rank.contains_key(&k) {
+                self.order_rank.insert(k, self.next_rank);
+                self.next_rank += 1;
+            }
+        }
+        let ranks = std::mem::take(&mut self.order_rank);
+        let rank_of: HashMap<*const Row, u64> = data.processes.sections.iter().flat_map(|s| s.rows.iter()).map(|r| (r as *const Row, ranks.get(&row_key(r)).copied().unwrap_or(u64::MAX))).collect();
+        let rank = |r: &Row| rank_of.get(&(r as *const Row)).copied().unwrap_or(u64::MAX);
+        let by = |a: &Row, b: &Row| compare_rows(a, b, sort_cell, asc).then_with(|| rank(a).cmp(&rank(b)));
         for sec in &data.processes.sections {
             let mut items = top_items(&sec.rows);
-            items.sort_by(|a, b| compare_rows(a.0, b.0, sort_cell, asc));
+            items.sort_by(|a, b| by(a.0, b.0));
             let mut sec_rows = Vec::new();
             for (top, children) in items {
                 let top_match = needle.is_empty() || matches(top, &needle);
@@ -474,7 +495,7 @@ impl Grid {
                     let mut kids = child_match;
                     // Process members follow the sort; window and service rows keep their names' order.
                     if kids.iter().all(|k| k.kind == RowKind::Process) {
-                        kids.sort_by(|a, b| compare_rows(a, b, sort_cell, asc));
+                        kids.sort_by(|a, b| by(a, b));
                     } else {
                         kids.sort_by(|a, b| compare_text(name_of(a), name_of(b)));
                     }
@@ -528,11 +549,35 @@ impl Grid {
             }
             let rows_by_key: HashMap<String, &Row> = data.processes.sections.iter().flat_map(|s| s.rows.iter()).filter(|r| r.depth == 0).map(|r| (row_key(r), r)).collect();
             blocks.sort_by(|a, b| match (rows_by_key.get(&a.1[0].key), rows_by_key.get(&b.1[0].key)) {
-                (Some(x), Some(y)) => compare_rows(x, y, sort_cell, asc),
+                (Some(x), Some(y)) => by(x, y),
                 _ => a.0.cmp(&b.0),
             });
             out = blocks.into_iter().flat_map(|b| b.1).collect();
         }
+        // The displayed order (with each collapsed item's hidden children after it) is the
+        // order the next sort keeps for ties; rows not displayed (filtered out, hidden children
+        // nobody listens for) keep their order after it; rows gone from the data are dropped.
+        let mut new_ranks: HashMap<String, u64> = HashMap::with_capacity(ranks.len());
+        let mut n = 0u64;
+        for r in &out {
+            new_ranks.insert(r.key.clone(), n);
+            n += 1;
+            if let Some(kids) = hidden.get(&r.key) {
+                for k in kids {
+                    new_ranks.insert(k.key.clone(), n);
+                    n += 1;
+                }
+            }
+        }
+        let live: HashSet<String> = data.processes.sections.iter().flat_map(|s| s.rows.iter()).map(row_key).collect();
+        for (k, v) in ranks {
+            if live.contains(&k) && !new_ranks.contains_key(&k) {
+                new_ranks.insert(k, n + v);
+            }
+        }
+        self.next_rank += n;
+        let ranks = new_ranks;
+        self.order_rank = ranks;
         self.rows = out;
         let mut y = 0.0;
         self.row_y.clear();
@@ -1804,16 +1849,19 @@ fn name_of(r: &Row) -> &str {
 }
 
 /// `TmListSorter::CompareWorker`: strings compare linguistically with digits as numbers
-/// (`CompareStringEx(..., SORT_DIGITSASNUMBERS)`), numbers by value. Ties fall back to the
-/// name so the order is stable between refreshes.
+/// (`CompareStringEx(..., SORT_DIGITSASNUMBERS)`), numbers by value. No secondary key: ties
+/// keep the list's order (`Grid::order_rank`).
 fn compare_rows(a: &Row, b: &Row, cell: &str, ascending: bool) -> Ordering {
     let (ca, cb) = (a.cells.get(cell), b.cells.get(cell));
     let o = match (ca.and_then(|c| c.value), cb.and_then(|c| c.value)) {
         (Some(x), Some(y)) if cell != "Name" => x.partial_cmp(&y).unwrap_or(Ordering::Equal),
         _ => compare_text(ca.map(|c| c.text.as_str()).unwrap_or(""), cb.map(|c| c.text.as_str()).unwrap_or("")),
     };
-    let o = if ascending { o } else { o.reverse() };
-    o.then_with(|| compare_text(name_of(a), name_of(b)))
+    if ascending {
+        o
+    } else {
+        o.reverse()
+    }
 }
 
 pub fn compare_text(a: &str, b: &str) -> Ordering {
