@@ -67,10 +67,12 @@
                   VerticalScrollMode="Enabled" VerticalScrollBarVisibility="Hidden" ZoomMode="Disabled" IsTabStop="True">
       <Canvas x:Name="ScrollContent" Background="Transparent" HorizontalAlignment="Left" VerticalAlignment="Top" />
     </ScrollViewer>
-    <StackPanel x:Name="EmptyState" Visibility="Collapsed" VerticalAlignment="Top" HorizontalAlignment="Center" Margin="24,96,24,0" Spacing="4" MaxWidth="400">
+    <!-- observed: centred under the command bar, 14 px regular title, the hint right below it,
+         the link 17 px further down (EmptyListExperience.xbf) -->
+    <StackPanel x:Name="EmptyState" Visibility="Collapsed" VerticalAlignment="Center" HorizontalAlignment="Center" MaxWidth="400">
       <TextBlock Text="@{TaskManager_EmptyListExperience_FilterResults/Text}" Style="{StaticResource EmptyListExperienceTextStyle}" Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
       <TextBlock Text="@{TaskManager_EmptyListExperience_FilterSuggestion/Text}" Style="{StaticResource BodyTextBlockStyle}" TextAlignment="Center" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-      <HyperlinkButton x:Name="ResetFilter" Content="@{TaskManager_EmptyListExperience_ResetFilterBoxAction/Content}" HorizontalAlignment="Center"
+      <HyperlinkButton x:Name="ResetFilter" Content="@{TaskManager_EmptyListExperience_ResetFilterBoxAction/Content}" HorizontalAlignment="Center" Margin="0,17,0,0"
                        AutomationProperties.Name="@{TaskManager_EmptyListExperience_ResetFilterBoxActionWithFullDescription/[using:Windows.UI.Xaml.Automation]AutomationProperties/Name}" />
     </StackPanel>
   </Grid>

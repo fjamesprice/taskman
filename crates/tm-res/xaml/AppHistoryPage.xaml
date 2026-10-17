@@ -33,5 +33,13 @@
   </Grid>
   <Grid x:Name="ContentArea" Grid.Row="1">
     <Grid x:Name="GridHost" />
+    <!-- observed: centred under the command bar, 14 px regular title, the hint right below it,
+         the link 17 px further down (EmptyListExperience.xbf) -->
+    <StackPanel x:Name="EmptyState" Visibility="Collapsed" VerticalAlignment="Center" HorizontalAlignment="Center" MaxWidth="400">
+      <TextBlock Text="@{TaskManager_EmptyListExperience_FilterResults/Text}" Style="{StaticResource EmptyListExperienceTextStyle}" Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
+      <TextBlock Text="@{TaskManager_EmptyListExperience_FilterSuggestion/Text}" Style="{StaticResource BodyTextBlockStyle}" TextAlignment="Center" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+      <HyperlinkButton x:Name="ResetFilter" Content="@{TaskManager_EmptyListExperience_ResetFilterBoxAction/Content}" HorizontalAlignment="Center" Margin="0,17,0,0"
+                       AutomationProperties.Name="@{TaskManager_EmptyListExperience_ResetFilterBoxActionWithFullDescription/[using:Windows.UI.Xaml.Automation]AutomationProperties/Name}" />
+    </StackPanel>
   </Grid>
 </Grid>

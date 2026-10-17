@@ -119,6 +119,9 @@ pub struct Grid {
     scroller: ScrollViewer,
     content: Canvas,
     empty_state: FrameworkElement,
+    /// A filter matched nothing: the original hides the whole list, header included, behind
+    /// the "No filter results" state.
+    no_results: bool,
     rows: Vec<VRow>,
     /// Top of each row in content coordinates, plus the total height at the end.
     row_y: Vec<f32>,
@@ -174,6 +177,7 @@ impl Grid {
             scroller,
             content,
             empty_state,
+            no_results: false,
             rows: Vec::new(),
             row_y: vec![0.0],
             header_totals: HashMap::new(),
@@ -483,7 +487,14 @@ impl Grid {
                 (r.key.clone(), crate::menus::item_type(Some(&*data.snap), r.row_kind, pid, r.hwnd))
             })
             .collect();
-        let _ = self.empty_state.SetVisibility(if self.rows.is_empty() && !needle.is_empty() {
+        let no_results = self.rows.is_empty() && !needle.is_empty();
+        if no_results != self.no_results {
+            self.no_results = no_results;
+            if self.visible {
+                self.layout_bars();
+            }
+        }
+        let _ = self.empty_state.SetVisibility(if no_results {
             tm_xaml::Windows::UI::Xaml::Visibility::Visible
         } else {
             tm_xaml::Windows::UI::Xaml::Visibility::Collapsed
@@ -565,6 +576,9 @@ impl Grid {
 
     /// Which bars the content needs, given the list area (DIPs).
     fn needs_bars(&self, w: f32, h: f32) -> (bool, bool) {
+        if self.no_results {
+            return (false, false);
+        }
         let t = self.bar_dip();
         let content_w = self.xs().last().copied().unwrap_or(0.0);
         let content_h = *self.row_y.last().unwrap_or(&0.0);
@@ -940,7 +954,7 @@ impl Grid {
 
     /// Whether a header position is over a column resizer (for the cursor).
     pub fn header_resizer_at(&self, x: f32, y: f32) -> bool {
-        y < self.header_h && (matches!(self.drag, Some(Drag::Resize { .. })) || self.header_hit(x).is_some_and(|h| h.1))
+        !self.no_results && y < self.header_h && (matches!(self.drag, Some(Drag::Resize { .. })) || self.header_hit(x).is_some_and(|h| h.1))
     }
 
     /// Pointer over the header (GridHost coordinates).
@@ -987,7 +1001,7 @@ impl Grid {
     }
 
     pub fn header_pressed(&mut self, x: f32, y: f32) {
-        if y >= self.header_h {
+        if y >= self.header_h || self.no_results {
             return;
         }
         let Some((v, resizer)) = self.header_hit(x) else { return };
@@ -1029,7 +1043,7 @@ impl Grid {
     }
 
     pub fn header_right_tapped(&mut self, _x: f32, y: f32) -> Outcome {
-        Outcome { header_menu: y < self.header_h, ..Default::default() }
+        Outcome { header_menu: y < self.header_h && !self.no_results, ..Default::default() }
     }
 
     /// Renumbers `ColOrder`: the given visible order first, hidden columns after in their
@@ -1211,6 +1225,9 @@ impl Grid {
         let s = &*self;
         let res = surface.draw(gfx, |dc, w, h| unsafe {
             dc.Clear(Some(&pal.background.d2d()));
+            if s.no_results {
+                return Ok(());
+            }
             let brush = dc.CreateSolidColorBrush(&pal.text.d2d(), None)?;
             let set = |c: Rgba| brush.SetColor(&c.d2d());
             let f_left = gfx.format(FONT, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, true);

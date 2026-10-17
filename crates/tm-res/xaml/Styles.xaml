@@ -67,7 +67,7 @@
     <Setter Property="Foreground" Value="{ThemeResource TitleTextForeground}" />
   </Style>
 
-  <Style x:Key="EmptyListExperienceTextStyle" TargetType="TextBlock" BasedOn="{StaticResource BodyStrongTextBlockStyle}">
+  <Style x:Key="EmptyListExperienceTextStyle" TargetType="TextBlock" BasedOn="{StaticResource BodyTextBlockStyle}">
     <Setter Property="HorizontalAlignment" Value="Center" />
     <Setter Property="TextAlignment" Value="Center" />
     <Setter Property="TextWrapping" Value="Wrap" />

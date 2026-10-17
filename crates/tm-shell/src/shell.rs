@@ -245,6 +245,7 @@ struct Shell {
     rendering_token: Option<i64>,
     /// Go to details: the PID to select once the Details page has data.
     pending_details_pid: Option<u32>,
+    filter_focused: bool,
     /// The open Select columns dialog and its check boxes (column bit per box).
     columns_dialog: Option<(tm_xaml::Windows::UI::Xaml::Controls::ContentDialog, Vec<(u32, tm_xaml::Windows::UI::Xaml::Controls::CheckBox)>)>,
     /// The list's access window had the keyboard focus when the window was deactivated.
@@ -429,6 +430,7 @@ pub fn run(cfg: Config) -> Result<i32> {
         rate,
         rendering_token,
         pending_details_pid: None,
+        filter_focused: false,
         columns_dialog: None,
         list_had_focus: true,
         first_frame_ms: None,
@@ -836,7 +838,15 @@ impl Shell {
                 }))?;
                 Content::Perf(PerfPage::new(&self.gfx, &host)?)
             }
-            _ => Content::Plain,
+            _ => {
+                if let Ok(b) = find::<ButtonBase>(&root, "ResetFilter") {
+                    b.Click(&RoutedEventHandler::new(|_, _| {
+                        post(Ev::ResetFilter);
+                        Ok(())
+                    }))?;
+                }
+                Content::Plain
+            }
         };
         self.pages.insert(p, Page { root, content });
         log!("page {:?} loaded in {:.1} ms", p, log::since_start_ms() - t0);
@@ -934,7 +944,13 @@ impl Shell {
         self.filter.Text().map(|t| t.to_string()).unwrap_or_default()
     }
 
+    fn update_clear_glyph(&self) {
+        let shown = !self.filter_focused && !self.filter_text().is_empty();
+        let _ = find::<UIElement>(&self.root, "FilterControl_ClearGlyph").and_then(|e| e.SetVisibility(if shown { Visibility::Visible } else { Visibility::Collapsed }));
+    }
+
     fn apply_filter(&mut self) {
+        self.update_clear_glyph();
         let f = self.filter_text();
         if let Some(p) = self.current {
             match self.pages.get_mut(&p) {
@@ -943,6 +959,12 @@ impl Shell {
                     // "No results": the XAML empty state shows where the list was.
                     let empty = l.set_filter(&f);
                     l.set_visible(!empty);
+                    let _ = find::<UIElement>(root, "EmptyState").and_then(|e| e.SetVisibility(if empty { Visibility::Visible } else { Visibility::Collapsed }));
+                }
+                // App history, Startup apps, Users and Services have no rows until phase 5, so
+                // any filter leaves them empty.
+                Some(Page { content: Content::Plain, root }) => {
+                    let empty = !f.is_empty();
                     let _ = find::<UIElement>(root, "EmptyState").and_then(|e| e.SetVisibility(if empty { Visibility::Visible } else { Visibility::Collapsed }));
                 }
                 _ => {}
@@ -1382,6 +1404,8 @@ impl Shell {
                 }
                 window::set_filter_glass(!focused);
                 self.glass.layout(self.hwnd);
+                self.filter_focused = focused;
+                self.update_clear_glyph();
                 if focused {
                     self.filter_glass(window::FilterGlass::Leave);
                 }

@@ -58,6 +58,12 @@
         </ResourceDictionary>
       </TextBox.Resources>
     </TextBox>
+    <!-- observed: the original's box shows its clear glyph whenever it holds text, focused or
+         not; while it is focused the TextBox's own delete button takes over. -->
+    <FontIcon x:Name="FilterControl_ClearGlyph" Grid.Column="3" Glyph="&#xE894;" Visibility="Collapsed"
+              FontFamily="Segoe Fluent Icons" FontSize="12"
+              HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,14,1"
+              Foreground="{ThemeResource TextFillColorSecondaryBrush}" IsHitTestVisible="False" />
     <FontIcon x:Name="FilterControl_SearchGlyph" Grid.Column="3" Glyph="&#xE721;"
               FontFamily="Segoe Fluent Icons" FontSize="12"
               HorizontalAlignment="Left" VerticalAlignment="Center" Margin="15,0,0,1"
