@@ -10,10 +10,11 @@
   <ContentDialog.Title>
     <TextBlock x:Name="DialogPage_ColumnSelectionDialogTitle" Text="@{DialogPage_ColumnSelectionDialogTitle/Text}" />
   </ContentDialog.Title>
-  <ScrollViewer x:Name="ColumnSelectionDialogScrollViewer" VerticalScrollBarVisibility="Auto" MaxHeight="360">
-    <StackPanel x:Name="DialogPage_ColumnSelectionDialogDescription" Spacing="4">
-      <TextBlock x:Name="DialogPage_ColumnSelectionDialogText" Text="@{DialogPage_ColumnSelectionDialogText/Text}" TextWrapping="Wrap" Margin="0,0,0,8" />
+  <!-- observed: the description stays put above a list that shows six boxes (264 px) -->
+  <StackPanel x:Name="DialogPage_ColumnSelectionDialogDescription">
+    <TextBlock x:Name="DialogPage_ColumnSelectionDialogText" Text="@{DialogPage_ColumnSelectionDialogText/Text}" TextWrapping="Wrap" />
+    <ScrollViewer x:Name="ColumnSelectionDialogScrollViewer" VerticalScrollBarVisibility="Auto" MaxHeight="264" Margin="0,6,0,0">
       <StackPanel x:Name="ColumnList" />
-    </StackPanel>
-  </ScrollViewer>
+    </ScrollViewer>
+  </StackPanel>
 </ContentDialog>

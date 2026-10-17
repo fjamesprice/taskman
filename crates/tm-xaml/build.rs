@@ -106,6 +106,7 @@ const FILTER: &[&str] = &[
     "Windows.UI.Xaml.Controls.ContentControl",
     "Windows.UI.Xaml.Controls.ContentDialog",
     "Windows.UI.Xaml.Controls.ContentDialogResult",
+    "Windows.UI.Xaml.Controls.ContentDialogOpenedEventArgs",
     "Windows.UI.Xaml.Controls.Button",
     "Windows.UI.Xaml.Controls.HyperlinkButton",
     "Windows.UI.Xaml.Controls.AppBar",

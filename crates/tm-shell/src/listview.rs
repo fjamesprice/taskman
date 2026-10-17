@@ -250,6 +250,34 @@ impl DetailsList {
         }
     }
 
+    /// Cuts `hole` (main-window client pixels) out of the list's window, or restores it. The
+    /// original's list stays visible, undimmed, around a dialog drawn over it.
+    pub fn set_hole(&self, hole: Option<RECT>) {
+        unsafe {
+            match hole {
+                None => {
+                    let _ = SetWindowRgn(self.host, None, true);
+                    let _ = windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow(self.host, true);
+                }
+                Some(h) => {
+                    let mut wr = RECT::default();
+                    let _ = GetWindowRect(self.host, &mut wr);
+                    let mut org = POINT { x: wr.left, y: wr.top };
+                    let parent = GetParent(self.host).unwrap_or_default();
+                    let _ = ScreenToClient(parent, &mut org);
+                    let full = CreateRectRgn(0, 0, wr.right - wr.left, wr.bottom - wr.top);
+                    let cut = CreateRectRgn(h.left - org.x, h.top - org.y, h.right - org.x, h.bottom - org.y);
+                    CombineRgn(Some(full), Some(full), Some(cut), RGN_DIFF);
+                    let _ = DeleteObject(cut.into());
+                    // The window owns the region from here on. The dialog is modal, so the list
+                    // takes no input meanwhile.
+                    let _ = SetWindowRgn(self.host, Some(full), true);
+                    let _ = windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow(self.host, false);
+                }
+            }
+        }
+    }
+
     /// Covers the GridHost element.
     pub fn layout(&self) {
         let Some(o) = self

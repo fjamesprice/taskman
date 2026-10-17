@@ -164,6 +164,7 @@ enum Ev {
     List(ListEvent),
     /// The Select columns dialog closed (true: OK).
     ColumnsDialogDone(bool),
+    ColumnsDialogOpened,
     Key(PageId, u16),
     GroupByType,
     ExpandAll(bool),
@@ -494,6 +495,22 @@ pub fn run(cfg: Config) -> Result<i32> {
     });
     log::flush();
     Ok(code)
+}
+
+/// The first element named `name` under `root` in the visual tree.
+fn find_descendant(root: &tm_xaml::Windows::UI::Xaml::DependencyObject, name: &str) -> Option<tm_xaml::Windows::UI::Xaml::DependencyObject> {
+    use tm_xaml::Windows::UI::Xaml::Media::VisualTreeHelper;
+    let n = VisualTreeHelper::GetChildrenCount(root).ok()?;
+    for i in 0..n {
+        let c = VisualTreeHelper::GetChild(root, i).ok()?;
+        if c.cast::<FrameworkElement>().ok().and_then(|f| f.Name().ok()).is_some_and(|n| n == name) {
+            return Some(c);
+        }
+        if let Some(t) = find_descendant(&c, name) {
+            return Some(t);
+        }
+    }
+    None
 }
 
 /// The original's box shows its placeholder with an ellipsis when it doesn't fit; the stock
@@ -1573,7 +1590,25 @@ impl Shell {
                 self.grid_outcome(p, out);
             }
             Ev::List(e) => self.on_list(e),
+            Ev::ColumnsDialogOpened => {
+                // Hole in the list window where the dialog's card is.
+                let card = self.columns_dialog.as_ref().and_then(|(d, _)| d.cast::<tm_xaml::Windows::UI::Xaml::DependencyObject>().ok()).and_then(|d| find_descendant(&d, "BackgroundElement"));
+                let s = window::scale_for(self.hwnd);
+                let rect = card.and_then(|c| {
+                    let fe: FrameworkElement = c.cast().ok()?;
+                    let p = fe.cast::<UIElement>().ok()?.TransformToVisual(None).ok()?.TransformPoint(windows::Foundation::Point { X: 0.0, Y: 0.0 }).ok()?;
+                    let (w, h) = (fe.ActualWidth().ok()? as f32, fe.ActualHeight().ok()? as f32);
+                    Some(RECT { left: (p.X * s).floor() as i32, top: (p.Y * s).floor() as i32, right: ((p.X + w) * s).ceil() as i32, bottom: ((p.Y + h) * s).ceil() as i32 })
+                });
+                log!("columns dialog opened: card {:?}", rect.map(|r| (r.left, r.top, r.right, r.bottom)));
+                if let (Some(r), Some(l)) = (rect, self.details()) {
+                    l.set_hole(Some(r));
+                }
+            }
             Ev::ColumnsDialogDone(ok) => {
+                if let Some(l) = self.details() {
+                    l.set_hole(None);
+                }
                 if let Some((_, boxes)) = self.columns_dialog.take() {
                     if ok {
                         let mask = boxes.iter().filter(|(_, c)| c.IsChecked().ok().and_then(|v| v.Value().ok()).unwrap_or(false)).fold(1u64, |m, (b, _)| m | (1u64 << b));
@@ -1790,21 +1825,22 @@ impl Shell {
             dlg.cast::<FrameworkElement>()?.SetRequestedTheme(element_theme(self.mode))?;
             let list: Panel = find(&dlg.cast::<FrameworkElement>()?, "ColumnList")?;
             let mut boxes = Vec::new();
-            for d in tm_model::columns::DETAILS.iter() {
+            // observed: Name (always shown) isn't listed; the boxes are 44 px apart
+            for d in tm_model::columns::DETAILS.iter().filter(|d| d.bit != 0) {
                 // Parsed rather than constructed, so the box gets the app's (WinUI) style.
                 let esc = tm_res::mui(d.header).replace('&', "&amp;").replace('<', "&lt;").replace('"', "&quot;");
                 let src = format!(
-                    r#"<CheckBox xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" Content="{esc}" IsChecked="{}" IsEnabled="{}" />"#,
+                    r#"<CheckBox xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" Content="{esc}" IsChecked="{}" Margin="0,6,0,6" />"#,
                     if mask & (1u64 << d.bit) != 0 { "True" } else { "False" },
-                    if d.bit == 0 { "False" } else { "True" }
                 );
                 let cb: CheckBox = XamlReader::Load(&HSTRING::from(src))?.cast()?;
                 list.Children()?.Append(&cb.cast::<UIElement>()?)?;
                 boxes.push((d.bit, cb));
             }
-            if let Some(l) = self.details() {
-                l.set_visible(false);
-            }
+            dlg.Opened(&TypedEventHandler::new(|_, _| {
+                post(Ev::ColumnsDialogOpened);
+                Ok(())
+            }))?;
             let op = dlg.ShowAsync()?;
             op.SetCompleted(&windows_future::AsyncOperationCompletedHandler::new(|op: Ref<windows_future::IAsyncOperation<tm_xaml::Windows::UI::Xaml::Controls::ContentDialogResult>>, _| {
                 let ok = op.as_ref().and_then(|o| o.GetResults().ok()) == Some(tm_xaml::Windows::UI::Xaml::Controls::ContentDialogResult::Primary);
