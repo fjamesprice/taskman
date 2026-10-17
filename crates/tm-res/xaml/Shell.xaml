@@ -28,8 +28,19 @@
       <ColumnDefinition x:Name="FilterControl_BoxColumn" Width="Auto" />
       <ColumnDefinition x:Name="FilterControl_RightColumn" Width="*" />
     </Grid.ColumnDefinitions>
-    <Border x:Name="AppIconHost" Width="16" Height="16" Margin="18,16,0,0"
+    <!-- Minimal mode (below 540 DIPs, observed): the icon moves to x 57 and the title text
+         goes, the navigation's toggle button sits at the left of the title bar and the box
+         shrinks to FilterControl_SearchButton until it is used. -->
+    <Border x:Name="AppIconHost" Grid.ColumnSpan="5" Width="16" Height="16" Margin="18,16,0,0"
             HorizontalAlignment="Left" VerticalAlignment="Top" />
+    <Button x:Name="FilterControl_SearchButton" Grid.ColumnSpan="5" Visibility="Collapsed"
+            Width="40" Height="32" Margin="79,10,0,0" Padding="0"
+            HorizontalAlignment="Left" VerticalAlignment="Top"
+            Background="Transparent" BorderThickness="0"
+            AutomationProperties.Name="@{TaskManager_Filter_SearchButton_AutomationProperties_Name_V2}"
+            ToolTipService.ToolTip="@{TaskManager_Filter_AutoSuggestBox/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip}">
+      <FontIcon Glyph="&#xE721;" FontFamily="Segoe Fluent Icons" FontSize="16" />
+    </Button>
     <TextBlock x:Name="FilterControl_AppTitleTextBlock" Grid.Column="1"
                Text="@{TaskManager_Filter_AppTitleTextBlock/Text}"
                Style="{StaticResource FilterControl_AppTitleNameStyle}" />
@@ -117,6 +128,11 @@
       <CornerRadius x:Key="NavigationViewContentGridCornerRadius">8,0,0,0</CornerRadius>
       <Thickness x:Key="NavigationViewContentMargin">0,0,0,0</Thickness>
       <Thickness x:Key="NavigationViewPaneContentGridMargin">0,4,0,4</Thickness>
+      <!-- Minimal mode: the view spans the title bar (shell.rs) so its toggle button lands
+           there, and the content starts below it with the usual border and corner. -->
+      <Thickness x:Key="NavigationViewMinimalContentMargin">1,52,0,0</Thickness>
+      <Thickness x:Key="NavigationViewMinimalContentGridBorderThickness">1,1,0,0</Thickness>
+      <CornerRadius x:Key="NavigationViewMinimalContentGridCornerRadius">8,0,0,0</CornerRadius>
     </muxc:NavigationView.Resources>
     <muxc:NavigationView.MenuItems>
       <muxc:NavigationViewItem x:Name="ProcessesPage_Title" AutomationProperties.AutomationId="ProcessesItem" Tag="Processes"

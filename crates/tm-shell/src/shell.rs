@@ -246,6 +246,10 @@ struct Shell {
     /// Go to details: the PID to select once the Details page has data.
     pending_details_pid: Option<u32>,
     filter_focused: bool,
+    /// The navigation view is in Minimal mode (window narrower than 540 DIPs).
+    minimal: bool,
+    /// Minimal mode: the search button was used, so the box shows in its place.
+    search_expanded: bool,
     /// The open Select columns dialog and its check boxes (column bit per box).
     columns_dialog: Option<(tm_xaml::Windows::UI::Xaml::Controls::ContentDialog, Vec<(u32, tm_xaml::Windows::UI::Xaml::Controls::CheckBox)>)>,
     /// The list's access window had the keyboard focus when the window was deactivated.
@@ -431,6 +435,8 @@ pub fn run(cfg: Config) -> Result<i32> {
         rendering_token,
         pending_details_pid: None,
         filter_focused: false,
+        minimal: false,
+        search_expanded: false,
         columns_dialog: None,
         list_had_focus: true,
         first_frame_ms: None,
@@ -590,6 +596,12 @@ fn wire_shell(root: &FrameworkElement, nav: &NavigationView, filter: &TextBox, t
         post(Ev::FilterFocus(false));
         Ok(())
     }))?;
+    if let Ok(b) = find::<ButtonBase>(root, "FilterControl_SearchButton") {
+        b.Click(&RoutedEventHandler::new(|_, _| {
+            post(Ev::FocusFilter);
+            Ok(())
+        }))?;
+    }
     filter.KeyDown(&KeyEventHandler::new(|_: Ref<IInspectable>, a: Ref<KeyRoutedEventArgs>| {
         if let Some(a) = a.as_ref() {
             if a.Key()? == windows::System::VirtualKey::Escape {
@@ -879,19 +891,7 @@ impl Shell {
         if let Some(d) = self.data.clone() {
             self.feed(p, d);
         }
-        // observed: the original hides the search box on Performance and Settings
-        // (`XamlApp::SearchUIDisplayModeChanged`) and the title bar's glass closes over its place.
-        let search = !matches!(p, PageId::Performance | PageId::Settings);
-        let shown = if search { Visibility::Visible } else { Visibility::Collapsed };
-        self.filter.SetVisibility(shown)?;
-        find::<UIElement>(&self.root, "FilterControl_SearchGlyph")?.SetVisibility(shown)?;
-        if search {
-            let _ = self.root.UpdateLayout();
-            self.update_title_layout();
-        } else {
-            window::set_filter_rect(RECT::default());
-            self.glass.layout(self.hwnd);
-        }
+        self.update_title_layout();
         self.apply_filter();
         self.update_commands();
         Ok(())
@@ -945,7 +945,7 @@ impl Shell {
     }
 
     fn update_clear_glyph(&self) {
-        let shown = !self.filter_focused && !self.filter_text().is_empty();
+        let shown = !self.filter_focused && !self.filter_text().is_empty() && self.filter.Visibility().is_ok_and(|v| v == Visibility::Visible);
         let _ = find::<UIElement>(&self.root, "FilterControl_ClearGlyph").and_then(|e| e.SetVisibility(if shown { Visibility::Visible } else { Visibility::Collapsed }));
     }
 
@@ -1202,7 +1202,66 @@ impl Shell {
         }
     }
 
+    /// Minimal mode and the search UI (`XamlApp::SearchUIDisplayModeChanged`), observed: no
+    /// search box on Performance and Settings, the title bar's glass closing over its place;
+    /// below 540 DIPs the navigation view spans the title bar (its toggle button at the left),
+    /// the icon moves to x 57, the title text goes and a search button stands in for the box
+    /// until it is used, the box then sitting at x 85-342 (84 DIPs in from the frame, 258 wide).
+    fn update_search_ui(&mut self) -> bool {
+        use tm_xaml::Microsoft::UI::Xaml::Controls::NavigationViewDisplayMode;
+        let vis = |on: bool| if on { Visibility::Visible } else { Visibility::Collapsed };
+        let minimal = self.nav.DisplayMode().is_ok_and(|m| m == NavigationViewDisplayMode::Minimal);
+        if minimal != self.minimal {
+            self.minimal = minimal;
+            if !minimal {
+                self.search_expanded = false;
+            }
+            if let Ok(nav) = self.nav.cast::<FrameworkElement>() {
+                let _ = XGrid::SetRow(&nav, if minimal { 0 } else { 1 });
+                let _ = XGrid::SetRowSpan(&nav, if minimal { 2 } else { 1 });
+            }
+            let _ = find::<UIElement>(&self.root, "FilterControl_AppTitleTextBlock").and_then(|e| e.SetVisibility(vis(!minimal)));
+            let _ = find::<FrameworkElement>(&self.root, "AppIconHost").and_then(|e| e.SetMargin(tm_xaml::Windows::UI::Xaml::Thickness { Left: if minimal { 56.0 } else { 18.0 }, Top: 16.0, Right: 0.0, Bottom: 0.0 }));
+        }
+        let page = !matches!(self.current, Some(PageId::Performance | PageId::Settings));
+        let box_on = page && (!minimal || self.search_expanded);
+        let _ = self.filter.SetVisibility(vis(box_on));
+        let _ = find::<UIElement>(&self.root, "FilterControl_SearchGlyph").and_then(|e| e.SetVisibility(vis(box_on)));
+        let button = find::<FrameworkElement>(&self.root, "FilterControl_SearchButton");
+        let _ = button.as_ref().map(|b| b.SetVisibility(vis(page && minimal && !self.search_expanded)));
+        if !box_on {
+            self.update_clear_glyph();
+            // The glass leaves a hole over the toggle button and the search button only.
+            let s = window::scale_for(self.hwnd);
+            let hole = if page && minimal { RECT { left: 0, top: 0, right: (120.0 * s).ceil() as i32, bottom: (52.0 * s) as i32 } } else { RECT::default() };
+            window::set_filter_rect(hole);
+            window::set_filter_glass(false);
+            self.glass.layout(self.hwnd);
+            return false;
+        }
+        if minimal {
+            let _ = find::<ColumnDefinition>(&self.root, "FilterControl_LeftPadding").and_then(|c| c.SetWidth(GridLength { Value: 84.0, GridUnitType: GridUnitType::Pixel }));
+            let _ = find::<ColumnDefinition>(&self.root, "FilterControl_MiddleColumn").and_then(|c| c.SetWidth(GridLength { Value: 0.0, GridUnitType: GridUnitType::Pixel }));
+            if let Ok(fe) = self.filter.cast::<FrameworkElement>() {
+                let _ = fe.SetWidth(258.0);
+            }
+            let _ = self.root.UpdateLayout();
+            let s = window::scale_for(self.hwnd);
+            window::set_filter_rect(RECT { left: 0, top: 0, right: ((84.0 + 258.0) * s).ceil() as i32, bottom: (52.0 * s) as i32 });
+            window::set_filter_glass(false);
+            self.glass.layout(self.hwnd);
+            return false;
+        }
+        let _ = find::<ColumnDefinition>(&self.root, "FilterControl_LeftPadding").and_then(|c| c.SetWidth(GridLength { Value: 56.0, GridUnitType: GridUnitType::Pixel }));
+        window::set_filter_glass(!self.filter_focused);
+        true
+    }
+
     fn update_title_layout(&mut self) {
+        if !self.update_search_ui() {
+            return;
+        }
+        let _ = self.root.UpdateLayout();
         // FilterControl_LayoutUpdated 0x1401007d8: the box is centred in the space right of the
         // title: middle = (grid width - title width - left padding - box width) / 2. The grid
         // ends 163 DIPs before the window edge (observed at 860 px: box at x 269-559).
@@ -1374,6 +1433,10 @@ impl Shell {
                 self.apply_filter();
             }
             Ev::FocusFilter => {
+                if self.minimal && !self.search_expanded {
+                    self.search_expanded = true;
+                    self.update_title_layout();
+                }
                 self.filter_focus_requested = true;
                 let _ = self.filter.cast::<tm_xaml::Windows::UI::Xaml::Controls::Control>().and_then(|c| c.Focus(FocusState::Keyboard));
                 let _ = self.filter.SelectAll();
@@ -1389,6 +1452,11 @@ impl Shell {
                 // The original's box sits in a FocusProxyButton, so XAML's own focus restore
                 // (window activation, theme change) never lands in it; only Ctrl+F, a click
                 // (through the filter glass) or Tab do. Other focus goes back to the page's list.
+                // A focused box can report focus again (the TextBox's inner parts); only
+                // transitions count.
+                if focused && self.filter_focused {
+                    return;
+                }
                 let requested = std::mem::take(&mut self.filter_focus_requested) || FILTER_TAB.with(|c| c.take());
                 if focused && !requested {
                     // The page's list, or on pages without one the selected navigation item.
@@ -1405,10 +1473,14 @@ impl Shell {
                     // Focus is in XAML now; reactivation shouldn't send it back to the list.
                     self.list_had_focus = false;
                 }
-                window::set_filter_glass(!focused);
+                window::set_filter_glass(!focused && !self.minimal);
                 self.glass.layout(self.hwnd);
                 self.filter_focused = focused;
                 self.update_clear_glyph();
+                if !focused && self.minimal && self.search_expanded && self.filter_text().is_empty() {
+                    self.search_expanded = false;
+                    self.update_title_layout();
+                }
                 if focused {
                     self.filter_glass(window::FilterGlass::Leave);
                 }
