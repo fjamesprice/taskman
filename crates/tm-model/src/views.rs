@@ -268,6 +268,13 @@ fn push_node(c: &Ctx, node: &Node, out: &mut Vec<Row>) {
         .filter(|r| r.webview)
         .map(|_| edge_display(c, root, true).unwrap_or_default())
         .unwrap_or_else(|| group_name(root, package_group));
+    // GetFriendlyNameFromWindow on the root names the group once Task Manager's names settle
+    // (observed 2026-10-16: "Discord (6)" for the first minutes, then "General | ... - Discord
+    // (6)"; "marktext (5)", then "stuff.md (5)"; Firefox, a browser image, keeps "Firefox (40)").
+    let base = match c.windows.get(&root.pid) {
+        Some(w) if !package_group && !is_browser(&root.name) && w.len() == 1 && !w[0].1.is_empty() => w[0].1.clone(),
+        _ => base,
+    };
     // "%1 (%2!d!)" (37023), only when there is more than one member.
     let name = if members.len() > 1 { format!("{base} ({})", members.len()) } else { base };
     row.cells.insert("Name", Cell::text(name));

@@ -1234,7 +1234,7 @@ impl Grid {
             let f_right = gfx.format(FONT, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING, true);
             let f_group = gfx.format(16.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, true);
             let f_total = gfx.format(16.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING, false);
-            let f_glyph = gfx.icon_format(10.0);
+            let f_chevron = gfx.icon_format(12.0);
             let f_leaf = gfx.icon_format(14.0);
             // Measured: a 9 x 5 px chevron with 2 px strokes (`SortAscending` is extra bold),
             // which Segoe Fluent Icons draws at 11 px.
@@ -1293,10 +1293,14 @@ impl Grid {
                     if ci == 0 {
                         let indent = r.depth as f32 * INDENT;
                         if r.expandable {
+                            // observed: ChevronRightSmall / ChevronDownSmall at 12 px with
+                            // grayscale antialiasing (the pixel pattern matches exactly)
                             set(pal.chevron);
-                            utf16(if r.expanded { "\u{E70D}" } else { "\u{E76C}" }, &mut text);
+                            utf16(if r.expanded { "\u{E96E}" } else { "\u{E970}" }, &mut text);
                             let cx = l + CHEVRON_X + indent;
-                            dc.DrawText(&text, &f_glyph, &rect(cx - 6.0, y, cx + 12.0, y + rh), &brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+                            dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+                            dc.DrawText(&text, &f_chevron, &rect(cx - 6.0, y - 0.5, cx + 12.0, y + rh - 0.5), &brush, D2D1_DRAW_TEXT_OPTIONS_NO_SNAP, DWRITE_MEASURING_MODE_NATURAL);
+                            dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
                         }
                         if let Some(path) = r.icon.as_deref() {
                             if let Some(bmp) = icons.get(if r.row_kind == RowKind::Service { "" } else { path }, icon_px) {

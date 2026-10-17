@@ -202,7 +202,8 @@ impl Palette {
                     row_hover: Rgba(0.0, 0.0, 0.0, 0.0373),
                     row_selected: Rgba(0.0, 0.0, 0.0, 0.0578),
                     selected_text: Rgba::hex(0x1B1B1B),
-                    chevron: Rgba::hex(0x5D5D5D),
+                    // observed: #8B8B8B at full coverage in light (#D9D9D9 in dark)
+                    chevron: Rgba::hex(0x8B8B8B),
                     focus: Rgba::hex(0x000000),
                     scroll_corner: Rgba::hex(0xF0F0F0),
                     heat,
