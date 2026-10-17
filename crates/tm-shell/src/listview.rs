@@ -37,6 +37,15 @@ const SEL_FOC: LIST_VIEW_ITEM_STATE_FLAGS = LIST_VIEW_ITEM_STATE_FLAGS(LVIS_SELE
 
 /// Posted to the main window when the list gains (WPARAM 1) or loses (0) the keyboard focus.
 pub const WM_APP_LIST_FOCUS: u32 = WM_APP + 9;
+/// Posted to the main window for Tab in the list (WPARAM 1: Shift+Tab; LPARAM 1: in the header).
+pub const WM_APP_LIST_TAB: u32 = WM_APP + 10;
+
+fn post_tab(from: HWND, header: bool) {
+    unsafe {
+        let back = windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(windows::Win32::UI::Input::KeyboardAndMouse::VK_SHIFT.0 as i32) < 0;
+        let _ = PostMessageW(Some(GetAncestor(from, GA_ROOT)), WM_APP_LIST_TAB, WPARAM(back as usize), LPARAM(header as isize));
+    }
+}
 
 /// The `TableSetting` layout variant this machine uses (NPU columns present).
 pub const VARIANT: &str = "IsolationWithNpu";
@@ -350,6 +359,18 @@ impl DetailsList {
             let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(self.lv));
         }
         (self.shared.borrow().notify)(ListEvent::Selection);
+    }
+
+    /// The window that holds the list's keyboard focus.
+    pub fn focus_window(&self) -> HWND {
+        self.lv
+    }
+
+    /// Keyboard focus to the header (Tab from the command bar, Shift+Tab from the rows).
+    pub fn focus_header(&self) {
+        unsafe {
+            let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(self.header));
+        }
     }
 
     pub fn focus(&self) {
@@ -742,6 +763,11 @@ unsafe extern "system" fn list_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             let _ = PostMessageW(Some(GetAncestor(hwnd, GA_ROOT)), WM_APP_LIST_FOCUS, WPARAM((msg == WM_SETFOCUS) as usize), LPARAM(0));
         }
     }
+    // observed: Tab goes from the header to the rows and on out of the list; Shift+Tab back
+    if msg == WM_KEYDOWN && wp.0 as u16 == windows::Win32::UI::Input::KeyboardAndMouse::VK_TAB.0 {
+        post_tab(hwnd, false);
+        return LRESULT(0);
+    }
     if msg == WM_NOTIFY {
         let nm = unsafe { &*(lp.0 as *const NMHDR) };
         let header = HWND(unsafe { SendMessageW(hwnd, LVM_GETHEADER, None, None) }.0 as *mut _);
@@ -774,6 +800,16 @@ unsafe extern "system" fn list_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
 
 /// The original subclasses the header (`WdcListViewHeaderProc`) for its right-click menu.
 unsafe extern "system" fn header_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _id: usize, data: usize) -> LRESULT {
+    if msg == WM_KEYDOWN && wp.0 as u16 == windows::Win32::UI::Input::KeyboardAndMouse::VK_TAB.0 {
+        post_tab(hwnd, true);
+        return LRESULT(0);
+    }
+    if msg == WM_SETFOCUS || msg == WM_KILLFOCUS {
+        unsafe {
+            let _ = PostMessageW(Some(GetAncestor(hwnd, GA_ROOT)), WM_APP_LIST_FOCUS, WPARAM((msg == WM_SETFOCUS) as usize), LPARAM(0));
+            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
+        }
+    }
     if msg == WM_CONTEXTMENU || msg == WM_RBUTTONUP {
         let shared = data as *const RefCell<Shared>;
         if !shared.is_null() {

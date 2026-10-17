@@ -161,6 +161,12 @@ enum Ev {
     Pointer(PageId, PtrKind, f32, f32),
     Header(PageId, PtrKind, f32, f32),
     GridFocus(PageId, bool),
+    /// Tab from the XAML content reached the page's list (true: forward, onto its header).
+    EnterList(bool),
+    /// Tab (true) or Shift+Tab past the end of the island's tab order.
+    IslandBoundary(bool),
+    /// Tab out of the list: focus the XAML element it leaves to (true: backward).
+    FocusAfterList(bool),
     List(ListEvent),
     /// The Select columns dialog closed (true: OK).
     ColumnsDialogDone(bool),
@@ -257,6 +263,9 @@ struct Shell {
     columns_dialog: Option<(tm_xaml::Windows::UI::Xaml::Controls::ContentDialog, Vec<(u32, tm_xaml::Windows::UI::Xaml::Controls::CheckBox)>)>,
     /// The list's access window had the keyboard focus when the window was deactivated.
     list_had_focus: bool,
+    /// Tab out of the list is under way: XAML's focus restore lands on the list's
+    /// ScrollViewer when the island takes the focus, which must not send it back to the list.
+    leaving_list: bool,
     first_frame_ms: Option<f64>,
     populated_ms: Option<f64>,
     data_count: u64,
@@ -342,6 +351,26 @@ pub fn run(cfg: Config) -> Result<i32> {
     let root: FrameworkElement = XamlReader::Load(&HSTRING::from(tm_res::localize(tm_res::xaml::SHELL)))?.cast()?;
     root.SetRequestedTheme(element_theme(mode))?;
     source.SetContent(&root)?;
+    // Tab past the island's last element or Shift+Tab past its first: on into the page's list,
+    // its header forward and its rows backward (see on_getting_focus).
+    source.TakeFocusRequested(&TypedEventHandler::new(|_: Ref<DesktopWindowXamlSource>, a: Ref<tm_xaml::Windows::UI::Xaml::Hosting::DesktopWindowXamlSourceTakeFocusRequestedEventArgs>| {
+        use tm_xaml::Windows::UI::Xaml::Hosting::XamlSourceFocusNavigationReason;
+        if let Some(r) = a.as_ref().and_then(|a| a.Request().ok()).and_then(|r| r.Reason().ok()) {
+            // Into the list: take the focus now, before the island hands it to the frame.
+            let into_list = TAB_STOPS.with(|t| {
+                let t = t.borrow();
+                let focused = |e: &Option<tm_xaml::Windows::UI::Xaml::DependencyObject>| e.as_ref().and_then(|e| e.cast::<tm_xaml::Windows::UI::Xaml::Controls::Control>().ok()).and_then(|c| c.FocusState().ok()).is_some_and(|f| f != FocusState::Unfocused);
+                (t.list && !focused(&t.filter) && !focused(&t.proxy)).then_some(t.list_window)
+            });
+            if let Some(h) = into_list.filter(|h| !h.is_invalid()) {
+                unsafe {
+                    let _ = SetFocus(Some(h));
+                }
+            }
+            post(Ev::IslandBoundary(r != XamlSourceFocusNavigationReason::Last));
+        }
+        Ok(())
+    }))?;
     log!("shell XAML loaded");
 
     let nav: NavigationView = find(&root, "Nav")?;
@@ -447,6 +476,7 @@ pub fn run(cfg: Config) -> Result<i32> {
         search_expanded: false,
         columns_dialog: None,
         list_had_focus: true,
+        leaving_list: false,
         first_frame_ms: None,
         populated_ms: None,
         data_count: 0,
@@ -498,6 +528,104 @@ pub fn run(cfg: Config) -> Result<i32> {
 }
 
 /// The first element named `name` under `root` in the visual tree.
+/// The XAML tab stops the Tab order is built around (set by the shell, read by the
+/// GettingFocus handler without borrowing the shell).
+#[derive(Default)]
+struct TabStops {
+    /// The navigation view, for its Settings item (created once its template is applied).
+    nav: Option<NavigationView>,
+    filter: Option<tm_xaml::Windows::UI::Xaml::DependencyObject>,
+    /// The search box's second stop (FilterControl_ProxyStop).
+    proxy: Option<tm_xaml::Windows::UI::Xaml::DependencyObject>,
+    command_bar: Option<tm_xaml::Windows::UI::Xaml::DependencyObject>,
+    /// The page has a list the order continues into.
+    list: bool,
+    /// The window that takes the list's keyboard focus.
+    list_window: HWND,
+}
+
+thread_local! {
+    static TAB_STOPS: std::cell::RefCell<TabStops> = std::cell::RefCell::new(TabStops::default());
+}
+
+fn same(a: &tm_xaml::Windows::UI::Xaml::DependencyObject, b: &tm_xaml::Windows::UI::Xaml::DependencyObject) -> bool {
+    a.cast::<windows::core::IUnknown>().ok() == b.cast::<windows::core::IUnknown>().ok()
+}
+
+/// `e` is `scope` or inside it.
+fn within(e: &Option<tm_xaml::Windows::UI::Xaml::DependencyObject>, scope: &Option<tm_xaml::Windows::UI::Xaml::DependencyObject>) -> bool {
+    use tm_xaml::Windows::UI::Xaml::Media::VisualTreeHelper;
+    let (Some(e), Some(scope)) = (e, scope) else { return false };
+    let mut cur = Some(e.clone());
+    while let Some(c) = cur {
+        if same(&c, scope) {
+            return true;
+        }
+        cur = VisualTreeHelper::GetParent(&c).ok();
+    }
+    false
+}
+
+/// Keyboard Tab order as in the original (observed with UIA focus tracking on Processes):
+/// navigation toggle, the selected navigation item, Settings, the search box, the command
+/// bar, then the list's header item and its row, and round to the toggle. The clone's single
+/// island orders the title bar first, so the moves across those groups are redirected here;
+/// leaving the command bar forward or the toggle backward enters the list.
+fn on_getting_focus(a: &tm_xaml::Windows::UI::Xaml::Input::GettingFocusEventArgs) -> Result<()> {
+    use tm_xaml::Windows::UI::Xaml::Input::{FocusInputDeviceKind, FocusManager, FocusNavigationDirection};
+    if a.InputDevice()? != FocusInputDeviceKind::Keyboard {
+        return Ok(());
+    }
+    let dir = a.Direction()?;
+    let next = dir == FocusNavigationDirection::Next;
+    if !next && dir != FocusNavigationDirection::Previous {
+        return Ok(());
+    }
+    let old = a.OldFocusedElement().ok();
+    let new = a.NewFocusedElement().ok();
+    TAB_STOPS.with(|t| -> Result<()> {
+        let t = t.borrow();
+        let settings: Option<tm_xaml::Windows::UI::Xaml::DependencyObject> = t.nav.as_ref().and_then(|n| n.SettingsItem().ok()).and_then(|i| i.cast().ok());
+        let redirect = |to: Option<tm_xaml::Windows::UI::Xaml::DependencyObject>| -> Result<()> {
+            if let Some(to) = to {
+                a.TrySetNewFocusedElement(&to)?;
+            }
+            Ok(())
+        };
+        // Tab into the menu items lands on the selected item (observed both ways).
+        let sel: Option<tm_xaml::Windows::UI::Xaml::DependencyObject> = t.nav.as_ref().and_then(|n| n.SelectedItem().ok()).and_then(|i| i.cast().ok());
+        let menu_item = |e: &Option<tm_xaml::Windows::UI::Xaml::DependencyObject>| e.as_ref().and_then(|e| e.cast::<NavigationViewItemBase>().ok()).is_some() && !within(e, &settings);
+        let entering_menu = menu_item(&new) && !menu_item(&old) && sel.is_some() && !within(&new, &sel);
+        let enter = |header: bool| -> Result<()> {
+            a.TryCancel()?;
+            post(Ev::EnterList(header));
+            Ok(())
+        };
+        if entering_menu {
+            redirect(sel.clone())?;
+        } else if next {
+            if within(&old, &settings) {
+                redirect(t.filter.clone())?;
+            } else if within(&old, &t.filter) && !within(&new, &t.proxy) {
+                redirect(t.proxy.clone())?;
+            } else if within(&old, &t.proxy) {
+                redirect(t.command_bar.as_ref().and_then(|c| FocusManager::FindFirstFocusableElement(c).ok()))?;
+            } else if within(&old, &t.command_bar) && !within(&new, &t.command_bar) && t.list {
+                enter(true)?;
+            }
+        } else if within(&old, &t.command_bar) && !within(&new, &t.command_bar) {
+            redirect(t.proxy.clone())?;
+        } else if within(&old, &t.proxy) && !within(&new, &t.filter) {
+            redirect(t.filter.clone())?;
+        } else if within(&old, &t.filter) && !within(&new, &t.filter) {
+            redirect(settings)?;
+        } else if old.as_ref().and_then(|o| o.cast::<FrameworkElement>().ok()).and_then(|f| f.Name().ok()).is_some_and(|n| n == "TogglePaneButton") && t.list {
+            enter(false)?;
+        }
+        Ok(())
+    })
+}
+
 fn find_descendant(root: &tm_xaml::Windows::UI::Xaml::DependencyObject, name: &str) -> Option<tm_xaml::Windows::UI::Xaml::DependencyObject> {
     use tm_xaml::Windows::UI::Xaml::Media::VisualTreeHelper;
     let n = VisualTreeHelper::GetChildrenCount(root).ok()?;
@@ -606,6 +734,18 @@ fn wire_shell(root: &FrameworkElement, nav: &NavigationView, filter: &TextBox, t
     }))?;
     nav.PaneClosed(&TypedEventHandler::new(|_: Ref<NavigationView>, _: Ref<IInspectable>| {
         post(Ev::PaneOpened(false));
+        Ok(())
+    }))?;
+    TAB_STOPS.with(|t| {
+        let mut t = t.borrow_mut();
+        t.nav = Some(nav.clone());
+        t.filter = filter.cast().ok();
+        t.proxy = find::<FrameworkElement>(root, "FilterControl_ProxyStop").ok().and_then(|p| p.cast().ok());
+    });
+    root.GettingFocus(&TypedEventHandler::new(|_: Ref<UIElement>, a: Ref<tm_xaml::Windows::UI::Xaml::Input::GettingFocusEventArgs>| {
+        if let Some(a) = a.as_ref() {
+            let _ = on_getting_focus(a);
+        }
         Ok(())
     }))?;
     filter.TextChanged(&TextChangedEventHandler::new(|_: Ref<IInspectable>, _: Ref<TextChangedEventArgs>| {
@@ -811,6 +951,17 @@ impl Shell {
         root.SetVisibility(Visibility::Collapsed)?;
         self.page_host.Children()?.Append(&root)?;
         wire_common(&root)?;
+        // observed: the original's primary commands are one tab stop (Tab enters at the first,
+        // Shift+Tab at the last), "More app bar" another
+        if let Ok(bar) = find::<FrameworkElement>(&root, "CommandBar") {
+            let b2 = bar.clone();
+            bar.Loaded(&RoutedEventHandler::new(move |_, _| {
+                if let Some(items) = b2.cast().ok().and_then(|d| find_descendant(&d, "PrimaryItemsControl")).and_then(|i| i.cast::<UIElement>().ok()) {
+                    let _ = items.SetTabFocusNavigation(tm_xaml::Windows::UI::Xaml::Input::KeyboardNavigationMode::Once);
+                }
+                Ok(())
+            }))?;
+        }
         let content = match p {
             PageId::Processes => {
                 let npu = tm_data::features::Features::read().npu.enabled;
@@ -903,6 +1054,21 @@ impl Shell {
             }
         }
         self.current = Some(p);
+        if let Some(pg) = self.pages.get(&p) {
+            let bar = find::<FrameworkElement>(&pg.root, "CommandBar").ok().and_then(|b| b.cast().ok());
+            let list = matches!(pg.content, Content::Grid(_) | Content::Details(_));
+            let list_window = match &pg.content {
+                Content::Grid(g) => g.focus_window(),
+                Content::Details(l) => l.focus_window(),
+                _ => HWND::default(),
+            };
+            TAB_STOPS.with(|t| {
+                let mut t = t.borrow_mut();
+                t.command_bar = bar;
+                t.list = list;
+                t.list_window = list_window;
+            });
+        }
         // The page's list takes the focus, at start-up and after every navigation (observed:
         // the sorted header item on Processes and App history, the list on Details and
         // Services; Settings leaves it on the navigation item). At start-up XAML would otherwise
@@ -1625,12 +1791,78 @@ impl Shell {
                     }
                 }
             }
-            Ev::GridFocus(p, f) => {
-                // XAML focus reached the list's ScrollViewer (Tab): the list's keyboard focus
-                // lives in its access window, as the original's lives in its DirectUI window.
-                if f {
-                    if let Some(g) = self.grid_mut(p) {
+            Ev::IslandBoundary(forward) => {
+                use tm_xaml::Windows::UI::Xaml::Controls::Control;
+                // Tab from the search box's second stop (last in the clone's tree) goes on to
+                // the command bar.
+                let in_proxy = find::<Control>(&self.root, "FilterControl_ProxyStop").ok().and_then(|c| c.FocusState().ok()).is_some_and(|f| f != FocusState::Unfocused);
+                if forward && in_proxy {
+                    let first = TAB_STOPS.with(|t| t.borrow().command_bar.as_ref().and_then(|c| tm_xaml::Windows::UI::Xaml::Input::FocusManager::FindFirstFocusableElement(c).ok()));
+                    if let Some(c) = first.and_then(|f| f.cast::<Control>().ok()) {
+                        unsafe {
+                            let _ = SetFocus(Some(self.island));
+                        }
+                        let _ = c.Focus(FocusState::Keyboard);
+                        return;
+                    }
+                }
+                // Shift+Tab from the search box (first in the clone's tree) goes to Settings.
+                let in_filter = self.filter.cast::<Control>().ok().and_then(|c| c.FocusState().ok()).is_some_and(|f| f != FocusState::Unfocused);
+                if !forward && in_filter {
+                    if let Some(c) = self.nav.SettingsItem().ok().and_then(|i| i.cast::<Control>().ok()) {
+                        unsafe {
+                            let _ = SetFocus(Some(self.island));
+                        }
+                        let _ = c.Focus(FocusState::Keyboard);
+                    }
+                } else if TAB_STOPS.with(|t| t.borrow().list) {
+                    post(Ev::EnterList(forward));
+                }
+            }
+            Ev::FocusAfterList(back) => {
+                use tm_xaml::Windows::UI::Xaml::Controls::Control;
+                self.leaving_list = false;
+                let target = if back {
+                    TAB_STOPS.with(|t| t.borrow().command_bar.as_ref().and_then(|c| tm_xaml::Windows::UI::Xaml::Input::FocusManager::FindLastFocusableElement(c).ok()))
+                } else {
+                    self.nav.cast().ok().and_then(|n| find_descendant(&n, "TogglePaneButton"))
+                };
+                let moved = target.and_then(|t| t.cast::<Control>().ok()).is_some_and(|c| c.Focus(FocusState::Keyboard).unwrap_or(false));
+                if !moved {
+                    let reason = if back { tm_xaml::Windows::UI::Xaml::Hosting::XamlSourceFocusNavigationReason::Last } else { tm_xaml::Windows::UI::Xaml::Hosting::XamlSourceFocusNavigationReason::First };
+                    if let Ok(r) = tm_xaml::Windows::UI::Xaml::Hosting::XamlSourceFocusNavigationRequest::CreateInstance(reason) {
+                        let _ = self.source.NavigateFocus(&r);
+                    }
+                }
+            }
+            Ev::EnterList(header) => {
+                match self.current.and_then(|p| self.pages.get_mut(&p)).map(|pg| &mut pg.content) {
+                    Some(Content::Grid(g)) => {
+                        g.enter(header);
                         g.focus();
+                    }
+                    Some(Content::Details(l)) => {
+                        if header {
+                            l.focus_header();
+                        } else {
+                            l.focus();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ev::GridFocus(p, f) => {
+                // XAML focus reached the list's ScrollViewer (a click, or XAML's restore): the
+                // list's keyboard focus lives in its access window, as the original's lives in
+                // its DirectUI window.
+                // GotFocus comes asynchronously: act only if the ScrollViewer still has the
+                // focus (on a Tab out of the list it has already moved on).
+                if f && !self.leaving_list {
+                    if let Some(g) = self.grid_mut(p) {
+                        let still = g.scroller().cast::<tm_xaml::Windows::UI::Xaml::Controls::Control>().ok().and_then(|c| c.FocusState().ok()).is_some_and(|s| s != FocusState::Unfocused);
+                        if still {
+                            g.focus();
+                        }
                     }
                 }
             }
@@ -1694,20 +1926,19 @@ impl Shell {
         }
     }
 
-    /// Tab out of the list: into the XAML content, first element forward, the filter box back.
+    /// Tab out of the list into the XAML content (observed): forward to the navigation toggle,
+    /// backward to the command bar's last element ("More app bar").
     fn leave_list(&mut self, back: bool) {
         self.list_had_focus = false;
-        if back {
-            self.filter_focus_requested = true;
-            let _ = self.filter.cast::<tm_xaml::Windows::UI::Xaml::Controls::Control>().and_then(|c| c.Focus(FocusState::Keyboard));
-        } else {
-            unsafe {
-                let _ = SetFocus(Some(self.island));
-            }
-            if let Ok(r) = tm_xaml::Windows::UI::Xaml::Hosting::XamlSourceFocusNavigationRequest::CreateInstance(tm_xaml::Windows::UI::Xaml::Hosting::XamlSourceFocusNavigationReason::First) {
-                let _ = self.source.NavigateFocus(&r);
-            }
+        if let Some(g) = self.current.and_then(|p| self.grid_mut(p)) {
+            g.leave_cells();
         }
+        self.leaving_list = true;
+        unsafe {
+            let _ = SetFocus(Some(self.island));
+        }
+        // After XAML's own focus restore, which the island runs when it gets the focus.
+        post(Ev::FocusAfterList(back));
     }
 
     /// Actions UI Automation clients asked for.
@@ -2085,10 +2316,24 @@ fn with_shell<R>(f: impl FnOnce(&mut Shell) -> R) -> Option<R> {
     })
 }
 
+/// Retries events the shell was too busy to take (see drain_events).
+const EVENTS_RETRY_TIMER: usize = 0x7E57;
+
 fn drain_events() {
     loop {
         let ev = EVENTS.with(|q| q.borrow_mut().pop_front());
         let Some(ev) = ev else { break };
+        // The shell is busy (an event raised from inside one of its own XAML calls, such as
+        // TakeFocusRequested during PreTranslateMessage): keep the event and come back for it.
+        if !SHELL.with(|c| c.try_borrow_mut().is_ok()) {
+            EVENTS.with(|q| q.borrow_mut().push_front(ev));
+            let h = MAIN_HWND.with(|c| c.get());
+            unsafe {
+                // a timer rather than a message, so a modal loop inside the shell doesn't spin
+                SetTimer(Some(h), EVENTS_RETRY_TIMER, 10, None);
+            }
+            return;
+        }
         if with_shell(|sh| sh.handle(ev)).is_none() {
             break;
         }
@@ -2115,11 +2360,20 @@ fn message_loop() -> i32 {
                     continue;
                 }
             }
-            let handled = with_shell(|sh| {
-                let mut h = windows_core::BOOL(0);
-                sh.native2.PreTranslateMessage(&msg, &mut h).is_ok() && h.as_bool()
-            })
-            .unwrap_or(false);
+            // Keys for the lists' own windows skip XAML: its PreTranslateMessage takes Tab even
+            // when another window has the focus and moves the focus within the island.
+            let ours = (WM_KEYFIRST..=WM_KEYLAST).contains(&msg.message) && {
+                let mut cls = [0u16; 32];
+                let n = GetClassNameW(msg.hwnd, &mut cls);
+                let c = &cls[..n.max(0) as usize];
+                c == crate::duihost::DIRECT_UI_HWND.as_wide() || c == windows::core::w!("SysListView32").as_wide() || c == windows::core::w!("SysHeader32").as_wide()
+            };
+            let handled = !ours
+                && with_shell(|sh| {
+                    let mut h = windows_core::BOOL(0);
+                    sh.native2.PreTranslateMessage(&msg, &mut h).is_ok() && h.as_bool()
+                })
+                .unwrap_or(false);
             if !handled {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
@@ -2232,6 +2486,20 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 drain_events();
                 LRESULT(0)
             }
+            crate::listview::WM_APP_LIST_TAB => {
+                let (back, in_header) = (wp.0 != 0, lp.0 != 0);
+                with_shell(|sh| {
+                    let Some(l) = sh.details() else { return };
+                    match (in_header, back) {
+                        (true, false) => l.focus(),
+                        (false, true) => l.focus_header(),
+                        (true, true) => sh.leave_list(true),
+                        (false, false) => sh.leave_list(false),
+                    }
+                });
+                drain_events();
+                LRESULT(0)
+            }
             crate::listview::WM_APP_LIST_FOCUS => {
                 let on = wp.0 != 0;
                 with_shell(|sh| {
@@ -2247,9 +2515,14 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 let vk = wp.0 as u16;
                 use windows::Win32::UI::Input::KeyboardAndMouse::VK_TAB;
                 if vk == VK_TAB.0 {
-                    // Tab leaves the list for the XAML content.
+                    // Tab between the header and the rows, or out to the XAML content.
                     let back = GetKeyState(VK_SHIFT.0 as i32) < 0;
-                    with_shell(|sh| sh.leave_list(back));
+                    with_shell(|sh| {
+                        let leave = sh.grid_mut(PageId::Processes).and_then(|g| g.tab(back));
+                        if let Some(b) = leave {
+                            sh.leave_list(b);
+                        }
+                    });
                 } else {
                     let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
                     use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -2352,6 +2625,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 DefWindowProcW(hwnd, msg, wp, lp)
             }
             WM_APP_EVENTS => {
+                drain_events();
+                LRESULT(0)
+            }
+            WM_TIMER if wp.0 == EVENTS_RETRY_TIMER => {
+                let _ = KillTimer(Some(hwnd), EVENTS_RETRY_TIMER);
                 drain_events();
                 LRESULT(0)
             }

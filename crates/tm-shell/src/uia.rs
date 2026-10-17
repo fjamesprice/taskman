@@ -129,11 +129,53 @@ pub struct Model {
     pub index: HashMap<String, usize>,
     pub selected: Option<usize>,
     pub focused: bool,
+    /// The selected row's name while one of its cells has the keyboard focus ("Status, ").
+    pub cell_name: Option<String>,
+    /// The header item with the keyboard focus (column id), while the header has it.
+    pub hdr_focus: Option<String>,
     /// Displayed rows in order (for Grid.GetItem).
     pub shown: Vec<usize>,
 }
 
 pub type Shared = Arc<Mutex<Model>>;
+
+/// Width of a Name cell's text in the grid's font (Segoe UI 12 DIPs), for the cell's
+/// automation rectangle; measured on demand and cached.
+fn text_width(t: &str) -> f32 {
+    use windows::Win32::Graphics::DirectWrite::*;
+    static CACHE: Mutex<Option<(IDWriteFactory, IDWriteTextFormat, HashMap<String, f32>)>> = Mutex::new(None);
+    let mut g = CACHE.lock().unwrap();
+    if g.is_none() {
+        let made = unsafe {
+            DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED).and_then(|f| {
+                let fmt = f.CreateTextFormat(w!("Segoe UI"), None, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 12.0, w!("en-us"))?;
+                Ok((f, fmt, HashMap::new()))
+            })
+        };
+        match made {
+            Ok(v) => *g = Some(v),
+            Err(_) => return 0.0,
+        }
+    }
+    let (f, fmt, cache) = g.as_mut().unwrap();
+    if let Some(&w) = cache.get(t) {
+        return w;
+    }
+    let w16: Vec<u16> = t.encode_utf16().collect();
+    let w = unsafe {
+        f.CreateTextLayout(&w16, &*fmt, 10000.0, 100.0).and_then(|l| {
+            let mut m = DWRITE_TEXT_METRICS::default();
+            l.GetMetrics(&mut m)?;
+            Ok(m.widthIncludingTrailingWhitespace)
+        })
+    }
+    .unwrap_or(0.0);
+    if cache.len() > 4096 {
+        cache.clear();
+    }
+    cache.insert(t.to_string(), w);
+    w
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Node {
@@ -318,25 +360,51 @@ impl Model {
                 let last = g.items.iter().rev().filter_map(|&i| row(&self.items[i].key)).next().unwrap_or(first);
                 (0.0, first.0 - 38.0, self.view.0, last.0 + last.1)
             }
-            Node::Item(k) | Node::Details(k) => {
+            // observed (native UI Automation on the original): a top-level item starts 1 px in,
+            // a child item 30 px further in per level; each item's "Row details" pane starts
+            // 30 px into the item; all end 1 px past the last column; an expanded item spans its
+            // children
+            Node::Item(k) => {
+                let it = self.item(k)?;
                 let (y, h) = row(k)?;
-                (0.0, y, self.view.0, y + h)
+                let bottom = it.children.iter().rev().filter_map(|&i| row(&self.items[i].key)).next().filter(|_| it.expanded).map_or(y + h, |(cy, ch)| cy + ch);
+                (self.item_left(it) - self.scroll.0, y, self.end() + 1.0 - self.scroll.0, bottom)
+            }
+            Node::Details(k) => {
+                let it = self.item(k)?;
+                let (y, h) = row(k)?;
+                (self.item_left(it) + 30.0 - self.scroll.0, y, self.end() + 1.0 - self.scroll.0, y + h)
             }
             Node::Clipped(k) => {
                 let it = self.item(k)?;
                 let first = it.children.first().and_then(|&i| row(&self.items[i].key))?;
                 let last = it.children.iter().rev().filter_map(|&i| row(&self.items[i].key)).next().unwrap_or(first);
-                (0.0, first.0, self.view.0, last.0 + last.1)
+                (self.item_left(it) + 30.0 - self.scroll.0, first.0, self.end() + 1.0 - self.scroll.0, last.0 + last.1)
             }
+            // a 16 px column of the row's height, 6 px into Row details on a top-level row
             Node::Icon(k) => {
+                let it = self.item(k)?;
                 let (y, h) = row(k)?;
-                let x = 37.0 - self.scroll.0;
-                (x, y + (h - 16.0) / 2.0, x + 16.0, y + (h + 16.0) / 2.0)
+                let x = self.icon_left(it) - self.scroll.0;
+                (x, y, x + 16.0, y + h)
             }
+            // Name: from the icon as wide as its text, up to 18 px before the column's end;
+            // Status: the column less 48 px (the status icon's place); others: the column less
+            // its separator
             Node::Cell(k, c) => {
+                let it = self.item(k)?;
                 let (y, h) = row(k)?;
                 let col = self.columns.get(*c)?;
-                (col.x0 - self.scroll.0, y, col.x1 - self.scroll.0, y + h)
+                let (l, r) = if col.id == "TmColFriendlyName" {
+                    let l = self.icon_left(it) + 16.0;
+                    let w = text_width(it.cells.get(*c).map(String::as_str).unwrap_or(""));
+                    (l, (l + w.ceil()).min(col.x1 - 18.0).max(l))
+                } else if col.id == "TmColAppStatus" {
+                    (col.x0, (col.x1 - 48.0).max(col.x0))
+                } else {
+                    (col.x0, (col.x1 - 1.0).max(col.x0))
+                };
+                (l - self.scroll.0, y, r - self.scroll.0, y + h)
             }
             // the leaf as drawn: 22 px at the Status cell's right edge
             Node::StatusIcon(k) => {
@@ -345,6 +413,29 @@ impl Model {
                 (col.x1 - self.scroll.0 - 30.0, y, col.x1 - self.scroll.0 - 8.0, y + h)
             }
         })
+    }
+
+    /// Total column width (the last column's right edge).
+    fn end(&self) -> f32 {
+        self.columns.last().map_or(0.0, |c| c.x1)
+    }
+
+    fn depth(&self, it: &Item) -> usize {
+        let mut d = 0;
+        let mut p = it.parent;
+        while let Some(i) = p {
+            d += 1;
+            p = self.items.get(i).and_then(|x| x.parent);
+        }
+        d
+    }
+
+    fn item_left(&self, it: &Item) -> f32 {
+        1.0 + 30.0 * self.depth(it) as f32
+    }
+
+    fn icon_left(&self, it: &Item) -> f32 {
+        self.item_left(it) + 30.0 + if it.parent.is_none() { 6.0 } else { 0.0 }
     }
 
     fn screen_rect(&self, n: &Node) -> UiaRect {
@@ -440,7 +531,10 @@ impl IRawElementProviderSimple_Impl for Provider_Impl {
                 // Observed "Processes" (the page title), not the UIFILE default 37208.
                 Node::Grid => s(tm_res::s("ProcessesPage_TitleString/Text")),
                 Node::Group(id) => s(&m.groups.iter().find(|g| g.id == *id).map(|g| g.name.clone()).unwrap_or_default()),
-                Node::Item(k) => s(&m.item(k).map(|i| i.name.clone()).unwrap_or_default()),
+                Node::Item(k) => match (&m.cell_name, m.selected.and_then(|i| m.items.get(i))) {
+                    (Some(c), Some(sel)) if &sel.key == k => s(c),
+                    _ => s(&m.item(k).map(|i| i.name.clone()).unwrap_or_default()),
+                },
                 Node::Details(_) => s(tm_res::mui(37201)),
                 Node::Icon(_) => s("Icon"),
                 Node::Clipped(_) => s(""),
@@ -509,7 +603,14 @@ impl IRawElementProviderSimple_Impl for Provider_Impl {
                 _ => VARIANT::default(),
             },
             UIA_IsKeyboardFocusablePropertyId => VARIANT::from(matches!(n, Node::Item(_) | Node::HeaderItem(_) | Node::Grid | Node::StatusIcon(_))),
-            UIA_HasKeyboardFocusPropertyId => VARIANT::from(m.focused && matches!(n, Node::Item(k) if m.selected.and_then(|i| m.items.get(i)).is_some_and(|it| &it.key == k))),
+            UIA_HasKeyboardFocusPropertyId => VARIANT::from(
+                m.focused
+                    && match n {
+                        Node::HeaderItem(id) => m.hdr_focus.as_ref() == Some(id),
+                        Node::Item(k) => m.hdr_focus.is_none() && m.selected.and_then(|i| m.items.get(i)).is_some_and(|it| &it.key == k),
+                        _ => false,
+                    },
+            ),
             UIA_IsOffscreenPropertyId => VARIANT::from(m.offscreen(n)),
             UIA_IsEnabledPropertyId => VARIANT::from(true),
             _ => VARIANT::default(),
@@ -641,9 +742,17 @@ impl IRawElementProviderFragmentRoot_Impl for Provider_Impl {
     }
 
     fn GetFocus(&self) -> windows::core::Result<IRawElementProviderFragment> {
-        let key = self.with(|m| if m.focused { m.selected.and_then(|i| m.items.get(i)).map(|it| it.key.clone()) } else { None });
-        match key {
-            Some(k) => Ok(fragment(Node::Item(k), &self.model)),
+        let node = self.with(|m| {
+            if !m.focused {
+                None
+            } else if let Some(id) = &m.hdr_focus {
+                Some(Node::HeaderItem(id.clone()))
+            } else {
+                m.selected.and_then(|i| m.items.get(i)).map(|it| Node::Item(it.key.clone()))
+            }
+        });
+        match node {
+            Some(n) => Ok(fragment(n, &self.model)),
             None => Err(windows::core::Error::empty()),
         }
     }
@@ -981,6 +1090,30 @@ impl Access {
             if focused {
                 let _ = UiaRaiseAutomationEvent(&p, UIA_AutomationFocusChangedEventId);
             }
+        }
+    }
+
+    /// The item's name changed (a cell took or left the keyboard focus).
+    pub fn name_changed(&self, key: &str) {
+        if !Self::listening() {
+            return;
+        }
+        let p = provider(Node::Item(key.to_string()), &self.model);
+        let name = self.model.lock().unwrap().cell_name.clone();
+        let name = name.unwrap_or_else(|| self.model.lock().unwrap().item(key).map(|i| i.name.clone()).unwrap_or_default());
+        unsafe {
+            let _ = UiaRaiseAutomationPropertyChangedEvent(&p, UIA_NamePropertyId, &VARIANT::default(), &VARIANT::from(BSTR::from(name.as_str())));
+        }
+    }
+
+    /// The keyboard focus moved to a header item.
+    pub fn header_focused(&self, id: &str) {
+        if !Self::listening() {
+            return;
+        }
+        let p = provider(Node::HeaderItem(id.to_string()), &self.model);
+        unsafe {
+            let _ = UiaRaiseAutomationEvent(&p, UIA_AutomationFocusChangedEventId);
         }
     }
 

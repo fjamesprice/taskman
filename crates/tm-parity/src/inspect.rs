@@ -253,6 +253,18 @@ impl IUIAutomationFocusChangedEventHandler_Impl for FocusHandler_Impl {
     }
 }
 
+#[implement(IUIAutomationPropertyChangedEventHandler)]
+struct NameHandler;
+
+impl IUIAutomationPropertyChangedEventHandler_Impl for NameHandler_Impl {
+    fn HandlePropertyChangedEvent(&self, sender: windows::core::Ref<IUIAutomationElement>, _id: UIA_PROPERTY_ID, v: &windows::Win32::System::Variant::VARIANT) -> windows::core::Result<()> {
+        let n = BSTR::try_from(v).map(|b| b.to_string()).unwrap_or_default();
+        let who = sender.as_ref().map(|e| unsafe { e.CurrentAutomationId().map(|b| b.to_string()).unwrap_or_default() }).unwrap_or_default();
+        EVENTS.lock().unwrap().push(format!("name -> {n:?} on {who}"));
+        Ok(())
+    }
+}
+
 fn vk_of(name: &str) -> (bool, u16) {
     let (shift, k) = match name.strip_prefix("shift+") {
         Some(k) => (true, k),
@@ -337,17 +349,40 @@ pub fn cmd_keys(args: &[String]) {
         if let Ok(f) = u.GetFocusedElement() {
             println!("start: {}", describe(&f));
         }
+        // Name changes of the focused element (the original renames its row to the focused
+        // cell instead of moving the focus).
+        let names: IUIAutomationPropertyChangedEventHandler = NameHandler.into();
+        if let Ok(root) = u.ElementFromHandle(h) {
+            let _ = u.AddPropertyChangedEventHandlerNativeArray(&root, TreeScope_Subtree, None, &names, &[UIA_NamePropertyId]);
+        }
+        let brief = args.iter().any(|a| a == "--brief");
+        let show = |e: &IUIAutomationElement| -> String {
+            if brief {
+                let ct = e.CurrentControlType().map(|c| c.0).unwrap_or(0);
+                format!("{} {:?} id={:?}", control_type_name(ct), e.CurrentName().map(|b| b.to_string()).unwrap_or_default(), e.CurrentAutomationId().map(|b| b.to_string()).unwrap_or_default())
+            } else {
+                describe(e)
+            }
+        };
         for k in keys.split(',').filter(|k| !k.is_empty()) {
             let (shift, vk) = vk_of(k);
             press(shift, vk);
-            std::thread::sleep(std::time::Duration::from_millis(wait));
-            let ev = std::mem::take(&mut *EVENTS.lock().unwrap());
             println!("== {k}");
-            for e in ev {
-                println!("   event: {e}");
+            // Every distinct focused state during the wait, sampled each 25 ms.
+            let mut last = String::new();
+            let t0 = std::time::Instant::now();
+            while t0.elapsed().as_millis() < wait as u128 {
+                if let Ok(f) = u.GetFocusedElement() {
+                    let d = show(&f);
+                    if d != last {
+                        println!("   {:4} ms focus: {d}", t0.elapsed().as_millis());
+                        last = d;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
             }
-            if let Ok(f) = u.GetFocusedElement() {
-                println!("   focus: {}", describe(&f));
+            for e in std::mem::take(&mut *EVENTS.lock().unwrap()) {
+                println!("   event: {e}");
             }
         }
         let _ = u.RemoveAllEventHandlers();

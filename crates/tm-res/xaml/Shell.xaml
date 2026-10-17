@@ -19,100 +19,7 @@
        caption_visuals_hc). -->
   <Border x:Name="HcCaptionFill" Grid.RowSpan="2" Visibility="Collapsed" />
 
-  <!-- Title bar. Everything here except the filter box is a drag region (see window.rs). -->
-  <Grid x:Name="TitleBar" Background="Transparent">
-    <Grid.ColumnDefinitions>
-      <ColumnDefinition x:Name="FilterControl_LeftPadding" Width="56" />
-      <ColumnDefinition x:Name="FilterControl_TitleColumn" Width="Auto" />
-      <ColumnDefinition x:Name="FilterControl_MiddleColumn" Width="0" />
-      <ColumnDefinition x:Name="FilterControl_BoxColumn" Width="Auto" />
-      <ColumnDefinition x:Name="FilterControl_RightColumn" Width="*" />
-    </Grid.ColumnDefinitions>
-    <!-- Minimal mode (below 540 DIPs, observed): the icon moves to x 57 and the title text
-         goes, the navigation's toggle button sits at the left of the title bar and the box
-         shrinks to FilterControl_SearchButton until it is used. -->
-    <Border x:Name="AppIconHost" Grid.ColumnSpan="5" Width="16" Height="16" Margin="18,16,0,0"
-            HorizontalAlignment="Left" VerticalAlignment="Top" />
-    <Button x:Name="FilterControl_SearchButton" Grid.ColumnSpan="5" Visibility="Collapsed"
-            Width="40" Height="32" Margin="79,10,0,0" Padding="0"
-            HorizontalAlignment="Left" VerticalAlignment="Top"
-            Background="Transparent" BorderThickness="0"
-            AutomationProperties.Name="@{TaskManager_Filter_SearchButton_AutomationProperties_Name_V2}"
-            ToolTipService.ToolTip="@{TaskManager_Filter_AutoSuggestBox/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip}">
-      <FontIcon Glyph="&#xE721;" FontFamily="Segoe Fluent Icons" FontSize="16" />
-    </Button>
-    <TextBlock x:Name="FilterControl_AppTitleTextBlock" Grid.Column="1"
-               Text="@{TaskManager_Filter_AppTitleTextBlock/Text}"
-               Style="{StaticResource FilterControl_AppTitleNameStyle}" />
-    <TextBox x:Name="FilterControl_AutoSuggestBox" Grid.Column="3"
-             Width="290" Height="32" VerticalAlignment="Center"
-             Padding="46,5,8,6"
-             PlaceholderText="@{TaskManager_Filter_AutoSuggestBox/PlaceholderText}"
-             AutomationProperties.Name="@{TaskManager_Filter_AutoSuggestBox_AutomationProperties_Name_V2}"
-             ToolTipService.ToolTip="@{TaskManager_Filter_AutoSuggestBox/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip}"
-             IsSpellCheckEnabled="False">
-      <!-- The original's box template (FilterControl.xbf) uses ControlElevationBorderBrush, a
-           lighter top edge, where the stock TextBox draws a bright bottom edge. -->
-      <TextBox.Resources>
-        <ResourceDictionary>
-          <ResourceDictionary.ThemeDictionaries>
-            <ResourceDictionary x:Key="Default">
-              <StaticResource x:Key="TextControlBorderBrush" ResourceKey="ControlElevationBorderBrush" />
-              <StaticResource x:Key="TextControlBorderBrushPointerOver" ResourceKey="ControlElevationBorderBrush" />
-            </ResourceDictionary>
-            <!-- Contrast themes keep WinUI's outline (observed white, ButtonText, in a scheme
-                 whose ButtonFace differs from it). -->
-          </ResourceDictionary.ThemeDictionaries>
-        </ResourceDictionary>
-      </TextBox.Resources>
-    </TextBox>
-    <!-- observed: the original's box shows its clear glyph whenever it holds text, focused or
-         not; while it is focused the TextBox's own delete button takes over. -->
-    <FontIcon x:Name="FilterControl_ClearGlyph" Grid.Column="3" Glyph="&#xE894;" Visibility="Collapsed"
-              FontFamily="Segoe Fluent Icons" FontSize="12"
-              HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,14,1"
-              Foreground="{ThemeResource TextFillColorSecondaryBrush}" IsHitTestVisible="False" />
-    <FontIcon x:Name="FilterControl_SearchGlyph" Grid.Column="3" Glyph="&#xE721;"
-              FontFamily="Segoe Fluent Icons" FontSize="12"
-              HorizontalAlignment="Left" VerticalAlignment="Center" Margin="15,0,0,1"
-              Foreground="{ThemeResource TextFillColorSecondaryBrush}" IsHitTestVisible="False" />
-    <!-- Caption buttons. Input reaches the frame (HTMINBUTTON/HTMAXBUTTON/HTCLOSE, so snap
-         layouts work); window.rs drives the hover and pressed backgrounds. -->
-    <StackPanel x:Name="CaptionButtons" Grid.ColumnSpan="5" Orientation="Horizontal"
-                HorizontalAlignment="Right" VerticalAlignment="Top" IsHitTestVisible="False">
-      <!-- Each button has the Segoe Fluent glyph and, for contrast themes, the system's aliased
-           contrast glyph drawn pixel for pixel (observed in a contrast theme: a 10 x 8 area 18 px
-           from the box's left edge, 9 px from its top; shell.rs caption_visuals_hc). -->
-      <Border x:Name="CaptionMin" Width="46" Height="30" VerticalAlignment="Top" Background="Transparent">
-        <Grid>
-          <FontIcon x:Name="CaptionMinGlyph" FontFamily="Segoe Fluent Icons" FontSize="10" Glyph="&#xE921;" Margin="2,2,0,0" />
-          <Path x:Name="CaptionMinHc" Visibility="Collapsed" Width="10" Height="8" Margin="18,9,0,0"
-                HorizontalAlignment="Left" VerticalAlignment="Top" Data="F1 M0,5 H10 V8 H0 Z" />
-        </Grid>
-      </Border>
-      <Border x:Name="CaptionMax" Width="46" Height="30" VerticalAlignment="Top" Background="Transparent">
-        <Grid>
-          <FontIcon x:Name="CaptionMaxGlyph" FontFamily="Segoe Fluent Icons" FontSize="10" Glyph="&#xE922;" />
-          <Path x:Name="CaptionMaxHc" Visibility="Collapsed" Width="10" Height="8" Margin="18,9,0,0"
-                HorizontalAlignment="Left" VerticalAlignment="Top" Data="F0 M0,0 H10 V8 H0 Z M2,2 V6 H8 V2 Z" />
-          <!-- observed (maximized): a 10 x 10 glyph 17 px from the box's left, 8 from its top: an
-               8 x 8 front square with 2 px strokes and the back square's 1 px top and right -->
-          <Path x:Name="CaptionRestoreHc" Visibility="Collapsed" Width="10" Height="10" Margin="17,8,0,0"
-                HorizontalAlignment="Left" VerticalAlignment="Top" Data="F0 M0,2 H8 V10 H0 Z M2,4 V8 H6 V4 Z M2,0 H10 V1 H2 Z M9,1 H10 V8 H9 Z" />
-        </Grid>
-      </Border>
-      <Border x:Name="CaptionClose" Width="46" Height="30" VerticalAlignment="Top" Background="Transparent">
-        <Grid>
-          <FontIcon x:Name="CaptionCloseGlyph" FontFamily="Segoe Fluent Icons" FontSize="10" Glyph="&#xE8BB;" />
-          <Path x:Name="CaptionCloseHc" Visibility="Collapsed" Width="9" Height="8" Margin="18,9,0,0"
-                HorizontalAlignment="Left" VerticalAlignment="Top"
-                Data="F1 M0,0 H3 V1 H0 Z M6,0 H9 V1 H6 Z M1,1 H4 V2 H1 Z M5,1 H8 V2 H5 Z M2,2 H7 V3 H2 Z M3,3 H6 V5 H3 Z M2,5 H7 V6 H2 Z M1,6 H4 V7 H1 Z M5,6 H8 V7 H5 Z M0,7 H3 V8 H0 Z M6,7 H9 V8 H6 Z" />
-        </Grid>
-      </Border>
-    </StackPanel>
-  </Grid>
-
-  <muxc:NavigationView x:Name="Nav" Grid.Row="1" AutomationProperties.AutomationId="NavigationMenu"
+  <muxc:NavigationView x:Name="Nav" Grid.Row="1" Canvas.ZIndex="1" AutomationProperties.AutomationId="NavigationMenu"
                        IsBackButtonVisible="Collapsed"
                        IsSettingsVisible="True"
                        IsPaneOpen="False"
@@ -184,4 +91,108 @@
 
     <Grid x:Name="PageHost" />
   </muxc:NavigationView>
+
+  <!-- The title bar comes after the navigation view in the tree so that the keyboard Tab order
+       runs pane, search box, page as in the original (whose title bar is a separate island);
+       ZIndex keeps the navigation view (and its overlay pane in Minimal mode) on top. -->
+  <!-- Title bar. Everything here except the filter box is a drag region (see window.rs). -->
+  <Grid x:Name="TitleBar" Background="Transparent">
+    <Grid.ColumnDefinitions>
+      <ColumnDefinition x:Name="FilterControl_LeftPadding" Width="56" />
+      <ColumnDefinition x:Name="FilterControl_TitleColumn" Width="Auto" />
+      <ColumnDefinition x:Name="FilterControl_MiddleColumn" Width="0" />
+      <ColumnDefinition x:Name="FilterControl_BoxColumn" Width="Auto" />
+      <ColumnDefinition x:Name="FilterControl_RightColumn" Width="*" />
+    </Grid.ColumnDefinitions>
+    <!-- Minimal mode (below 540 DIPs, observed): the icon moves to x 57 and the title text
+         goes, the navigation's toggle button sits at the left of the title bar and the box
+         shrinks to FilterControl_SearchButton until it is used. -->
+    <Border x:Name="AppIconHost" Grid.ColumnSpan="5" Width="16" Height="16" Margin="18,16,0,0"
+            HorizontalAlignment="Left" VerticalAlignment="Top" />
+    <Button x:Name="FilterControl_SearchButton" Grid.ColumnSpan="5" Visibility="Collapsed"
+            Width="40" Height="32" Margin="79,10,0,0" Padding="0"
+            HorizontalAlignment="Left" VerticalAlignment="Top"
+            Background="Transparent" BorderThickness="0"
+            AutomationProperties.Name="@{TaskManager_Filter_SearchButton_AutomationProperties_Name_V2}"
+            ToolTipService.ToolTip="@{TaskManager_Filter_AutoSuggestBox/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip}">
+      <FontIcon Glyph="&#xE721;" FontFamily="Segoe Fluent Icons" FontSize="16" />
+    </Button>
+    <TextBlock x:Name="FilterControl_AppTitleTextBlock" Grid.Column="1"
+               Text="@{TaskManager_Filter_AppTitleTextBlock/Text}"
+               Style="{StaticResource FilterControl_AppTitleNameStyle}" />
+    <TextBox x:Name="FilterControl_AutoSuggestBox" Grid.Column="3"
+             Width="290" Height="32" VerticalAlignment="Center"
+             Padding="46,5,8,6"
+             PlaceholderText="@{TaskManager_Filter_AutoSuggestBox/PlaceholderText}"
+             AutomationProperties.Name="@{TaskManager_Filter_AutoSuggestBox_AutomationProperties_Name_V2}"
+             AutomationProperties.AutomationId="TextBox"
+             ToolTipService.ToolTip="@{TaskManager_Filter_AutoSuggestBox/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip}"
+             IsSpellCheckEnabled="False">
+      <!-- The original's box template (FilterControl.xbf) uses ControlElevationBorderBrush, a
+           lighter top edge, where the stock TextBox draws a bright bottom edge. -->
+      <TextBox.Resources>
+        <ResourceDictionary>
+          <ResourceDictionary.ThemeDictionaries>
+            <ResourceDictionary x:Key="Default">
+              <StaticResource x:Key="TextControlBorderBrush" ResourceKey="ControlElevationBorderBrush" />
+              <StaticResource x:Key="TextControlBorderBrushPointerOver" ResourceKey="ControlElevationBorderBrush" />
+            </ResourceDictionary>
+            <!-- Contrast themes keep WinUI's outline (observed white, ButtonText, in a scheme
+                 whose ButtonFace differs from it). -->
+          </ResourceDictionary.ThemeDictionaries>
+        </ResourceDictionary>
+      </TextBox.Resources>
+    </TextBox>
+    <!-- observed: Tab passes the original's box in two steps; on the second (its
+         FilterControl_AutoSuggestBoxProxyButton) UI Automation reports the box again, Edit
+         "Search box" id TextBox. This invisible read-only stop stands in for it. -->
+    <TextBox x:Name="FilterControl_ProxyStop" Grid.Column="3" IsTabStop="True" IsReadOnly="True" Width="0" Height="0" MinWidth="0" MinHeight="0"
+             Opacity="0" Padding="0" BorderThickness="0" HorizontalAlignment="Left" VerticalAlignment="Top" UseSystemFocusVisuals="False"
+             AutomationProperties.Name="@{TaskManager_Filter_AutoSuggestBox_AutomationProperties_Name_V2}"
+             AutomationProperties.AutomationId="TextBox" />
+    <!-- observed: the original's box shows its clear glyph whenever it holds text, focused or
+         not; while it is focused the TextBox's own delete button takes over. -->
+    <FontIcon x:Name="FilterControl_ClearGlyph" Grid.Column="3" Glyph="&#xE894;" Visibility="Collapsed"
+              FontFamily="Segoe Fluent Icons" FontSize="12"
+              HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,14,1"
+              Foreground="{ThemeResource TextFillColorSecondaryBrush}" IsHitTestVisible="False" />
+    <FontIcon x:Name="FilterControl_SearchGlyph" Grid.Column="3" Glyph="&#xE721;"
+              FontFamily="Segoe Fluent Icons" FontSize="12"
+              HorizontalAlignment="Left" VerticalAlignment="Center" Margin="15,0,0,1"
+              Foreground="{ThemeResource TextFillColorSecondaryBrush}" IsHitTestVisible="False" />
+    <!-- Caption buttons. Input reaches the frame (HTMINBUTTON/HTMAXBUTTON/HTCLOSE, so snap
+         layouts work); window.rs drives the hover and pressed backgrounds. -->
+    <StackPanel x:Name="CaptionButtons" Grid.ColumnSpan="5" Orientation="Horizontal"
+                HorizontalAlignment="Right" VerticalAlignment="Top" IsHitTestVisible="False">
+      <!-- Each button has the Segoe Fluent glyph and, for contrast themes, the system's aliased
+           contrast glyph drawn pixel for pixel (observed in a contrast theme: a 10 x 8 area 18 px
+           from the box's left edge, 9 px from its top; shell.rs caption_visuals_hc). -->
+      <Border x:Name="CaptionMin" Width="46" Height="30" VerticalAlignment="Top" Background="Transparent">
+        <Grid>
+          <FontIcon x:Name="CaptionMinGlyph" FontFamily="Segoe Fluent Icons" FontSize="10" Glyph="&#xE921;" Margin="2,2,0,0" />
+          <Path x:Name="CaptionMinHc" Visibility="Collapsed" Width="10" Height="8" Margin="18,9,0,0"
+                HorizontalAlignment="Left" VerticalAlignment="Top" Data="F1 M0,5 H10 V8 H0 Z" />
+        </Grid>
+      </Border>
+      <Border x:Name="CaptionMax" Width="46" Height="30" VerticalAlignment="Top" Background="Transparent">
+        <Grid>
+          <FontIcon x:Name="CaptionMaxGlyph" FontFamily="Segoe Fluent Icons" FontSize="10" Glyph="&#xE922;" />
+          <Path x:Name="CaptionMaxHc" Visibility="Collapsed" Width="10" Height="8" Margin="18,9,0,0"
+                HorizontalAlignment="Left" VerticalAlignment="Top" Data="F0 M0,0 H10 V8 H0 Z M2,2 V6 H8 V2 Z" />
+          <!-- observed (maximized): a 10 x 10 glyph 17 px from the box's left, 8 from its top: an
+               8 x 8 front square with 2 px strokes and the back square's 1 px top and right -->
+          <Path x:Name="CaptionRestoreHc" Visibility="Collapsed" Width="10" Height="10" Margin="17,8,0,0"
+                HorizontalAlignment="Left" VerticalAlignment="Top" Data="F0 M0,2 H8 V10 H0 Z M2,4 V8 H6 V4 Z M2,0 H10 V1 H2 Z M9,1 H10 V8 H9 Z" />
+        </Grid>
+      </Border>
+      <Border x:Name="CaptionClose" Width="46" Height="30" VerticalAlignment="Top" Background="Transparent">
+        <Grid>
+          <FontIcon x:Name="CaptionCloseGlyph" FontFamily="Segoe Fluent Icons" FontSize="10" Glyph="&#xE8BB;" />
+          <Path x:Name="CaptionCloseHc" Visibility="Collapsed" Width="9" Height="8" Margin="18,9,0,0"
+                HorizontalAlignment="Left" VerticalAlignment="Top"
+                Data="F1 M0,0 H3 V1 H0 Z M6,0 H9 V1 H6 Z M1,1 H4 V2 H1 Z M5,1 H8 V2 H5 Z M2,2 H7 V3 H2 Z M3,3 H6 V5 H3 Z M2,5 H7 V6 H2 Z M1,6 H4 V7 H1 Z M5,6 H8 V7 H5 Z M0,7 H3 V8 H0 Z M6,7 H9 V8 H6 Z" />
+        </Grid>
+      </Border>
+    </StackPanel>
+  </Grid>
 </Grid>

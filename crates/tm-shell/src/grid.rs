@@ -136,6 +136,11 @@ pub struct Grid {
     /// Up on the first item under a group header: the original moves its focus to the
     /// (unmarked) group header first and to the column header only on the next Up.
     up_at_group: bool,
+    /// Keyboard focus on a cell of the selected row (visible column index), entered with
+    /// Right (observed: Right expands a collapsed item, the next Right focuses the Status cell,
+    /// Name is skipped going right and reached going left; Left from Name acts on the row).
+    /// None is the row itself.
+    cell: Option<usize>,
     focused: bool,
     drag: Option<Drag>,
     /// `GroupingOn` (View > Group by type).
@@ -208,6 +213,7 @@ impl Grid {
             hdr_hover: None,
             hdr_focus: None,
             up_at_group: false,
+            cell: None,
             focused: false,
             drag: None,
             grouping_setting: grouping,
@@ -278,12 +284,36 @@ impl Grid {
 
     /// The header grows by the focus box's border when it is on a two-line column.
     fn set_header_height(&mut self) {
+        self.sync_header_focus();
         let boxed_heat = self.focused && self.hdr_focus.and_then(|v| self.vis.get(v)).is_some_and(|&i| self.defs[i].heat());
         let h = HEADER_H + if boxed_heat { 2.0 } else { 0.0 };
         if h != self.header_h {
             self.header_h = h;
             self.layout_bars();
             self.dirty = true;
+        }
+    }
+
+    /// The header item with the keyboard focus, for automation clients: a focus event when it
+    /// moves (observed: Narrator reads "Name Sorted (ascending). Press Enter to change
+    /// sorting., header item" when the list is activated with the header focused).
+    fn sync_header_focus(&mut self) {
+        let id = self.hdr_focus.and_then(|v| self.vis.get(v)).map(|&i| self.defs[i].element_id.to_string());
+        let changed = {
+            let mut m = self.access.model.lock().unwrap();
+            let changed = m.hdr_focus != id;
+            m.hdr_focus = id.clone();
+            changed
+        };
+        if changed && self.focused {
+            match id {
+                Some(id) => self.access.header_focused(&id),
+                None => {
+                    if let Some(k) = self.selected.clone() {
+                        self.access.selection_changed(&k, true);
+                    }
+                }
+            }
         }
     }
 
@@ -326,8 +356,14 @@ impl Grid {
             self.dirty = true;
             self.access.model.lock().unwrap().focused = f;
             if f {
-                if let Some(k) = self.selected.clone() {
-                    self.access.selection_changed(&k, true);
+                let hdr = self.access.model.lock().unwrap().hdr_focus.clone();
+                match hdr {
+                    Some(id) => self.access.header_focused(&id),
+                    None => {
+                        if let Some(k) = self.selected.clone() {
+                            self.access.selection_changed(&k, true);
+                        }
+                    }
                 }
             }
         }
@@ -585,6 +621,42 @@ impl Grid {
         xs
     }
 
+    /// The row's item element in content x as inclusive pixel columns (the original's
+    /// TmViewItemSelector, measured): a top-level item from 1 px right of the list's edge to
+    /// 2 px past the last column, a child item from its indent (7 + 24 per level) to 1 px past
+    /// the last column. Its focus rectangle runs along these columns and its hover and
+    /// selection fills cover them; the pointer outside them hits no row.
+    fn item_span(&self, depth: u8) -> (f32, f32) {
+        let end = self.xs().last().copied().unwrap_or(0.0);
+        if depth == 0 {
+            (1.0, end + 2.0)
+        } else {
+            (7.0 + depth as f32 * INDENT, end + 1.0)
+        }
+    }
+
+    /// The rows of the expanded top-level item `i` (itself through its last child), when it has
+    /// children shown.
+    fn item_block(&self, i: usize) -> Option<(usize, usize)> {
+        let r = self.rows.get(i)?;
+        if r.kind != VKind::Item || r.depth != 0 || !r.expanded {
+            return None;
+        }
+        let mut last = i;
+        while last + 1 < self.rows.len() && self.rows[last + 1].depth > 0 {
+            last += 1;
+        }
+        (last > i).then_some((i, last))
+    }
+
+    /// Row under a content point, if the point is on the row's item (see `item_span`); rows of
+    /// an expanded item take the top-level item's span, which contains them.
+    fn row_hit(&self, x: f32, y: f32) -> Option<usize> {
+        let i = self.row_at(y)?;
+        let (l, r) = self.item_span(0);
+        (x >= l && x < r + 1.0).then_some(i)
+    }
+
     fn update_extent(&mut self) {
         let (w, _) = self.surf().size();
         // Rows highlight and take clicks across the whole viewport.
@@ -694,6 +766,11 @@ impl Grid {
     /// Gives the list the keyboard focus (its access window).
     pub fn focus(&self) {
         self.access.focus();
+    }
+
+    /// The window that holds the list's keyboard focus.
+    pub fn focus_window(&self) -> windows::Win32::Foundation::HWND {
+        self.access.hwnd
     }
 
     /// Rebuilds the automation snapshot from the rows.
@@ -828,6 +905,7 @@ impl Grid {
         match a {
             uia::Action::Select(k) => {
                 if let Some(i) = self.rows.iter().position(|r| r.key == k) {
+                    self.set_cell(None);
                     o.selection_changed = self.selected.as_deref() != Some(&k);
                     self.selected = Some(k);
                     self.ensure_visible(i);
@@ -850,7 +928,6 @@ impl Grid {
                 if let Some(i) = self.rows.iter().position(|r| r.key == k) {
                     if self.rows[i].expandable && self.rows[i].expanded != want {
                         self.toggle(i);
-                        self.access.expand_changed(&k, want);
                     }
                 }
             }
@@ -933,8 +1010,8 @@ impl Grid {
     // ---- rows -------------------------------------------------------------------------------
 
     /// Pointer position in ScrollContent coordinates (already includes the scroll offset).
-    pub fn pointer_moved(&mut self, _x: f32, y: f32) {
-        let h = self.row_at(y);
+    pub fn pointer_moved(&mut self, x: f32, y: f32) {
+        let h = self.row_hit(x, y);
         if h != self.hover {
             self.hover = h;
             self.dirty = true;
@@ -952,11 +1029,13 @@ impl Grid {
     pub fn pointer_pressed(&mut self, x: f32, y: f32) -> Outcome {
         let mut o = Outcome::default();
         self.leave_header();
-        let Some(i) = self.row_at(y) else { return o };
-        let r = &self.rows[i];
-        if r.kind == VKind::Section {
+        // observed: a click beyond the last column focuses the list and keeps the selection
+        let Some(i) = self.row_hit(x, y) else { return o };
+        if self.rows[i].kind == VKind::Section {
             return o;
         }
+        self.set_cell(None);
+        let r = &self.rows[i];
         let chevron_hit = r.expandable && x - self.scroll_x.min(0.0) < ICON_X + r.depth as f32 * INDENT;
         if chevron_hit {
             self.toggle(i);
@@ -978,8 +1057,8 @@ impl Grid {
         o
     }
 
-    pub fn double_tapped(&mut self, _x: f32, y: f32) {
-        if let Some(i) = self.row_at(y) {
+    pub fn double_tapped(&mut self, x: f32, y: f32) {
+        if let Some(i) = self.row_hit(x, y) {
             if self.rows[i].expandable {
                 self.toggle(i);
             }
@@ -996,6 +1075,8 @@ impl Grid {
         if expanding {
             self.reveal_children(&key);
         }
+        // Narrator says "expanded" / "collapsed" (observed on the original)
+        self.access.expand_changed(&key, expanding);
     }
 
     /// After an expand the original scrolls the new children into view, as far as keeping the
@@ -1252,16 +1333,37 @@ impl Grid {
             // headers
             VK_HOME => self.rows.iter().position(|r| r.kind == VKind::Item).unwrap_or(0) as isize,
             VK_END => self.rows.iter().rposition(|r| r.kind == VKind::Item).unwrap_or(self.rows.len() - 1) as isize,
-            VK_RIGHT | VK_LEFT => {
+            VK_RIGHT => {
                 let Some(c) = cur else { return o };
-                let want = k == VK_RIGHT;
-                if self.rows[c].expandable && self.rows[c].expanded != want {
+                if self.rows[c].expandable && !self.rows[c].expanded {
                     self.toggle(c);
                     return o;
                 }
-                // Left on a child row moves the selection to its parent row.
+                // Into the cells, skipping Name; nothing past the last one.
+                let next = match self.cell {
+                    None | Some(0) => 1,
+                    Some(i) => i + 1,
+                };
+                if next < self.vis.len() {
+                    self.set_cell(Some(next));
+                }
+                return o;
+            }
+            VK_LEFT => {
+                let Some(c) = cur else { return o };
+                if let Some(i) = self.cell.filter(|&i| i > 0) {
+                    self.set_cell(Some(i - 1));
+                    return o;
+                }
+                // On the row (or its Name cell): collapse, else up to the parent row, which
+                // keeps the Name cell focused if this row had it (observed "Name, <parent>").
+                if self.rows[c].expandable && self.rows[c].expanded {
+                    self.set_cell(None);
+                    self.toggle(c);
+                    return o;
+                }
                 let d = self.rows[c].depth;
-                if want || d == 0 {
+                if d == 0 {
                     return o;
                 }
                 match self.rows[..c].iter().rposition(|r| r.depth < d) {
@@ -1284,13 +1386,100 @@ impl Grid {
             }
         }
         o.selection_changed = cur != Some(t);
+        // Moving to another row leaves the cells; Left to the parent keeps the Name cell.
+        let keep = if k == VK_LEFT { self.cell.filter(|&i| i == 0) } else { None };
+        self.cell = None;
         self.selected = Some(self.rows[t].key.clone());
         self.ensure_visible(t);
         self.dirty = true;
         if o.selection_changed {
             self.selection_event();
         }
+        if keep.is_some() {
+            self.set_cell(keep);
+        } else {
+            self.cell_event();
+        }
         o
+    }
+
+    /// Focuses a cell of the selected row (None: the row) and tells automation clients.
+    fn set_cell(&mut self, c: Option<usize>) {
+        if self.cell != c {
+            self.cell = c;
+            self.dirty = true;
+            self.cell_event();
+        }
+    }
+
+    /// Tab and Shift+Tab inside the list, as in the original: the header comes before the
+    /// rows (Shift+Tab from a row focuses the sorted column's header item, Tab from the header
+    /// the selected row). Returns where the focus leaves the list to: Some(false) forward to
+    /// the XAML content's first element, Some(true) backward to its last.
+    pub fn tab(&mut self, back: bool) -> Option<bool> {
+        if self.hdr_focus.is_some() {
+            if back {
+                return Some(true);
+            }
+            self.leave_header();
+            if self.selected.is_none() {
+                if let Some(t) = self.rows.iter().position(|r| r.kind == VKind::Item) {
+                    self.selected = Some(self.rows[t].key.clone());
+                    self.ensure_visible(t);
+                    self.selection_event();
+                }
+            }
+            self.dirty = true;
+            return None;
+        }
+        if back {
+            self.hdr_focus = self.sorted_visible().or(Some(0));
+            self.set_header_height();
+            self.dirty = true;
+            return None;
+        }
+        self.leave_cells();
+        Some(false)
+    }
+
+    /// Tab from the XAML content reached the list: forward lands on the header (the sorted
+    /// column's item), backward on the rows.
+    pub fn enter(&mut self, header: bool) {
+        if header {
+            self.hdr_focus = self.sorted_visible().or(Some(0));
+        } else {
+            self.hdr_focus = None;
+        }
+        self.set_header_height();
+        self.dirty = true;
+    }
+
+    /// The focus left the list for the XAML content: the cells are left too (observed: back in
+    /// the list, Right starts again at Status).
+    pub fn leave_cells(&mut self) {
+        self.set_cell(None);
+    }
+
+    /// The focused cell's accessible name on the selected row: "<header label>, <cell text>"
+    /// (observed: "Status, ", "Memory, 161.9 MB", "Name, Discord").
+    fn cell_event(&mut self) {
+        let name = self.cell.and_then(|c| {
+            let ci = *self.vis.get(c)?;
+            let r = self.rows.iter().find(|r| Some(&r.key) == self.selected.as_ref())?;
+            Some(format!("{}, {}", tm_res::mui(self.defs[ci].header), r.cells[ci]))
+        });
+        let key = self.selected.clone();
+        let changed = {
+            let mut m = self.access.model.lock().unwrap();
+            let changed = m.cell_name != name;
+            m.cell_name = name;
+            changed
+        };
+        if changed {
+            if let Some(k) = key {
+                self.access.name_changed(&k);
+            }
+        }
     }
 
     fn ensure_visible(&mut self, i: usize) {
@@ -1366,35 +1555,73 @@ impl Grid {
                 }
                 (last > a && s.rows[a].kind == VKind::Item).then_some((a, last))
             });
+            // observed: a selected expanded item takes the selection layer and the focus
+            // rectangle over all its rows
+            let sel_index = s.selected.as_ref().and_then(|k| s.rows.iter().position(|r| &r.key == k));
+            let sel_block = sel_index.and_then(|i| s.item_block(i));
+            let (top_l, top_r) = s.item_span(0);
             let mut focus_rect = None;
             let first = s.row_at(sy).unwrap_or(0);
+            // observed: while the list has the focus on a row (not a cell), the selected item
+            // is drawn as a box 2 px taller than its rows with a 1 px border, its contents 1 px
+            // lower (the Name column's also 1 px right), over the next row's first pixel row;
+            // so its rows are drawn last
+            let row_focus = s.focused && s.hdr_focus.is_none() && s.cell.filter(|&c| c > 0).is_none();
+            let lifted = |i: usize| row_focus && (sel_index == Some(i) || sel_block.is_some_and(|(a, z)| (a..=z).contains(&i)));
+            let mut order: Vec<(usize, bool)> = Vec::new();
             for i in first..s.rows.len() {
-                let r = &s.rows[i];
-                let y = top + s.row_y[i] - sy;
-                if y > h {
+                if top + s.row_y[i] - sy > h {
                     break;
                 }
-                let rh = s.row_y[i + 1] - s.row_y[i];
-                let row_rect = rect(0.0, y, w, y + rh);
-                let (ty, tb) = (y - 1.0, y + rh - 1.0);
-                if hover_block.is_some_and(|(a, b)| (a..=b).contains(&i)) {
-                    set(pal.row_hover);
-                    dc.FillRectangle(&row_rect, &brush);
+                if !lifted(i) {
+                    order.push((i, false));
                 }
-                let selected = s.selected.as_deref() == Some(r.key.as_str());
+            }
+            if let Some(si) = sel_index {
+                let (a, z) = sel_block.unwrap_or((si, si));
+                order.extend((a..=z).filter(|&i| lifted(i)).map(|i| (i, true)));
+            }
+            for (i, shift) in order {
+                let r = &s.rows[i];
+                let slot = top + s.row_y[i] - sy;
+                let dy = if shift { 1.0 } else { 0.0 };
+                let y = slot + dy;
+                let rh = s.row_y[i + 1] - s.row_y[i];
+                let (ty, tb) = (y - 1.0, y + rh - 1.0);
+                // fills cover the item's columns (see item_span), a block's rows the top
+                // item's
+                let in_block = |b: Option<(usize, usize)>| b.is_some_and(|(a, z)| (a..=z).contains(&i));
+                let (il, ir) = if in_block(sel_block) || in_block(hover_block) || r.depth == 0 { (top_l, top_r) } else { s.item_span(r.depth) };
+                let item_rect = |l: f32, r: f32| rect(l - sx, y, r + 1.0 - sx, y + rh);
+                if in_block(hover_block) {
+                    set(pal.row_hover);
+                    dc.FillRectangle(&item_rect(top_l, top_r), &brush);
+                }
+                let selected = sel_index == Some(i) || in_block(sel_block);
                 if selected {
                     set(pal.row_selected);
-                    dc.FillRectangle(&row_rect, &brush);
-                    // observed: a 1 px focus rectangle from 7 px into the Name column (after
-                    // the indent) to 1 px past the last column, 1 px above and below the row
-                    if s.focused && s.hdr_focus.is_none() {
-                        let l = xs[0] - sx + 7.0 + r.depth as f32 * INDENT;
-                        let rr = xs[s.vis.len()] - sx + 1.0;
-                        focus_rect = Some(rect(l + 0.5, y - 0.5, rr + 0.5, y + rh + 0.5));
+                    if shift {
+                        // inside the border
+                        dc.FillRectangle(&rect(il + 1.0 - sx, y, ir - sx, y + rh), &brush);
+                    } else {
+                        dc.FillRectangle(&item_rect(il, ir), &brush);
+                    }
+                    // observed: the border on the item's outer columns from its slot's top to
+                    // 2 px past its last row's slot; on a focused cell a rectangle on the
+                    // cell's columns (separator included) along the slot's top and bottom
+                    if s.focused && s.hdr_focus.is_none() && sel_index == Some(i) {
+                        let bottom = match sel_block {
+                            Some((_, z)) => top + s.row_y[z + 1] - sy,
+                            None => slot + rh,
+                        };
+                        focus_rect = Some(match s.cell.filter(|&c| c > 0 && c < s.vis.len()) {
+                            Some(c) => rect(xs[c] + 1.0 - sx + 0.5, slot + 0.5, xs[c + 1] - sx + 0.5, slot + rh - 0.5),
+                            None => rect(il - sx + 0.5, slot + 0.5, ir - sx + 0.5, bottom + 1.5),
+                        });
                     }
                 } else if s.hover == Some(i) && r.kind == VKind::Item {
                     set(pal.row_hover);
-                    dc.FillRectangle(&row_rect, &brush);
+                    dc.FillRectangle(&item_rect(il, ir), &brush);
                 }
                 // observed: the heat tint goes over the hover and selection layers (a hovered
                 // heat cell is the tint over #343434, not white over the tinted cell)
@@ -1421,6 +1648,7 @@ impl Grid {
                     let def = &s.defs[ci];
                     let cell = &r.cells[ci];
                     if ci == 0 {
+                        let l = l + dy;
                         let indent = r.depth as f32 * INDENT;
                         if r.expandable {
                             // observed: ChevronRightSmall / ChevronDownSmall at 12 px with
