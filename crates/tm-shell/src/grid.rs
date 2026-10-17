@@ -133,6 +133,9 @@ pub struct Grid {
     /// Keyboard focus on a header item (visible index). The original starts with focus on the
     /// sorted column's header and draws it boxed (observed at start-up in two launches).
     hdr_focus: Option<usize>,
+    /// Up on the first item under a group header: the original moves its focus to the
+    /// (unmarked) group header first and to the column header only on the next Up.
+    up_at_group: bool,
     focused: bool,
     drag: Option<Drag>,
     /// `GroupingOn` (View > Group by type).
@@ -194,6 +197,7 @@ impl Grid {
             hover: None,
             hdr_hover: None,
             hdr_focus: None,
+            up_at_group: false,
             focused: false,
             drag: None,
             grouping_setting: grouping,
@@ -1172,12 +1176,17 @@ impl Grid {
             return o;
         }
         let cur = self.selected.as_ref().and_then(|k| self.rows.iter().position(|r| &r.key == k));
+        let up_at_group = std::mem::take(&mut self.up_at_group);
         let view_h = self.surf().size().1 - self.header_h;
         let page = (view_h / ROW_H).max(1.0) as isize;
         let target: isize = match k {
             VK_DOWN => cur.map(|c| c as isize + 1).unwrap_or(0),
             VK_UP => {
                 let first_item = self.rows.iter().position(|r| r.kind == VKind::Item);
+                if cur.is_some() && cur == first_item && cur.is_some_and(|c| c > 0 && self.rows[c - 1].kind == VKind::Section) && !up_at_group {
+                    self.up_at_group = true;
+                    return o;
+                }
                 if cur.is_none() || cur == first_item {
                     self.hdr_focus = self.sorted_visible().or(Some(0));
                     self.set_header_height();
@@ -1188,8 +1197,10 @@ impl Grid {
             }
             VK_NEXT => cur.map(|c| c as isize + page).unwrap_or(0),
             VK_PRIOR => cur.map(|c| c as isize - page).unwrap_or(0),
-            VK_HOME => 0,
-            VK_END => self.rows.len() as isize - 1,
+            // observed: Home and End land on the first and last process rows, past the group
+            // headers
+            VK_HOME => self.rows.iter().position(|r| r.kind == VKind::Item).unwrap_or(0) as isize,
+            VK_END => self.rows.iter().rposition(|r| r.kind == VKind::Item).unwrap_or(self.rows.len() - 1) as isize,
             VK_RIGHT | VK_LEFT => {
                 let Some(c) = cur else { return o };
                 let want = k == VK_RIGHT;
