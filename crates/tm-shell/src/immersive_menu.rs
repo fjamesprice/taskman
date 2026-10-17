@@ -75,6 +75,34 @@ pub fn apply(m: HMENU) {
         }
     }
     apply_rec(m, dpi);
+    // The original styles each menu window from an event hook as it appears (code at
+    // 0x1402876eb: the `#32768` window whose MN_GETHMENU is the tracked menu):
+    // DWMWA_BORDER_COLOR from the menu theme's part 10, property 3821, and
+    // DWMWA_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUNDSMALL.
+    unsafe {
+        use windows::Win32::UI::Accessibility::SetWinEventHook;
+        let h = SetWinEventHook(EVENT_SYSTEM_MENUPOPUPSTART, EVENT_SYSTEM_MENUPOPUPSTART, None, Some(popup_start), windows::Win32::System::Threading::GetCurrentProcessId(), windows::Win32::System::Threading::GetCurrentThreadId(), WINEVENT_OUTOFCONTEXT);
+        HOOK.with(|c| c.set(h.0 as isize));
+    }
+}
+
+thread_local! {
+    static HOOK: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+}
+
+unsafe extern "system" fn popup_start(_: windows::Win32::UI::Accessibility::HWINEVENTHOOK, _: u32, hwnd: HWND, _: i32, _: i32, _: u32, _: u32) {
+    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUNDSMALL};
+    unsafe {
+        let theme = OpenThemeData(Some(hwnd), CLASS);
+        if !theme.is_invalid() {
+            if let Ok(c) = GetThemeColor(theme, 10, 0, THEME_PROPERTY_SYMBOL_ID(3821)) {
+                let _ = DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &c as *const _ as *const _, 4);
+            }
+            let _ = CloseThemeData(theme);
+        }
+        let pref = DWMWCP_ROUNDSMALL;
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &pref as *const _ as *const _, 4);
+    }
 }
 
 fn apply_rec(m: HMENU, dpi: u32) {
@@ -124,6 +152,12 @@ fn apply_rec(m: HMENU, dpi: u32) {
 /// Frees the item data after the menu closed.
 pub fn release() {
     ITEMS.with(|v| v.borrow_mut().clear());
+    let h = HOOK.with(|c| c.replace(0));
+    if h != 0 {
+        unsafe {
+            let _ = windows::Win32::UI::Accessibility::UnhookWinEvent(windows::Win32::UI::Accessibility::HWINEVENTHOOK(h as *mut _));
+        }
+    }
 }
 
 fn owned(item_data: usize) -> Option<&'static ItemData> {
@@ -144,6 +178,19 @@ fn font(theme: HTHEME, dpi: u32, bold: bool) -> HFONT {
         } else {
             lf = ncm.lfMenuFont;
         }
+        if bold {
+            lf.lfWeight = 700;
+        }
+        CreateFontIndirectW(&lf)
+    }
+}
+
+/// The system menu font (`NONCLIENTMETRICS::lfMenuFont`) at `dpi`.
+fn menu_font(dpi: u32, bold: bool) -> HFONT {
+    unsafe {
+        let mut ncm = NONCLIENTMETRICSW { cbSize: std::mem::size_of::<NONCLIENTMETRICSW>() as u32, ..Default::default() };
+        let _ = windows::Win32::UI::HiDpi::SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS.0, ncm.cbSize, Some(&mut ncm as *mut _ as *mut _), 0, dpi);
+        let mut lf = ncm.lfMenuFont;
         if bold {
             lf.lfWeight = 700;
         }
@@ -174,12 +221,11 @@ pub fn measure(mis: &mut MEASUREITEMSTRUCT) -> bool {
         let _ = DeleteObject(f.into());
         ReleaseDC(None, hdc);
         let _ = CloseThemeData(theme);
-        let mut th = r.bottom - r.top;
-        if th == 13 {
-            th = 12;
-        }
+        // Measured on the original at 100 %: 24 px items (26 first and last) in dark and light,
+        // i.e. 16 + 8 where the text-extent term is 8; its `GetThemeTextExtentPPI` result
+        // wasn't traced further, so the 8 is scaled with the DPI (inferred above 100 %).
         mis.itemWidth = (scale(93, dpi) + (r.right - r.left)) as u32;
-        let mut h = scale(16, dpi) + th;
+        let mut h = scale(16, dpi) + scale(8, dpi);
         if d.first {
             h += scale(2, dpi);
         }
@@ -233,7 +279,9 @@ pub fn draw(dis: &DRAWITEMSTRUCT) -> bool {
         let _ = DrawThemeBackground(theme, hdc, PART_ITEM, state, &rc, None);
         let h = rc.bottom - rc.top;
         // Text: from x 32 to 17 short of the right edge; bold for the default item.
-        let f = font(theme, dpi, st & ODS_DEFAULT.0 != 0);
+        // observed: drawn with the 12 px system menu font (DTT_FONTPROP falls back to the DC's
+        // font, which in WM_DRAWITEM is the menu's), though measured with the theme font
+        let f = menu_font(dpi, st & ODS_DEFAULT.0 != 0);
         let old = SelectObject(hdc, f.into());
         let mut flags = DT_SINGLELINE | DT_VCENTER;
         if st & ODS_NOACCEL.0 != 0 {
@@ -241,8 +289,13 @@ pub fn draw(dis: &DRAWITEMSTRUCT) -> bool {
         }
         let tab = d.text.iter().position(|&c| c == 9 || c == 0).unwrap_or(d.text.len());
         let mut tr = RECT { left: rc.left + scale(32, dpi), top: rc.top, right: rc.right - scale(17, dpi), bottom: rc.bottom };
-        let opts = DTTOPTS { dwSize: std::mem::size_of::<DTTOPTS>() as u32, dwFlags: DTT_FONTPROP, iFontPropId: 0, ..Default::default() };
-        let _ = DrawThemeTextEx(theme, hdc, PART_ITEM, state, &d.text[..tab], flags, &mut tr, Some(&opts));
+        // DrawThemeTextEx here would take the part's (larger) theme font; the original's text is
+        // the DC's 12 px menu font in the part's text color.
+        let color = GetThemeColor(theme, PART_ITEM, state, THEME_PROPERTY_SYMBOL_ID(TMT_TEXTCOLOR as u32)).unwrap_or(COLORREF(0xFFFFFF));
+        let old_color = SetTextColor(hdc, color);
+        let old_mode = SetBkMode(hdc, TRANSPARENT);
+        let mut t: Vec<u16> = d.text[..tab].to_vec();
+        DrawTextW(hdc, &mut t, &mut tr, flags);
         let end = d.text.iter().position(|&c| c == 0).unwrap_or(d.text.len());
         if tab + 1 < end {
             let accel = &d.text[tab + 1..end];
@@ -251,8 +304,11 @@ pub fn draw(dis: &DRAWITEMSTRUCT) -> bool {
             DrawTextW(hdc, &mut t, &mut er, flags | DT_CALCRECT);
             let mut ar = tr;
             ar.left = ar.right - (er.right - er.left);
-            let _ = DrawThemeTextEx(theme, hdc, PART_ITEM, state, accel, flags, &mut ar, Some(&opts));
+            let mut t: Vec<u16> = accel.to_vec();
+            DrawTextW(hdc, &mut t, &mut ar, flags);
         }
+        SetTextColor(hdc, old_color);
+        SetBkMode(hdc, BACKGROUND_MODE(old_mode as u32));
         SelectObject(hdc, old);
         let _ = DeleteObject(f.into());
         // Check mark or radio bullet in the {8, 0, 24, 16} box, centred vertically.
