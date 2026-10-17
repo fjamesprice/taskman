@@ -1448,7 +1448,8 @@ impl Grid {
             }
             // Column separators through the rows, on each column's last pixel.
             set(pal.divider);
-            for v in 1..s.vis.len() {
+            // observed: one after the last column as well
+            for v in 1..=s.vis.len() {
                 let x = (xs[v] - sx).floor() + 0.5;
                 if x > 0.0 && x < w {
                     dc.DrawLine(Vector2 { X: x, Y: top }, Vector2 { X: x, Y: h }, &brush, 1.0, None);
@@ -1516,7 +1517,8 @@ impl Grid {
                 }
             }
             set(pal.divider);
-            for v in 1..s.vis.len() {
+            // observed: one after the last column as well
+            for v in 1..=s.vis.len() {
                 let x = (xs[v] - sx).floor() + 0.5;
                 if x > 0.0 && x < w {
                     dc.DrawLine(Vector2 { X: x, Y: 0.0 }, Vector2 { X: x, Y: top }, &brush, 1.0, None);

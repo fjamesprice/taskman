@@ -229,6 +229,8 @@ struct Shell {
     gfx: Gfx,
     icons: IconCache,
     title_icon: crate::gfx::Surface,
+    /// `PageCommandBarGapBrush` (Styles.xaml): the 1 px gap under each page's command bar.
+    gap_brush: Option<tm_xaml::Windows::UI::Xaml::Media::SolidColorBrush>,
     title_icon_drawn: bool,
     mode: Mode,
     palette: Palette,
@@ -310,6 +312,10 @@ pub fn run(cfg: Config) -> Result<i32> {
     merged.Append(&xcr)?;
     let styles: ResourceDictionary = XamlReader::Load(&HSTRING::from(tm_res::localize(tm_res::xaml::STYLES)))?.cast()?;
     merged.Append(&styles)?;
+    let gap_brush = styles
+        .Lookup(&windows::Foundation::PropertyValue::CreateString(&HSTRING::from("PageCommandBarGapBrush"))?)
+        .ok()
+        .and_then(|b| b.cast::<tm_xaml::Windows::UI::Xaml::Media::SolidColorBrush>().ok());
 
     window::register_class(Some(wndproc))?;
     let placement = window::Placement {
@@ -417,6 +423,7 @@ pub fn run(cfg: Config) -> Result<i32> {
             maximized: None,
         },
         title_icon: crate::gfx::Surface::new(&gfx, &find::<FrameworkElement>(&root, "AppIconHost")?)?,
+        gap_brush,
         title_icon_drawn: false,
         gfx,
         icons,
@@ -1074,6 +1081,10 @@ impl Shell {
             return;
         }
         let _ = find::<UIElement>(&self.root, "HcCaptionFill").and_then(|e| e.SetVisibility(Visibility::Collapsed));
+        if let Some(g) = &self.gap_brush {
+            let v = if self.mode == Mode::Light { 0xF3 } else { 0x20 };
+            let _ = g.SetColor(windows::UI::Color { A: 255, R: v, G: v, B: v });
+        }
         self.show_hc_glyphs(false);
         for b in &self.caption.borders {
             let _ = b.SetMargin(tm_xaml::Windows::UI::Xaml::Thickness::default());
@@ -1148,6 +1159,9 @@ impl Shell {
         // COLOR_ACTIVECAPTION 2, INACTIVECAPTION 3, CAPTIONTEXT 9, INACTIVECAPTIONTEXT 19,
         // HIGHLIGHT 13, HIGHLIGHTTEXT 14, BTNFACE 15, BTNTEXT 18.
         let caption = sys(if active { 2 } else { 3 });
+        if let Some(g) = &self.gap_brush {
+            let _ = g.SetColor(windows::UI::Color { A: 255, R: caption[0], G: caption[1], B: caption[2] });
+        }
         if let (Some(b), Ok(fill)) = (brush(caption), find::<tm_xaml::Windows::UI::Xaml::Controls::Border>(&self.root, "HcCaptionFill")) {
             let _ = fill.SetBackground(&b);
             let _ = fill.SetVisibility(Visibility::Visible);

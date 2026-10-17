@@ -40,10 +40,15 @@
        accounts from 715, both growing 1:1 with the window (the clone switches at 799 and 715). -->
   <GridLength x:Key="PageCommandBarTitleColumnWidth">208</GridLength>
 
-  <!-- Command bar row of every page: 50 px tall with a divider below (observed y 52-102). -->
+  <!-- Command bar row of every page (observed, every page and theme): the divider on y 102,
+       then a 1 px gap of the window colour on y 103 (#202020 dark, #F3F3F3 light, the caption
+       colour in a contrast theme) before the page content at 104. The gap is this grid's
+       border; the divider is a Rectangle in each page. shell.rs keeps the gap brush's colour in
+       step with the theme and the window's activation. -->
+  <SolidColorBrush x:Key="PageCommandBarGapBrush" Color="#FF202020" />
   <Style x:Key="PageCommandBarFrameStyle" TargetType="Grid">
     <Setter Property="Height" Value="51" />
-    <Setter Property="BorderBrush" Value="{ThemeResource DividerStrokeColorDefaultBrush}" />
+    <Setter Property="BorderBrush" Value="{StaticResource PageCommandBarGapBrush}" />
     <Setter Property="BorderThickness" Value="0,0,0,1" />
     <Setter Property="Background" Value="Transparent" />
   </Style>

@@ -17,6 +17,7 @@
       <ColumnDefinition Width="{StaticResource PageCommandBarTitleColumnWidth}" />
       <ColumnDefinition Width="*" />
     </Grid.ColumnDefinitions>
+    <Rectangle Grid.ColumnSpan="2" Height="1" VerticalAlignment="Bottom" Fill="{ThemeResource DividerStrokeColorDefaultBrush}" />
     <TextBlock x:Name="ProcessesPage_CommandBarTitle" Text="@{ProcessesPage_TitleString/Text}" Style="{StaticResource PageCommandBarTitleStyle}" />
     <CommandBar x:Name="CommandBar" Grid.Column="1" Style="{StaticResource PageCommandBarCommandsStyle}">
       <AppBarButton x:Name="TaskManager_RunNewTaskButton" Label="@{TaskManager_RunNewTaskButton/Label}" AccessKey="@{TaskManager_RunNewTaskButton/AccessKey}"

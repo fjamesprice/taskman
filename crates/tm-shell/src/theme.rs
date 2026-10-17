@@ -4,7 +4,7 @@
 
 use windows::UI::ViewManagement::{UIColorType, UISettings};
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
-use windows::Win32::Graphics::Gdi::{GetSysColor, COLOR_BTNFACE, COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_HOTLIGHT, COLOR_WINDOW, COLOR_WINDOWTEXT};
+use windows::Win32::Graphics::Gdi::{GetSysColor, COLOR_BTNFACE, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_HOTLIGHT, COLOR_WINDOW, COLOR_WINDOWTEXT};
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 use windows::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETHIGHCONTRAST, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS};
@@ -166,7 +166,9 @@ impl Palette {
                     background: Rgba::hex(0x191919),
                     text: Rgba::hex(0xFFFFFF),
                     text_secondary: Rgba::hex(0xCDCDCD),
-                    divider: Rgba::hex(0x2D2D2D),
+                    // observed: #2D2D2D over the list, (49,50,53) over a heat cell: #3D3D3D at
+                    // 142/255
+                    divider: Rgba(61.0 / 255.0, 61.0 / 255.0, 61.0 / 255.0, 142.0 / 255.0),
                     header_hover: Rgba::hex(0x272727),
                     // observed: each layer (group hover, row hover, selection) is white at
                     // 15/255 (#191919 -> #272727 -> #343434)
@@ -230,7 +232,8 @@ impl Palette {
                     background: sys(COLOR_WINDOW),
                     text: sys(COLOR_WINDOWTEXT),
                     text_secondary: sys(COLOR_WINDOWTEXT),
-                    divider: sys(COLOR_GRAYTEXT),
+                    // observed: WindowText for the column separators and the header's bottom line
+                    divider: sys(COLOR_WINDOWTEXT),
                     header_hover: sys(COLOR_HIGHLIGHT),
                     row_hover: sys(COLOR_HOTLIGHT),
                     row_selected: sys(COLOR_HIGHLIGHT),
