@@ -292,6 +292,12 @@ impl<'a> Grouping<'a> {
     /// `SetProcessItemGroup` 0x1400d6f7c with the flag bits that are known.
     fn item_group(&self, i: usize, t: &PathTables, wins: &HashMap<u32, Vec<usize>>) -> ItemGroup {
         let p = &self.procs[i];
+        let has_windows = wins.get(&p.pid).is_some_and(|w| !w.is_empty());
+        // Flag 0x10 comes first: Explorer's rows carry it (ids 0x200012), so Explorer is an App
+        // with windows and a Windows process without, whatever its UI context.
+        if p.name.eq_ignore_ascii_case("explorer.exe") {
+            return if has_windows { ItemGroup::App } else { ItemGroup::Windows };
+        }
         if p.pid == self.self_pid {
             return ItemGroup::App;
         }
@@ -299,12 +305,11 @@ impl<'a> Grouping<'a> {
             return ItemGroup::Windows;
         }
         let path = p.info.image_path.to_lowercase();
-        let has_windows = wins.get(&p.pid).is_some_and(|w| !w.is_empty());
         let immersive_broker = p.info.ui_context == Some(2);
-        // `f & IMMERSIVE_BROKER && !(f & (1 << 23))`: bit 23 not traced; Explorer runs in the
-        // immersive-broker UI context and is an App when it has windows (first elevated run),
-        // so the broker rule is applied only to processes without windows (inferred).
-        if (p.info.ui_context.is_some_and(|c| c != 0) && t.background_broker.iter().any(|b| *b == path)) || (immersive_broker && !has_windows) {
+        // `f & IMMERSIVE_BROKER && !(f & (1 << 23))` (bit 23 is Task Manager's own process,
+        // ids 0x20a00002): brokers stay background processes even with a window (observed:
+        // ShellHost showing "Narrator updates").
+        if (p.info.ui_context.is_some_and(|c| c != 0) && t.background_broker.iter().any(|b| *b == path)) || immersive_broker {
             return ItemGroup::Background;
         }
         if has_windows {

@@ -417,11 +417,13 @@ impl IRawElementProviderSimple_Impl for Provider_Impl {
                 _ => "Element",
             }),
             UIA_FrameworkIdPropertyId => s("DirectUI"),
+            // observed: the row's layout panes are raw-view only, so in the control view a
+            // TreeItem's children are its cells and then its child items
+            UIA_IsControlElementPropertyId | UIA_IsContentElementPropertyId => VARIANT::from(!matches!(n, Node::Details(_) | Node::Icon(_) | Node::Clipped(_))),
             UIA_IsKeyboardFocusablePropertyId => VARIANT::from(matches!(n, Node::Item(_) | Node::HeaderItem(_) | Node::Grid)),
             UIA_HasKeyboardFocusPropertyId => VARIANT::from(m.focused && matches!(n, Node::Item(k) if m.selected.and_then(|i| m.items.get(i)).is_some_and(|it| &it.key == k))),
             UIA_IsOffscreenPropertyId => VARIANT::from(m.offscreen(n)),
             UIA_IsEnabledPropertyId => VARIANT::from(true),
-            UIA_IsControlElementPropertyId | UIA_IsContentElementPropertyId => VARIANT::from(!matches!(n, Node::Clipped(_))),
             _ => VARIANT::default(),
         })
     }
