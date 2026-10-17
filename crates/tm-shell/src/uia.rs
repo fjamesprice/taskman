@@ -42,6 +42,8 @@ pub const WM_APP_UIA: u32 = WM_APP + 5;
 pub enum Action {
     Select(String),
     Expand(String, bool),
+    /// ScrollItem.ScrollIntoView: make the item's row visible (expanding its parent).
+    Reveal(String),
     Sort(String),
     ScrollTo(Option<f32>, Option<f32>),
     Focus,
@@ -97,6 +99,8 @@ pub struct Model {
     pub view: (f32, f32),
     pub scroll: (f32, f32),
     pub content: (f32, f32),
+    /// The vertical scroll bar's rectangle (DIPs, GridHost-relative) while it shows.
+    pub vbar: Option<(f32, f32, f32, f32)>,
     pub columns: Vec<Col>,
     pub grouped: bool,
     pub groups: Vec<Group>,
@@ -124,6 +128,8 @@ enum Node {
     Icon(String),
     Cell(String, usize),
     Clipped(String),
+    /// The common-control scroll bar (CCVScrollBar), the grid's first child while it shows.
+    VScroll,
 }
 
 #[implement(
@@ -137,7 +143,10 @@ enum Node {
     IGridItemProvider,
     IGridProvider,
     ITableProvider,
-    IScrollProvider
+    IScrollProvider,
+    ISelectionProvider,
+    IScrollItemProvider,
+    ITableItemProvider
 )]
 struct Provider {
     node: Node,
@@ -175,11 +184,13 @@ impl Model {
             Node::Header => self.columns.iter().map(|c| Node::HeaderItem(c.id.clone())).collect(),
             Node::HeaderItem(id) => self.columns.iter().filter(|c| &c.id == id && c.total.is_some()).map(|c| Node::HeatTotal(c.id.clone())).collect(),
             Node::Grid => {
+                let mut v = if self.vbar.is_some() { vec![Node::VScroll] } else { Vec::new() };
                 if self.grouped {
-                    self.groups.iter().map(|g| Node::Group(g.id)).collect()
+                    v.extend(self.groups.iter().map(|g| Node::Group(g.id)));
                 } else {
-                    self.top.iter().map(|&i| Node::Item(self.items[i].key.clone())).collect()
+                    v.extend(self.top.iter().map(|&i| Node::Item(self.items[i].key.clone())));
                 }
+                v
             }
             Node::Group(id) => self.groups.iter().find(|g| g.id == *id).map(|g| g.items.iter().map(|&i| Node::Item(self.items[i].key.clone())).collect()).unwrap_or_default(),
             Node::Item(k) => match self.item(k) {
@@ -193,7 +204,7 @@ impl Model {
                 v
             }
             Node::Clipped(k) => self.item(k).map(|it| it.children.iter().map(|&i| Node::Item(self.items[i].key.clone())).collect()).unwrap_or_default(),
-            Node::HeatTotal(_) | Node::Icon(_) | Node::Cell(..) => vec![],
+            Node::HeatTotal(_) | Node::Icon(_) | Node::Cell(..) | Node::VScroll => vec![],
         }
     }
 
@@ -203,7 +214,7 @@ impl Model {
             Node::Header | Node::Grid => Node::Root,
             Node::HeaderItem(_) => Node::Header,
             Node::HeatTotal(id) => Node::HeaderItem(id.clone()),
-            Node::Group(_) => Node::Grid,
+            Node::Group(_) | Node::VScroll => Node::Grid,
             Node::Item(k) => {
                 let it = self.item(k)?;
                 match (it.parent, it.group) {
@@ -223,6 +234,7 @@ impl Model {
             Node::Cell(k, c) => self.index.contains_key(k) && *c < self.columns.len(),
             Node::HeaderItem(id) | Node::HeatTotal(id) => self.columns.iter().any(|c| &c.id == id),
             Node::Group(id) => self.grouped && self.groups.iter().any(|g| g.id == *id),
+            Node::VScroll => self.vbar.is_some(),
             _ => true,
         }
     }
@@ -247,6 +259,7 @@ impl Model {
                 }
             }
             Node::Grid => (0.0, top, self.view.0, top + self.view.1),
+            Node::VScroll => self.vbar?,
             Node::Group(id) => {
                 let g = self.groups.iter().find(|g| g.id == *id)?;
                 let first = g.items.first().and_then(|&i| row(&self.items[i].key))?;
@@ -312,12 +325,19 @@ impl IRawElementProviderSimple_Impl for Provider_Impl {
 
     fn GetPatternProvider(&self, id: UIA_PATTERN_ID) -> windows::core::Result<windows::core::IUnknown> {
         let me: IRawElementProviderSimple = self.to_interface();
+        // Patterns as the original's DirectUI elements report them: Value everywhere but the
+        // scroll bar, ScrollItem on everything inside the list, Grid on the selected item (its
+        // cells), TableItem on cells, Selection on the list.
+        let selected = matches!(&self.node, Node::Item(k) if self.with(|m| m.selected.and_then(|i| m.items.get(i)).is_some_and(|it| &it.key == k)));
         let ok = match (&self.node, id) {
+            (Node::VScroll, _) => false,
             (_, UIA_ValuePatternId) => true,
             (Node::Item(_), UIA_SelectionItemPatternId | UIA_ExpandCollapsePatternId) => true,
+            (Node::Item(_), UIA_GridPatternId) => selected,
             (Node::HeaderItem(_), UIA_InvokePatternId) => true,
-            (Node::Grid, UIA_GridPatternId | UIA_TablePatternId | UIA_ScrollPatternId) => true,
-            (Node::Cell(..), UIA_GridItemPatternId) => true,
+            (Node::Grid, UIA_GridPatternId | UIA_TablePatternId | UIA_ScrollPatternId | UIA_SelectionPatternId) => true,
+            (Node::Cell(..), UIA_GridItemPatternId | UIA_TableItemPatternId) => true,
+            (Node::Group(_) | Node::Item(_) | Node::Details(_) | Node::Icon(_) | Node::Cell(..) | Node::Clipped(_), UIA_ScrollItemPatternId) => true,
             _ => false,
         };
         if ok {
@@ -337,7 +357,7 @@ impl IRawElementProviderSimple_Impl for Provider_Impl {
         let n = &self.node;
         Ok(match id {
             UIA_ControlTypePropertyId => match n {
-                Node::Root | Node::Details(_) | Node::Icon(_) | Node::Clipped(_) => ct(UIA_PaneControlTypeId),
+                Node::Root | Node::Details(_) | Node::Icon(_) | Node::Clipped(_) | Node::VScroll => ct(UIA_PaneControlTypeId),
                 Node::Header => ct(UIA_HeaderControlTypeId),
                 Node::HeaderItem(_) => ct(UIA_HeaderItemControlTypeId),
                 Node::HeatTotal(_) => ct(UIA_EditControlTypeId),
@@ -358,6 +378,7 @@ impl IRawElementProviderSimple_Impl for Provider_Impl {
                 Node::Details(_) => s(tm_res::mui(37201)),
                 Node::Icon(_) => s("Icon"),
                 Node::Clipped(_) => s(""),
+                Node::VScroll => s("Vertical"),
                 Node::Cell(k, c) => {
                     if *c == 0 {
                         s(m.columns.first().map(|c| c.label.as_str()).unwrap_or(""))
@@ -377,6 +398,7 @@ impl IRawElementProviderSimple_Impl for Provider_Impl {
                 Node::Details(_) => s("TmViewRow"),
                 Node::Icon(_) => s("TmRowIcon"),
                 Node::Clipped(_) => s("clipped"),
+                Node::VScroll => s("VerticalScrollBar"),
                 Node::Cell(_, c) => s(match (*c, m.columns.get(*c).map(|x| x.id.as_str())) {
                     (0, Some(id)) => id,
                     (_, Some("TmColAppStatus")) => "TmColAppStatusText",
@@ -391,6 +413,7 @@ impl IRawElementProviderSimple_Impl for Provider_Impl {
                 Node::Group(_) => "TmGroupHeader",
                 Node::Item(_) => "TmViewItemSelector",
                 Node::Cell(..) => "TmRowTextElement",
+                Node::VScroll => "CCVScrollBar",
                 _ => "Element",
             }),
             UIA_FrameworkIdPropertyId => s("DirectUI"),
@@ -605,7 +628,7 @@ impl IGridItemProvider_Impl for Provider_Impl {
     }
     fn ContainingGrid(&self) -> windows::core::Result<IRawElementProviderSimple> {
         match &self.node {
-            Node::Cell(k, _) => Ok(provider(Node::Details(k.clone()), &self.model)),
+            Node::Cell(k, _) => Ok(provider(Node::Item(k.clone()), &self.model)),
             _ => Ok(provider(Node::Grid, &self.model)),
         }
     }
@@ -613,6 +636,13 @@ impl IGridItemProvider_Impl for Provider_Impl {
 
 impl IGridProvider_Impl for Provider_Impl {
     fn GetItem(&self, row: i32, column: i32) -> windows::core::Result<IRawElementProviderSimple> {
+        if let Node::Item(k) = &self.node {
+            return if row == 0 && (0..self.with(|m| m.columns.len() as i32)).contains(&column) {
+                Ok(provider(Node::Cell(k.clone(), column as usize), &self.model))
+            } else {
+                Err(windows::core::Error::from_hresult(E_INVALIDARG))
+            };
+        }
         let key = self.with(|m| m.shown.get(row.max(0) as usize).map(|&i| m.items[i].key.clone()));
         match key {
             Some(k) => Ok(provider(Node::Cell(k, column.max(0) as usize), &self.model)),
@@ -620,6 +650,9 @@ impl IGridProvider_Impl for Provider_Impl {
         }
     }
     fn RowCount(&self) -> windows::core::Result<i32> {
+        if let Node::Item(_) = &self.node {
+            return Ok(1);
+        }
         Ok(self.with(|m| m.shown.len() as i32))
     }
     fn ColumnCount(&self) -> windows::core::Result<i32> {
@@ -686,6 +719,61 @@ impl IScrollProvider_Impl for Provider_Impl {
     }
 }
 
+impl ISelectionProvider_Impl for Provider_Impl {
+    fn GetSelection(&self) -> windows::core::Result<*mut SAFEARRAY> {
+        let key = self.with(|m| m.selected.and_then(|i| m.items.get(i)).map(|it| it.key.clone()));
+        unsafe {
+            let sa = SafeArrayCreateVector(VT_UNKNOWN, 0, key.is_some() as u32);
+            if let Some(k) = key {
+                let p: windows::core::IUnknown = provider(Node::Item(k), &self.model).cast()?;
+                SafeArrayPutElement(sa, &0i32, p.as_raw())?;
+            }
+            Ok(sa)
+        }
+    }
+    fn CanSelectMultiple(&self) -> windows::core::Result<windows::core::BOOL> {
+        Ok(false.into())
+    }
+    fn IsSelectionRequired(&self) -> windows::core::Result<windows::core::BOOL> {
+        Ok(false.into())
+    }
+}
+
+impl IScrollItemProvider_Impl for Provider_Impl {
+    fn ScrollIntoView(&self) -> windows::core::Result<()> {
+        let key = match &self.node {
+            Node::Item(k) | Node::Details(k) | Node::Icon(k) | Node::Cell(k, _) | Node::Clipped(k) => Some(k.clone()),
+            Node::Group(id) => self.with(|m| m.groups.iter().find(|g| g.id == *id).and_then(|g| g.items.first()).map(|&i| m.items[i].key.clone())),
+            _ => None,
+        };
+        let h = self.with(|m| m.hwnd);
+        if let Some(k) = key {
+            queue(Action::Reveal(k), h);
+        }
+        Ok(())
+    }
+}
+
+impl ITableItemProvider_Impl for Provider_Impl {
+    fn GetRowHeaderItems(&self) -> windows::core::Result<*mut SAFEARRAY> {
+        Ok(std::ptr::null_mut())
+    }
+    fn GetColumnHeaderItems(&self) -> windows::core::Result<*mut SAFEARRAY> {
+        let id = match &self.node {
+            Node::Cell(_, c) => self.with(|m| m.columns.get(*c).map(|col| col.id.clone())),
+            _ => None,
+        };
+        unsafe {
+            let sa = SafeArrayCreateVector(VT_UNKNOWN, 0, id.is_some() as u32);
+            if let Some(id) = id {
+                let p: windows::core::IUnknown = provider(Node::HeaderItem(id), &self.model).cast()?;
+                SafeArrayPutElement(sa, &0i32, p.as_raw())?;
+            }
+            Ok(sa)
+        }
+    }
+}
+
 // ---- the access window -----------------------------------------------------------------------
 
 thread_local! {
@@ -744,7 +832,7 @@ impl Access {
         unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetFocus() == self.hwnd }
     }
 
-    fn listening() -> bool {
+    pub fn listening() -> bool {
         unsafe { UiaClientsAreListening().as_bool() }
     }
 

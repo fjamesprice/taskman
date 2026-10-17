@@ -154,6 +154,9 @@ pub struct Grid {
     access: Access,
     /// Item types for the automation ids, from the last snapshot.
     snap_types: HashMap<String, u32>,
+    /// The child rows of collapsed items, for UI Automation only: the original exposes them as
+    /// offscreen TreeItems (built only while a client is listening).
+    hidden: HashMap<String, Vec<VRow>>,
     /// The page is the one shown (the scroll bars are windows and must hide with it).
     visible: bool,
     text: Vec<u16>,
@@ -212,6 +215,7 @@ impl Grid {
             bars: ScrollBars::new(parent, dark),
             access: Access::new(parent)?,
             snap_types: HashMap::new(),
+            hidden: HashMap::new(),
             visible: false,
             text: Vec::with_capacity(128),
             dirty: true,
@@ -398,6 +402,8 @@ impl Grid {
         let asc = cols::is_ascending(&self.cols[sort_i]);
         let eco = tm_res::mui(36016);
         let mut out = Vec::with_capacity(512);
+        let want_hidden = crate::uia::Access::listening();
+        let mut hidden: HashMap<String, Vec<VRow>> = HashMap::new();
         for sec in &data.processes.sections {
             let mut items = top_items(&sec.rows);
             items.sort_by(|a, b| compare_rows(a.0, b.0, sort_cell, asc));
@@ -421,7 +427,7 @@ impl Grid {
                     vr.efficiency = children.iter().any(|c| c.cells.get("Status").is_some_and(|s| s.text == eco));
                 }
                 sec_rows.push(vr);
-                if expanded {
+                if expandable && (expanded || want_hidden) {
                     let mut kids = child_match;
                     // Process members follow the sort; window and service rows keep their names' order.
                     if kids.iter().all(|k| k.kind == RowKind::Process) {
@@ -429,9 +435,14 @@ impl Grid {
                     } else {
                         kids.sort_by(|a, b| compare_text(name_of(a), name_of(b)));
                     }
-                    for c in kids {
+                    let kid_rows = kids.into_iter().map(|c| {
                         let k = row_key(c);
-                        sec_rows.push(self.vrow(c, k, 1, false, false, &ctx, &paths));
+                        self.vrow(c, k, 1, false, false, &ctx, &paths)
+                    });
+                    if expanded {
+                        sec_rows.extend(kid_rows);
+                    } else {
+                        hidden.insert(row_key(top), kid_rows.collect());
                     }
                 }
             }
@@ -490,6 +501,7 @@ impl Grid {
         self.snap_types = self
             .rows
             .iter()
+            .chain(hidden.values().flatten())
             .filter(|r| r.kind == VKind::Item)
             .map(|r| {
                 let pid = match r.row_kind {
@@ -499,6 +511,7 @@ impl Grid {
                 (r.key.clone(), crate::menus::item_type(Some(&*data.snap), r.row_kind, pid, r.hwnd))
             })
             .collect();
+        self.hidden = hidden;
         let no_results = self.rows.is_empty() && !needle.is_empty();
         if no_results != self.no_results {
             self.no_results = no_results;
@@ -657,6 +670,7 @@ impl Grid {
         m.view = (view_w, view_h);
         m.scroll = (self.scroll_x, self.scroll_y);
         m.content = (content_w, content_h);
+        m.vbar = v.then(|| (w - t, self.header_h + 1.0, w, h));
     }
 
     /// A wheel turn forwarded by the access window: 3 rows per notch vertically (the system's
@@ -702,7 +716,17 @@ impl Grid {
         let mut top = Vec::new();
         let mut shown = Vec::new();
         let mut last_top: Option<usize> = None;
+        // Each laid-out row, followed (for a collapsed item) by its hidden children.
+        let mut seq: Vec<(&VRow, Option<usize>)> = Vec::with_capacity(self.rows.len());
         for (i, r) in self.rows.iter().enumerate() {
+            seq.push((r, Some(i)));
+            if r.expandable && !r.expanded {
+                if let Some(kids) = self.hidden.get(&r.key) {
+                    seq.extend(kids.iter().map(|k| (k, None)));
+                }
+            }
+        }
+        for (r, laid) in seq {
             if r.kind == VKind::Section {
                 let id = match groups.len() {
                     0 => "TmGroupHeader_Apps",
@@ -737,10 +761,12 @@ impl Grid {
                 group,
                 expandable: r.expandable,
                 expanded: r.expanded,
-                y: self.row_y[i],
-                h: self.row_y[i + 1] - self.row_y[i],
+                y: laid.map_or(f32::NAN, |i| self.row_y[i]),
+                h: laid.map_or(ROW_H, |i| self.row_y[i + 1] - self.row_y[i]),
             });
-            shown.push(idx);
+            if laid.is_some() {
+                shown.push(idx);
+            }
             if r.depth == 0 {
                 last_top = Some(idx);
                 match group {
@@ -793,6 +819,17 @@ impl Grid {
                     self.ensure_visible(i);
                     self.dirty = true;
                     self.selection_event();
+                }
+            }
+            uia::Action::Reveal(k) => {
+                if !self.rows.iter().any(|r| r.key == k) {
+                    let parent = self.hidden.iter().find(|(_, kids)| kids.iter().any(|c| c.key == k)).map(|(p, _)| p.clone());
+                    if let Some(i) = parent.and_then(|p| self.rows.iter().position(|r| r.key == p)) {
+                        self.toggle(i);
+                    }
+                }
+                if let Some(i) = self.rows.iter().position(|r| r.key == k) {
+                    self.ensure_visible(i);
                 }
             }
             uia::Action::Expand(k, want) => {
