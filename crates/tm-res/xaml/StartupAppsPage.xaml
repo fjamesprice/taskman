@@ -34,14 +34,17 @@
                     ToolTipService.ToolTip="@{StartupAppsPage_PropertiesButton/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip}">
         <AppBarButton.Icon><FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE679;" /></AppBarButton.Icon>
       </AppBarButton>
-      <AppBarButton x:Name="TaskManager_OpenFileLocationButton" Label="@{TaskManager_OpenFileLocationButton/Label}" AccessKey="@{TaskManager_OpenFileLocationButton/AccessKey}" IsEnabled="False"
-                    ToolTipService.ToolTip="@{TaskManager_OpenFileLocationButton/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip}">
-        <AppBarButton.Icon><FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xED25;" /></AppBarButton.Icon>
-      </AppBarButton>
-      <AppBarButton x:Name="TaskManager_SearchOnlineButton" Label="@{TaskManager_SearchOnlineButton/Label}" AccessKey="@{TaskManager_SearchOnlineButton/AccessKey}" IsEnabled="False"
-                    ToolTipService.ToolTip="@{TaskManager_SearchOnlineButton/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip}">
-        <AppBarButton.Icon><FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xF78B;" /></AppBarButton.Icon>
-      </AppBarButton>
+      <!-- observed: secondary commands, in the "..." overflow at every width -->
+      <CommandBar.SecondaryCommands>
+        <AppBarButton x:Name="TaskManager_OpenFileLocationButton" Label="@{TaskManager_OpenFileLocationButton/Label}" AccessKey="@{TaskManager_OpenFileLocationButton/AccessKey}" IsEnabled="False"
+                      ToolTipService.ToolTip="@{TaskManager_OpenFileLocationButton/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip}">
+          <AppBarButton.Icon><FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xED25;" /></AppBarButton.Icon>
+        </AppBarButton>
+        <AppBarButton x:Name="TaskManager_SearchOnlineButton" Label="@{TaskManager_SearchOnlineButton/Label}" AccessKey="@{TaskManager_SearchOnlineButton/AccessKey}" IsEnabled="False"
+                      ToolTipService.ToolTip="@{TaskManager_SearchOnlineButton/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip}">
+          <AppBarButton.Icon><FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xF78B;" /></AppBarButton.Icon>
+        </AppBarButton>
+      </CommandBar.SecondaryCommands>
     </CommandBar>
   </Grid>
   <Grid x:Name="ContentArea" Grid.Row="1">

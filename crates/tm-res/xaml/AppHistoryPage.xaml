@@ -22,10 +22,13 @@
         <AppBarButton.Icon><FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xEFDA;" /></AppBarButton.Icon>
       </AppBarButton>
       <AppBarSeparator />
-      <AppBarButton x:Name="AppHistoryPage_OpenAppButton" Label="@{AppHistoryPage_OpenAppButton/Label}" AccessKey="@{AppHistoryPage_OpenAppButton/AccessKey}" IsEnabled="False"
-                    ToolTipService.ToolTip="@{AppHistoryPage_OpenAppButton/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip}">
-        <AppBarButton.Icon><FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE8A7;" /></AppBarButton.Icon>
-      </AppBarButton>
+      <!-- observed: secondary commands, in the "..." overflow at every width -->
+      <CommandBar.SecondaryCommands>
+        <AppBarButton x:Name="AppHistoryPage_OpenAppButton" Label="@{AppHistoryPage_OpenAppButton/Label}" AccessKey="@{AppHistoryPage_OpenAppButton/AccessKey}" IsEnabled="False"
+                      ToolTipService.ToolTip="@{AppHistoryPage_OpenAppButton/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip}">
+          <AppBarButton.Icon><FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE8A7;" /></AppBarButton.Icon>
+        </AppBarButton>
+      </CommandBar.SecondaryCommands>
     </CommandBar>
   </Grid>
   <Grid x:Name="ContentArea" Grid.Row="1">

@@ -34,9 +34,10 @@
     </ResourceDictionary>
   </ResourceDictionary.ThemeDictionaries>
 
-  <!-- Title and commands split the row 0.87 : 1 (inferred: at an 860 px window the original's
-       command bar is narrow enough that View moves to the overflow menu). -->
-  <GridLength x:Key="PageCommandBarTitleColumnWidth">0.87*</GridLength>
+  <!-- A fixed title column; the commands get the rest. Measured from the original's overflow
+       thresholds: Services keeps Open Services from an 800 px frame, Users keeps Manage user
+       accounts from 715, both growing 1:1 with the window (the clone switches at 799 and 715). -->
+  <GridLength x:Key="PageCommandBarTitleColumnWidth">208</GridLength>
 
   <!-- Command bar row of every page: 50 px tall with a divider below (observed y 52-102). -->
   <Style x:Key="PageCommandBarFrameStyle" TargetType="Grid">

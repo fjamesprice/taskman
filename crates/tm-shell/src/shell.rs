@@ -866,6 +866,17 @@ impl Shell {
         if let Some(d) = self.data.clone() {
             self.feed(p, d);
         }
+        // observed: the original hides the search box on Performance and Settings
+        // (`XamlApp::SearchUIDisplayModeChanged`) and the title bar's glass closes over its place.
+        let search = !matches!(p, PageId::Performance | PageId::Settings);
+        self.filter.SetVisibility(if search { Visibility::Visible } else { Visibility::Collapsed })?;
+        if search {
+            let _ = self.root.UpdateLayout();
+            self.update_title_layout();
+        } else {
+            window::set_filter_rect(RECT::default());
+            self.glass.layout(self.hwnd);
+        }
         self.apply_filter();
         self.update_commands();
         Ok(())

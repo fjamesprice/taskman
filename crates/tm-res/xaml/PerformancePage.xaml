@@ -22,14 +22,17 @@
         <AppBarButton.Icon><FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xEFDA;" /></AppBarButton.Icon>
       </AppBarButton>
       <AppBarSeparator />
-      <AppBarButton x:Name="PerformancePage_CopyReportButton" Label="@{PerformancePage_CopyReportButton/Label}" AccessKey="@{PerformancePage_CopyReportButton/AccessKey}"
-                    ToolTipService.ToolTip="@{PerformancePage_CopyReportButton/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip}">
-        <AppBarButton.Icon><FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE8C8;" /></AppBarButton.Icon>
-      </AppBarButton>
-      <AppBarButton x:Name="PerformancePage_LaunchResourceMonitorButton" Label="@{PerformancePage_LaunchResourceMonitorButton/Label}" AccessKey="@{PerformancePage_LaunchResourceMonitorButton/AccessKey}"
-                    ToolTipService.ToolTip="@{PerformancePage_LaunchResourceMonitorButton/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip}">
-        <AppBarButton.Icon><FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xEC48;" /></AppBarButton.Icon>
-      </AppBarButton>
+      <!-- observed: Copy and Resource Monitor sit in the "..." overflow at every width -->
+      <CommandBar.SecondaryCommands>
+        <AppBarButton x:Name="PerformancePage_CopyReportButton" Label="@{PerformancePage_CopyReportButton/Label}" AccessKey="@{PerformancePage_CopyReportButton/AccessKey}"
+                      ToolTipService.ToolTip="@{PerformancePage_CopyReportButton/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip}">
+          <AppBarButton.Icon><FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE8C8;" /></AppBarButton.Icon>
+        </AppBarButton>
+        <AppBarButton x:Name="PerformancePage_LaunchResourceMonitorButton" Label="@{PerformancePage_LaunchResourceMonitorButton/Label}" AccessKey="@{PerformancePage_LaunchResourceMonitorButton/AccessKey}"
+                      ToolTipService.ToolTip="@{PerformancePage_LaunchResourceMonitorButton/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip}">
+          <AppBarButton.Icon><FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xEC48;" /></AppBarButton.Icon>
+        </AppBarButton>
+      </CommandBar.SecondaryCommands>
     </CommandBar>
   </Grid>
   <Grid x:Name="ContentArea" Grid.Row="1">

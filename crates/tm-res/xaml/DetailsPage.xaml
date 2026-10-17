@@ -30,10 +30,13 @@
                     ToolTipService.ToolTip="@{DetailsPage_RestartTaskButton/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip}">
         <AppBarButton.Icon><FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE777;" /></AppBarButton.Icon>
       </AppBarButton>
-      <AppBarButton x:Name="DetailsPage_PropertiesButton" Label="@{DetailsPage_PropertiesButton/Label}" AccessKey="@{DetailsPage_PropertiesButton/AccessKey}" IsEnabled="{Binding HasSelection}"
-                    ToolTipService.ToolTip="@{DetailsPage_PropertiesButton/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip}">
-        <AppBarButton.Icon><FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE679;" /></AppBarButton.Icon>
-      </AppBarButton>
+      <!-- observed: secondary commands, in the "..." overflow at every width -->
+      <CommandBar.SecondaryCommands>
+        <AppBarButton x:Name="DetailsPage_PropertiesButton" Label="@{DetailsPage_PropertiesButton/Label}" AccessKey="@{DetailsPage_PropertiesButton/AccessKey}" IsEnabled="{Binding HasSelection}"
+                      ToolTipService.ToolTip="@{DetailsPage_PropertiesButton/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip}">
+          <AppBarButton.Icon><FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE679;" /></AppBarButton.Icon>
+        </AppBarButton>
+      </CommandBar.SecondaryCommands>
     </CommandBar>
   </Grid>
   <Grid x:Name="ContentArea" Grid.Row="1">
