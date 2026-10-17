@@ -39,23 +39,26 @@
                           ToolTipService.ToolTip="@{ProcessesPage_EfficiencyModeButton/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip}">
         <AppBarToggleButton.Icon><FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xF1E8;" /></AppBarToggleButton.Icon>
       </AppBarToggleButton>
-      <AppBarButton x:Name="ProcessesPage_ViewButton" Label="@{ProcessesPage_ViewButton/Label}" AccessKey="@{ProcessesPage_ViewButton/AccessKey}"
-                    ToolTipService.ToolTip="@{ProcessesPage_ViewButton/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip}">
-        <AppBarButton.Icon><FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE890;" /></AppBarButton.Icon>
-        <AppBarButton.Flyout>
-          <MenuFlyout x:Name="ProcessesPage_ViewMenuFlyout" Placement="BottomEdgeAlignedRight">
-            <ToggleMenuFlyoutItem x:Name="ProcessesPage_View_GroupByTypeOption" Text="@{ProcessesPage_View_GroupByTypeOption/Text}"
-                                  AccessKey="@{ProcessesPage_View_GroupByTypeOption/AccessKey}" IsChecked="True"
-                                  ToolTipService.ToolTip="@{ProcessesPage_View_GroupByTypeOption/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip}" />
-            <MenuFlyoutItem x:Name="ProcessesPage_View_ExpandAllOption" Text="@{ProcessesPage_View_ExpandAllOption/Text}"
-                            AccessKey="@{ProcessesPage_View_ExpandAllOption/AccessKey}"
-                            ToolTipService.ToolTip="@{ProcessesPage_View_ExpandAllOption/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip}" />
-            <MenuFlyoutItem x:Name="ProcessesPage_View_CollapseAllOption" Text="@{ProcessesPage_View_CollapseAllOption/Text}"
-                            AccessKey="@{ProcessesPage_View_CollapseAllOption/AccessKey}"
-                            ToolTipService.ToolTip="@{ProcessesPage_View_CollapseAllOption/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip}" />
-          </MenuFlyout>
-        </AppBarButton.Flyout>
-      </AppBarButton>
+      <!-- observed: View sits in the "..." overflow at every window width -->
+      <CommandBar.SecondaryCommands>
+        <AppBarButton x:Name="ProcessesPage_ViewButton" Label="@{ProcessesPage_ViewButton/Label}" AccessKey="@{ProcessesPage_ViewButton/AccessKey}"
+                      ToolTipService.ToolTip="@{ProcessesPage_ViewButton/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip}">
+          <AppBarButton.Icon><FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE8A9;" /></AppBarButton.Icon>
+          <AppBarButton.Flyout>
+            <MenuFlyout x:Name="ProcessesPage_ViewMenuFlyout" Placement="BottomEdgeAlignedRight">
+              <ToggleMenuFlyoutItem x:Name="ProcessesPage_View_GroupByTypeOption" Text="@{ProcessesPage_View_GroupByTypeOption/Text}"
+                                    AccessKey="@{ProcessesPage_View_GroupByTypeOption/AccessKey}" IsChecked="True"
+                                    ToolTipService.ToolTip="@{ProcessesPage_View_GroupByTypeOption/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip}" />
+              <MenuFlyoutItem x:Name="ProcessesPage_View_ExpandAllOption" Text="@{ProcessesPage_View_ExpandAllOption/Text}"
+                              AccessKey="@{ProcessesPage_View_ExpandAllOption/AccessKey}"
+                              ToolTipService.ToolTip="@{ProcessesPage_View_ExpandAllOption/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip}" />
+              <MenuFlyoutItem x:Name="ProcessesPage_View_CollapseAllOption" Text="@{ProcessesPage_View_CollapseAllOption/Text}"
+                              AccessKey="@{ProcessesPage_View_CollapseAllOption/AccessKey}"
+                              ToolTipService.ToolTip="@{ProcessesPage_View_CollapseAllOption/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip}" />
+            </MenuFlyout>
+          </AppBarButton.Flyout>
+        </AppBarButton>
+      </CommandBar.SecondaryCommands>
     </CommandBar>
   </Grid>
   <Grid x:Name="ContentArea" Grid.Row="1">

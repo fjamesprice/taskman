@@ -82,6 +82,8 @@ extern "system" {
         change_stamp: *mut u64,
         config: *mut crate::feature::RtlFeatureConfiguration,
     ) -> NtStatus;
+
+    pub fn RtlQueryElevationFlags(flags: *mut u32) -> NtStatus;
 }
 
 /// Calls `NtQuerySystemInformation` for a fixed-size struct.

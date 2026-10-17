@@ -114,6 +114,22 @@ pub fn is_elevated() -> bool {
     }
 }
 
+/// Whether the navigation pane shows "Run as administrator" / "Administrator mode". The original
+/// shows either only with feature 46471475 on and Administrator Protection ("shadow admin",
+/// feature 60288851) enabled in the local security policy, i.e. `RtlQueryElevationFlags` bits
+/// 0x18 == 0x10 (`NavigationControl::get_IsRunAsAdminMenuVisible` 0x1402620a0,
+/// `LUAIsShadowAdminEnabled` 0x140287078); both items stay collapsed otherwise, elevated or not.
+pub fn admin_menu_items_shown() -> bool {
+    use tm_sys::feature::{configured_state, ConfiguredState};
+    let on = |id| configured_state(id) != ConfiguredState::Disabled;
+    if !on(46471475) || !on(60288851) {
+        return false;
+    }
+    let mut flags = 0u32;
+    let st = unsafe { tm_sys::nt::RtlQueryElevationFlags(&mut flags) };
+    tm_sys::nt::nt_success(st) && flags & 0x18 == 0x10
+}
+
 /// Enables SeDebugPrivilege when the token has it (elevated), as Taskmgr does
 /// (`AdjustTokenPrivileges` + `LookupPrivilegeValueW` imports, "SeDebugPrivilege" string).
 pub fn enable_debug_privilege() -> bool {

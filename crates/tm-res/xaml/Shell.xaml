@@ -37,7 +37,7 @@
              Width="290" Height="32" VerticalAlignment="Center"
              Padding="46,5,8,6"
              PlaceholderText="@{TaskManager_Filter_AutoSuggestBox/PlaceholderText}"
-             AutomationProperties.Name="@{TaskManager_Filter_AutoSuggestBox/[using:Windows.UI.Xaml.Automation]AutomationProperties/Name}"
+             AutomationProperties.Name="@{TaskManager_Filter_AutoSuggestBox_AutomationProperties_Name_V2}"
              ToolTipService.ToolTip="@{TaskManager_Filter_AutoSuggestBox/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip}"
              IsSpellCheckEnabled="False">
       <!-- The original's box template (FilterControl.xbf) uses ControlElevationBorderBrush, a
@@ -97,7 +97,7 @@
     </StackPanel>
   </Grid>
 
-  <muxc:NavigationView x:Name="Nav" Grid.Row="1"
+  <muxc:NavigationView x:Name="Nav" Grid.Row="1" AutomationProperties.AutomationId="NavigationMenu"
                        IsBackButtonVisible="Collapsed"
                        IsSettingsVisible="True"
                        IsPaneOpen="False"
@@ -110,52 +110,52 @@
       <Thickness x:Key="NavigationViewContentGridBorderThickness">1,1,0,0</Thickness>
       <CornerRadius x:Key="NavigationViewContentGridCornerRadius">8,0,0,0</CornerRadius>
       <Thickness x:Key="NavigationViewContentMargin">0,0,0,0</Thickness>
-      <Thickness x:Key="NavigationViewPaneContentGridMargin">0,4,0,0</Thickness>
+      <Thickness x:Key="NavigationViewPaneContentGridMargin">0,4,0,4</Thickness>
     </muxc:NavigationView.Resources>
     <muxc:NavigationView.MenuItems>
-      <muxc:NavigationViewItem x:Name="ProcessesPage_Title" Tag="Processes"
+      <muxc:NavigationViewItem x:Name="ProcessesPage_Title" AutomationProperties.AutomationId="ProcessesItem" Tag="Processes"
                                Content="@{ProcessesPage_Title/Content}"
                                ToolTipService.ToolTip="@{ProcessesPage_Title/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip}">
         <muxc:NavigationViewItem.Icon><FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xECAA;" /></muxc:NavigationViewItem.Icon>
       </muxc:NavigationViewItem>
-      <muxc:NavigationViewItem x:Name="PerformancePage_Title" Tag="Performance"
+      <muxc:NavigationViewItem x:Name="PerformancePage_Title" AutomationProperties.AutomationId="PerformanceItem" Tag="Performance"
                                Content="@{PerformancePage_Title/Content}"
                                ToolTipService.ToolTip="@{PerformancePage_Title/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip}">
         <muxc:NavigationViewItem.Icon><FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE9D9;" /></muxc:NavigationViewItem.Icon>
       </muxc:NavigationViewItem>
-      <muxc:NavigationViewItem x:Name="AppHistoryPage_Title" Tag="AppHistory"
+      <muxc:NavigationViewItem x:Name="AppHistoryPage_Title" AutomationProperties.AutomationId="App HistoryItem" Tag="AppHistory"
                                Content="@{AppHistoryPage_Title/Content}"
                                ToolTipService.ToolTip="@{AppHistoryPage_Title/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip}">
         <muxc:NavigationViewItem.Icon><FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE81C;" /></muxc:NavigationViewItem.Icon>
       </muxc:NavigationViewItem>
-      <muxc:NavigationViewItem x:Name="StartupAppsPage_Title" Tag="StartupApps"
+      <muxc:NavigationViewItem x:Name="StartupAppsPage_Title" AutomationProperties.AutomationId="Startup AppsItem" Tag="StartupApps"
                                Content="@{StartupAppsPage_Title/Content}"
                                ToolTipService.ToolTip="@{StartupAppsPage_Title/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip}">
         <muxc:NavigationViewItem.Icon><FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xEC4A;" /></muxc:NavigationViewItem.Icon>
       </muxc:NavigationViewItem>
-      <muxc:NavigationViewItem x:Name="UsersPage_Title" Tag="Users"
+      <muxc:NavigationViewItem x:Name="UsersPage_Title" AutomationProperties.AutomationId="UsersItem" Tag="Users"
                                Content="@{UsersPage_Title/Content}"
                                ToolTipService.ToolTip="@{UsersPage_Title/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip}">
         <muxc:NavigationViewItem.Icon><FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE716;" /></muxc:NavigationViewItem.Icon>
       </muxc:NavigationViewItem>
-      <muxc:NavigationViewItem x:Name="DetailsPage_Title" Tag="Details"
+      <muxc:NavigationViewItem x:Name="DetailsPage_Title" AutomationProperties.AutomationId="DetailsItem" Tag="Details"
                                Content="@{DetailsPage_Title/Content}"
                                ToolTipService.ToolTip="@{DetailsPage_Title/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip}">
         <muxc:NavigationViewItem.Icon><FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE8FD;" /></muxc:NavigationViewItem.Icon>
       </muxc:NavigationViewItem>
-      <muxc:NavigationViewItem x:Name="ServicesPage_Title" Tag="Services"
+      <muxc:NavigationViewItem x:Name="ServicesPage_Title" AutomationProperties.AutomationId="ServicesItem" Tag="Services"
                                Content="@{ServicesPage_Title/Content}"
                                ToolTipService.ToolTip="@{ServicesPage_Title/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip}">
         <muxc:NavigationViewItem.Icon><FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xEA86;" /></muxc:NavigationViewItem.Icon>
       </muxc:NavigationViewItem>
     </muxc:NavigationView.MenuItems>
     <muxc:NavigationView.FooterMenuItems>
-      <muxc:NavigationViewItem x:Name="RunAsAdmin_Title" Tag="RunAsAdmin" SelectsOnInvoked="False"
+      <muxc:NavigationViewItem x:Name="RunAsAdmin_Title" AutomationProperties.AutomationId="RunAsAdminItem" Tag="RunAsAdmin" SelectsOnInvoked="False"
                                Content="@{RunAsAdmin_Title/Content}"
                                ToolTipService.ToolTip="@{RunAsAdmin_Title/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip}">
         <muxc:NavigationViewItem.Icon><FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE7EF;" /></muxc:NavigationViewItem.Icon>
       </muxc:NavigationViewItem>
-      <muxc:NavigationViewItem x:Name="AdminMode_Title" Tag="AdminMode" SelectsOnInvoked="False" Visibility="Collapsed"
+      <muxc:NavigationViewItem x:Name="AdminMode_Title" AutomationProperties.AutomationId="AdminModeItem" Tag="AdminMode" SelectsOnInvoked="False" Visibility="Collapsed"
                                Content="@{AdminMode_Title/Content}"
                                ToolTipService.ToolTip="@{AdminMode_Title/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip}">
         <muxc:NavigationViewItem.Icon><FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE730;" /></muxc:NavigationViewItem.Icon>

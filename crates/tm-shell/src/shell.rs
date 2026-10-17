@@ -339,8 +339,10 @@ pub fn run(cfg: Config) -> Result<i32> {
     nav.SetIsPaneOpen(settings.get_bool(keys::IS_NAVIGATION_MENU_OPENED).unwrap_or(false))?;
 
     let is_admin = tm_data::collector::is_elevated();
-    find::<UIElement>(&root, "RunAsAdmin_Title")?.SetVisibility(if is_admin { Visibility::Collapsed } else { Visibility::Visible })?;
-    find::<UIElement>(&root, "AdminMode_Title")?.SetVisibility(if is_admin { Visibility::Visible } else { Visibility::Collapsed })?;
+    let admin_items = tm_data::collector::admin_menu_items_shown();
+    let shown = |b: bool| if b { Visibility::Visible } else { Visibility::Collapsed };
+    find::<UIElement>(&root, "RunAsAdmin_Title")?.SetVisibility(shown(admin_items && !is_admin))?;
+    find::<UIElement>(&root, "AdminMode_Title")?.SetVisibility(shown(admin_items && is_admin))?;
 
     let gfx = Gfx::new(&root)?;
     let hwnd_bits = hwnd.0 as isize;
