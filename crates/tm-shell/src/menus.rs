@@ -350,9 +350,11 @@ thread_local! {
     static IMMERSIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Set by the shell when the theme changes (dark and not high contrast).
+/// Set by the shell when the theme changes (owner-drawn unless a contrast theme is on; the
+/// original's `Settings::IsDarkModeEnabled` gate means "XAML UI", not the theme).
 pub fn set_immersive(on: bool) {
     IMMERSIVE.with(|c| c.set(on));
+    crate::immersive_menu::set_dark(crate::theme::system_uses_dark());
 }
 
 /// Shows the menu at the cursor and returns the chosen command (0 when dismissed).

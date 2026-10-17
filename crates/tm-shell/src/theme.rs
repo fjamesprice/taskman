@@ -203,8 +203,10 @@ impl Palette {
                     text_secondary: Rgba::hex(0x616161),
                     divider: Rgba::hex(0xE9E9E9),
                     header_hover: Rgba::hex(0xF5F5F5),
-                    row_hover: Rgba(0.0, 0.0, 0.0, 0.0373),
-                    row_selected: Rgba(0.0, 0.0, 0.0, 0.0578),
+                    // observed: hover and selection both #F6F6F6 on white (black at 9/255),
+                    // under the heat tint like dark's layers
+                    row_hover: Rgba(0.0, 0.0, 0.0, 9.0 / 255.0),
+                    row_selected: Rgba(0.0, 0.0, 0.0, 9.0 / 255.0),
                     selected_text: Rgba::hex(0x1B1B1B),
                     // observed: #8B8B8B at full coverage in light (#D9D9D9 in dark)
                     chevron: Rgba::hex(0x8B8B8B),

@@ -1,4 +1,4 @@
-//! Dark-mode popup menus drawn the way the original's statically linked
+//! Popup menus drawn the way the original's statically linked
 //! `ImmersiveContextMenuHelper` draws them (`ApplyOwnerDrawToMenu` 0x14006e818, measure
 //! 0x14006edf0, draw 0x140287e68, text 0x14006dfbc, glyphs 0x140287ad8; `taskmgr-exe.md` 14):
 //! every item becomes owner-drawn and is painted with the `DarkMode_ImmersiveStart::Menu`
@@ -7,7 +7,8 @@
 //! submenu arrow (U+E974). Metrics in DIPs scaled by the monitor DPI: item height 16 + the
 //! text height (13 counts as 12), width 93 + the text width, +2 on the first and last items,
 //! separators 7 high, text from x 32, glyph box {8, 0, 24, 16}, arrow box 28 from the right.
-//! In light mode the original leaves menus to the system; so does the clone.
+//! The original owner-draws them in light as well (same item rectangles, observed); the
+//! class follows the system's AppsUseLightTheme.
 
 use std::cell::RefCell;
 use windows::core::{w, PCWSTR};
@@ -33,7 +34,21 @@ thread_local! {
     static ITEMS: RefCell<Vec<Box<ItemData>>> = const { RefCell::new(Vec::new()) };
 }
 
-const CLASS: PCWSTR = w!("DarkMode_ImmersiveStart::Menu");
+thread_local! {
+    static DARK: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// `GetCurrentThemeForOverrides` 0x140288b50: `DarkMode_ImmersiveStart::Menu` when
+/// `ShouldUseDarkTheme` reads AppsUseLightTheme = 0, otherwise `ImmersiveStart::Menu` (the
+/// callers pass no options, so never `LightMode_ImmersiveStart::Menu`).
+pub fn set_dark(dark: bool) {
+    DARK.with(|c| c.set(dark));
+}
+
+#[allow(non_snake_case)]
+fn CLASS() -> PCWSTR {
+    if DARK.with(|c| c.get()) { w!("DarkMode_ImmersiveStart::Menu") } else { w!("ImmersiveStart::Menu") }
+}
 const PART_POPUP: i32 = 9;
 const PART_ITEM: i32 = 27;
 const PART_SEPARATOR: i32 = 15;
@@ -65,7 +80,7 @@ fn cursor_dpi() -> u32 {
 pub fn apply(m: HMENU) {
     let dpi = cursor_dpi();
     unsafe {
-        let theme = OpenThemeData(None, CLASS);
+        let theme = OpenThemeData(None, CLASS());
         if !theme.is_invalid() {
             if let Ok(c) = GetThemeColor(theme, PART_POPUP, 0, THEME_PROPERTY_SYMBOL_ID(TMT_FILLCOLOR as u32)) {
                 let mi = MENUINFO { cbSize: std::mem::size_of::<MENUINFO>() as u32, fMask: MIM_BACKGROUND | MIM_APPLYTOSUBMENUS, hbrBack: CreateSolidBrush(c), ..Default::default() };
@@ -93,7 +108,7 @@ thread_local! {
 unsafe extern "system" fn popup_start(_: windows::Win32::UI::Accessibility::HWINEVENTHOOK, _: u32, hwnd: HWND, _: i32, _: i32, _: u32, _: u32) {
     use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUNDSMALL};
     unsafe {
-        let theme = OpenThemeData(Some(hwnd), CLASS);
+        let theme = OpenThemeData(Some(hwnd), CLASS());
         if !theme.is_invalid() {
             if let Ok(c) = GetThemeColor(theme, 10, 0, THEME_PROPERTY_SYMBOL_ID(3821)) {
                 let _ = DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &c as *const _ as *const _, 4);
@@ -207,7 +222,7 @@ pub fn measure(mis: &mut MEASUREITEMSTRUCT) -> bool {
             mis.itemHeight = scale(7, dpi) as u32;
             return true;
         }
-        let theme = OpenThemeData(None, CLASS);
+        let theme = OpenThemeData(None, CLASS());
         let hdc = GetDC(None);
         let f = font(theme, dpi, false);
         let old = SelectObject(hdc, f.into());
@@ -242,7 +257,7 @@ pub fn draw(dis: &DRAWITEMSTRUCT) -> bool {
     let Some(d) = owned(dis.itemData) else { return false };
     let dpi = d.dpi;
     unsafe {
-        let theme = OpenThemeData(None, CLASS);
+        let theme = OpenThemeData(None, CLASS());
         if theme.is_invalid() {
             return true;
         }

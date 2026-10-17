@@ -329,7 +329,7 @@ pub fn run(cfg: Config) -> Result<i32> {
 
     let app_theme = AppTheme::from_index(settings.get_u64(keys::APP_THEME).unwrap_or(0) as i32);
     let mode = theme::resolve(app_theme);
-    menus::set_immersive(mode == Mode::Dark);
+    menus::set_immersive(mode != Mode::HighContrast);
     window::set_preferred_app_mode(app_theme.index());
     window::set_dark(hwnd, mode == Mode::Dark);
 
@@ -1076,7 +1076,7 @@ impl Shell {
         window::set_preferred_app_mode(self.app_theme.index());
         window::set_dark(self.hwnd, mode == Mode::Dark);
         self.caption_visuals();
-        menus::set_immersive(mode == Mode::Dark);
+        menus::set_immersive(mode != Mode::HighContrast);
         for page in self.pages.values_mut() {
             match &mut page.content {
                 Content::Grid(g) => g.set_theme(mode == Mode::Dark),
