@@ -366,13 +366,15 @@ pub fn run(cfg: Config) -> Result<i32> {
         ("MinimizeOnUse", keys::MINIMIZE_ON_USE, true),
         ("HideWhenMinimized", keys::HIDE_WHEN_MIN, false),
         ("ShowFullAccountName", keys::SHOW_FULL_ACCOUNT_NAME, false),
-        ("ShowHistory", keys::APP_HISTORY_SHOW_ALL, false),
+        // observed: checked in the original with no AppHistoryShowAllProcesses key stored
+        ("ShowHistory", keys::APP_HISTORY_SHOW_ALL, true),
         ("ShowEcoModeDialog", keys::SHOW_ECO_MODE_DIALOG, true),
     ] {
         settings_vm.set_bool(name, settings.get_bool(key).unwrap_or(dflt));
     }
-    for name in ["LkdAbortIfMemoryInsufficient", "LkdCaptureHypervisorPages", "LkdIncludeNonEssentialPages", "LkdCaptureUserPages"] {
-        settings_vm.set_bool(name, false);
+    // observed defaults: only "Abort if insufficient memory" is checked (the options are phase 7)
+    for (name, on) in [("LkdAbortIfMemoryInsufficient", true), ("LkdCaptureHypervisorPages", false), ("LkdIncludeNonEssentialPages", false), ("LkdCaptureUserPages", false)] {
+        settings_vm.set_bool(name, on);
     }
     settings_vm.on_set(|name, v| post(Ev::VmSet(name.to_string(), v.clone())));
     let _ = &mut settings;
@@ -869,7 +871,9 @@ impl Shell {
         // observed: the original hides the search box on Performance and Settings
         // (`XamlApp::SearchUIDisplayModeChanged`) and the title bar's glass closes over its place.
         let search = !matches!(p, PageId::Performance | PageId::Settings);
-        self.filter.SetVisibility(if search { Visibility::Visible } else { Visibility::Collapsed })?;
+        let shown = if search { Visibility::Visible } else { Visibility::Collapsed };
+        self.filter.SetVisibility(shown)?;
+        find::<UIElement>(&self.root, "FilterControl_SearchGlyph")?.SetVisibility(shown)?;
         if search {
             let _ = self.root.UpdateLayout();
             self.update_title_layout();
@@ -1310,7 +1314,7 @@ impl Shell {
             "MinimizeOnUse" => self.settings.set_bool(keys::MINIMIZE_ON_USE, vm::as_bool(v).unwrap_or(true)),
             "HideWhenMinimized" => self.settings.set_bool(keys::HIDE_WHEN_MIN, vm::as_bool(v).unwrap_or(false)),
             "ShowFullAccountName" => self.settings.set_bool(keys::SHOW_FULL_ACCOUNT_NAME, vm::as_bool(v).unwrap_or(false)),
-            "ShowHistory" => self.settings.set_bool(keys::APP_HISTORY_SHOW_ALL, vm::as_bool(v).unwrap_or(false)),
+            "ShowHistory" => self.settings.set_bool(keys::APP_HISTORY_SHOW_ALL, vm::as_bool(v).unwrap_or(true)),
             "ShowEcoModeDialog" => self.settings.set_bool(keys::SHOW_ECO_MODE_DIALOG, vm::as_bool(v).unwrap_or(true)),
             _ => {}
         }

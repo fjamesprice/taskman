@@ -78,7 +78,7 @@
   </Style>
 
   <Style x:Key="EntityItemGroupTitleTextBlockStyle" TargetType="TextBlock" BasedOn="{StaticResource BodyStrongTextBlockStyle}">
-    <Setter Property="Margin" Value="1,28,0,6" />
+    <Setter Property="Margin" Value="0,14,0,10" />
   </Style>
 
   <Style x:Key="SettingsCardStyle" TargetType="Grid">
@@ -86,10 +86,44 @@
     <Setter Property="BorderBrush" Value="{ThemeResource CardStrokeColorDefaultBrush}" />
     <Setter Property="BorderThickness" Value="1" />
     <Setter Property="CornerRadius" Value="{ThemeResource ControlCornerRadius}" />
-    <Setter Property="MinHeight" Value="68" />
-    <Setter Property="Padding" Value="16,12,16,12" />
-    <Setter Property="Margin" Value="0,0,0,4" />
+    <Setter Property="MinHeight" Value="69" />
+    <Setter Property="Padding" Value="22,0,31,4" />
+    <Setter Property="Margin" Value="0,0,0,8" />
   </Style>
+  <Style x:Key="SettingsCardIconStyle" TargetType="FontIcon">
+    <Setter Property="FontFamily" Value="Segoe Fluent Icons" />
+    <Setter Property="FontSize" Value="20" />
+    <Setter Property="Margin" Value="0,0,23,0" />
+    <Setter Property="VerticalAlignment" Value="Center" />
+  </Style>
+  <Style x:Key="SettingsCardDescriptionStyle" TargetType="TextBlock" BasedOn="{StaticResource CaptionTextBlockStyle}">
+    <Setter Property="Foreground" Value="{ThemeResource TextFillColorSecondaryBrush}" />
+    <Setter Property="TextWrapping" Value="Wrap" />
+  </Style>
+  <Style x:Key="SettingsCardLinkStyle" TargetType="HyperlinkButton">
+    <Setter Property="Padding" Value="0" />
+    <Setter Property="FontSize" Value="12" />
+  </Style>
+  <Style x:Key="SettingsExpanderRowStyle" TargetType="Grid">
+    <Setter Property="Background" Value="{ThemeResource CardBackgroundFillColorDefaultBrush}" />
+    <Setter Property="Height" Value="48" />
+    <Setter Property="Padding" Value="63,0,31,0" />
+  </Style>
+  <!-- WinUI 2.8 Expander resources (template lookups only see the control and the application,
+       so they live here): the original's header has the card's 22 px inset and grows with its
+       text, 69 px for two lines and 85 for the dump options' three, with a larger chevron
+       (10 x 6 ink, observed). Rows sit on the page color so the 1 px gaps between them show it. -->
+  <Thickness x:Key="ExpanderHeaderPadding">22,13,0,17</Thickness>
+  <x:Double x:Key="ExpanderChevronGlyphSize">14</x:Double>
+  <Style x:Key="SettingsExpanderStyle" TargetType="muxc:Expander">
+    <Setter Property="HorizontalAlignment" Value="Stretch" />
+    <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+    <Setter Property="Margin" Value="0,0,0,8" />
+    <Setter Property="MinHeight" Value="69" />
+    <Setter Property="Padding" Value="0" />
+    <Setter Property="Background" Value="{ThemeResource SolidBackgroundFillColorBaseBrush}" />
+  </Style>
+
   <!-- SplitView without the pane open/close transitions. The original's NavigationControl.xbf
        carries its own SplitView style (DefaultSplitViewStyle) whose display-mode states only
        set values, so the pane opens and closes without animation. Otherwise the Windows SDK's
