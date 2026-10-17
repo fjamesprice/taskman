@@ -2,6 +2,9 @@
 //! the first and third elevated runs, `parity-out\...\uia-processes.txt`):
 //!
 //! ```text
+//! Pane "TaskManagerMain" NativeHWNDHost (a Win32 window)
+//!   Pane "" TmWindow
+//!     Pane "Tables" apptab_tables, class Page
 //! Pane "View" TmView
 //!   Header "Column header" TmColumnHeader
 //!     HeaderItem "CPU 10% Sorted (descending). Press Enter to change sorting." TmColCPUPercent [Invoke]
@@ -117,6 +120,10 @@ pub type Shared = Arc<Mutex<Model>>;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Node {
+    /// The DirectUI root of the original's host window (`TmWindow`).
+    Host,
+    /// The Processes tab's page (`Page` "Tables", apptab_tables).
+    Page,
     Root,
     Header,
     HeaderItem(String),
@@ -156,7 +163,7 @@ struct Provider {
 fn queue(a: Action, hwnd: isize) {
     ACTIONS.lock().unwrap().push(a);
     unsafe {
-        let main = GetParent(HWND(hwnd as *mut _)).unwrap_or_default();
+        let main = GetAncestor(HWND(hwnd as *mut _), GA_ROOT);
         let _ = PostMessageW(Some(main), WM_APP_UIA, WPARAM(0), LPARAM(0));
     }
 }
@@ -180,6 +187,8 @@ impl Model {
 
     fn children(&self, n: &Node) -> Vec<Node> {
         match n {
+            Node::Host => vec![Node::Page],
+            Node::Page => vec![Node::Root],
             Node::Root => vec![Node::Header, Node::Grid],
             Node::Header => self.columns.iter().map(|c| Node::HeaderItem(c.id.clone())).collect(),
             Node::HeaderItem(id) => self.columns.iter().filter(|c| &c.id == id && c.total.is_some()).map(|c| Node::HeatTotal(c.id.clone())).collect(),
@@ -210,7 +219,9 @@ impl Model {
 
     fn parent(&self, n: &Node) -> Option<Node> {
         Some(match n {
-            Node::Root => return None,
+            Node::Host => return None,
+            Node::Page => Node::Host,
+            Node::Root => Node::Page,
             Node::Header | Node::Grid => Node::Root,
             Node::HeaderItem(_) => Node::Header,
             Node::HeatTotal(id) => Node::HeaderItem(id.clone()),
@@ -247,7 +258,7 @@ impl Model {
             (!it.y.is_nan()).then(|| (top + it.y - self.scroll.1, it.h))
         };
         Some(match n {
-            Node::Root => (0.0, 0.0, self.size.0, self.size.1),
+            Node::Host | Node::Page | Node::Root => (0.0, 0.0, self.size.0, self.size.1),
             Node::Header => (0.0, 0.0, self.size.0, self.header_h),
             Node::HeaderItem(id) | Node::HeatTotal(id) => {
                 let c = self.columns.iter().find(|c| &c.id == id)?;
@@ -299,7 +310,7 @@ impl Model {
         let Some((l, t, r, b)) = self.rect_dip(n) else { return true };
         let top = self.header_h + 1.0;
         match n {
-            Node::Root | Node::Header | Node::HeaderItem(_) | Node::HeatTotal(_) | Node::Grid => r <= 0.0 || l >= self.size.0,
+            Node::Host | Node::Page | Node::Root | Node::Header | Node::HeaderItem(_) | Node::HeatTotal(_) | Node::Grid => r <= 0.0 || l >= self.size.0,
             _ => b <= top || t >= top + self.view.1 || r <= 0.0 || l >= self.view.0,
         }
     }
@@ -357,7 +368,7 @@ impl IRawElementProviderSimple_Impl for Provider_Impl {
         let n = &self.node;
         Ok(match id {
             UIA_ControlTypePropertyId => match n {
-                Node::Root | Node::Details(_) | Node::Icon(_) | Node::Clipped(_) | Node::VScroll => ct(UIA_PaneControlTypeId),
+                Node::Host | Node::Page | Node::Root | Node::Details(_) | Node::Icon(_) | Node::Clipped(_) | Node::VScroll => ct(UIA_PaneControlTypeId),
                 Node::Header => ct(UIA_HeaderControlTypeId),
                 Node::HeaderItem(_) => ct(UIA_HeaderItemControlTypeId),
                 Node::HeatTotal(_) => ct(UIA_EditControlTypeId),
@@ -367,6 +378,9 @@ impl IRawElementProviderSimple_Impl for Provider_Impl {
                 Node::Cell(..) => ct(UIA_TextControlTypeId),
             },
             UIA_NamePropertyId => match n {
+                Node::Host => s(""),
+                // observed name of the original's page element
+                Node::Page => s("Tables"),
                 Node::Root => s("View"),
                 Node::Header => s(tm_res::mui(37223)),
                 Node::HeaderItem(id) => s(&m.columns.iter().find(|c| &c.id == id).map(|c| c.name.clone()).unwrap_or_default()),
@@ -388,6 +402,8 @@ impl IRawElementProviderSimple_Impl for Provider_Impl {
                 }
             },
             UIA_AutomationIdPropertyId => match n {
+                Node::Host => s(""),
+                Node::Page => s("apptab_tables"),
                 Node::Root => s("TmAppPageViewWithNpu"),
                 Node::Header => s("TmColumnHeader"),
                 Node::HeaderItem(id) => s(id),
@@ -406,6 +422,8 @@ impl IRawElementProviderSimple_Impl for Provider_Impl {
                 }),
             },
             UIA_ClassNamePropertyId => s(match n {
+                Node::Host => "TmWindow",
+                Node::Page => "Page",
                 Node::Root => "TmView",
                 Node::Header => "TmColumnHeader",
                 Node::HeaderItem(_) => "TmColHeaderItem",
@@ -419,7 +437,7 @@ impl IRawElementProviderSimple_Impl for Provider_Impl {
             UIA_FrameworkIdPropertyId => s("DirectUI"),
             // observed: the row's layout panes are raw-view only, so in the control view a
             // TreeItem's children are its cells and then its child items
-            UIA_IsControlElementPropertyId | UIA_IsContentElementPropertyId => VARIANT::from(!matches!(n, Node::Details(_) | Node::Icon(_) | Node::Clipped(_))),
+            UIA_IsControlElementPropertyId | UIA_IsContentElementPropertyId => VARIANT::from(!matches!(n, Node::Host | Node::Page | Node::Root | Node::Details(_) | Node::Icon(_) | Node::Clipped(_))),
             UIA_IsKeyboardFocusablePropertyId => VARIANT::from(matches!(n, Node::Item(_) | Node::HeaderItem(_) | Node::Grid)),
             UIA_HasKeyboardFocusPropertyId => VARIANT::from(m.focused && matches!(n, Node::Item(k) if m.selected.and_then(|i| m.items.get(i)).is_some_and(|it| &it.key == k))),
             UIA_IsOffscreenPropertyId => VARIANT::from(m.offscreen(n)),
@@ -429,7 +447,7 @@ impl IRawElementProviderSimple_Impl for Provider_Impl {
     }
 
     fn HostRawElementProvider(&self) -> windows::core::Result<IRawElementProviderSimple> {
-        if self.node == Node::Root {
+        if self.node == Node::Host {
             let h = self.with(|m| m.hwnd);
             unsafe { UiaHostProviderFromHwnd(HWND(h as *mut _)) }
         } else {
@@ -496,7 +514,7 @@ impl IRawElementProviderFragment_Impl for Provider_Impl {
     }
 
     fn FragmentRoot(&self) -> windows::core::Result<IRawElementProviderFragmentRoot> {
-        provider(Node::Root, &self.model).cast()
+        provider(Node::Host, &self.model).cast()
     }
 }
 
@@ -778,6 +796,14 @@ impl ITableItemProvider_Impl for Provider_Impl {
 
 // ---- the access window -----------------------------------------------------------------------
 
+/// The `NativeHWNDHost` wrapper: invisible and transparent to the mouse.
+unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
+        _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+    }
+}
+
 thread_local! {
     static REGISTERED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -804,14 +830,20 @@ impl Access {
             if !REGISTERED.with(|c| c.get()) {
                 let wc = WNDCLASSEXW { cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32, lpfnWndProc: Some(access_proc), hInstance: hinst.into(), lpszClassName: w!("TaskmanGridAccess"), ..Default::default() };
                 RegisterClassExW(&wc);
+                let hc = WNDCLASSEXW { cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32, lpfnWndProc: Some(host_proc), hInstance: hinst.into(), lpszClassName: w!("NativeHWNDHost"), ..Default::default() };
+                RegisterClassExW(&hc);
                 REGISTERED.with(|c| c.set(true));
             }
             // Layered with alpha 0 and WS_EX_TRANSPARENT: invisible and never under the mouse,
             // so pointer input goes on to the XAML list beneath it.
-            let hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE, w!("TaskmanGridAccess"), w!("Processes"), WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, Some(main), None, Some(hinst.into()), None)?;
+            // The original's DirectUI content lives in a `NativeHWNDHost` window named
+            // "TaskManagerMain"; automation clients see it as the list's parent pane.
+            let host = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE, w!("NativeHWNDHost"), w!("TaskManagerMain"), WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, Some(main), None, Some(hinst.into()), None)?;
+            let _ = SetLayeredWindowAttributes(host, COLORREF(0), 0, LWA_ALPHA);
+            let hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE, w!("TaskmanGridAccess"), w!("Processes"), WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, Some(host), None, Some(hinst.into()), None)?;
             let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA);
             let model: Shared = Arc::new(Mutex::new(Model { hwnd: hwnd.0 as isize, scale: 1.0, ..Default::default() }));
-            let root = provider(Node::Root, &model);
+            let root = provider(Node::Host, &model);
             let raw = Box::into_raw(Box::new(root.clone()));
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
             Ok(Access { hwnd, model, root })
@@ -820,7 +852,10 @@ impl Access {
 
     pub fn place(&self, r: RECT, visible: bool) {
         unsafe {
-            let _ = SetWindowPos(self.hwnd, Some(HWND_TOP), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE | if visible { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW });
+            let flags = SWP_NOACTIVATE | if visible { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW };
+            let host = GetParent(self.hwnd).unwrap_or_default();
+            let _ = SetWindowPos(host, Some(HWND_TOP), r.left, r.top, r.right - r.left, r.bottom - r.top, flags);
+            let _ = SetWindowPos(self.hwnd, Some(HWND_TOP), 0, 0, r.right - r.left, r.bottom - r.top, flags);
         }
     }
 
@@ -908,19 +943,19 @@ unsafe extern "system" fn access_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
             WM_KEYDOWN | WM_SYSKEYDOWN => {
-                let main = GetParent(hwnd).unwrap_or_default();
+                let main = GetAncestor(hwnd, GA_ROOT);
                 let _ = PostMessageW(Some(main), WM_APP_GRID_KEY, wp, LPARAM(0));
                 LRESULT(0)
             }
             WM_SETFOCUS | WM_KILLFOCUS => {
-                let main = GetParent(hwnd).unwrap_or_default();
+                let main = GetAncestor(hwnd, GA_ROOT);
                 let _ = PostMessageW(Some(main), WM_APP_GRID_FOCUS, WPARAM((msg == WM_SETFOCUS) as usize), LPARAM(0));
                 LRESULT(0)
             }
             WM_GETDLGCODE => LRESULT((DLGC_WANTARROWS | DLGC_WANTCHARS) as isize),
             // With "scroll inactive windows" off the wheel goes to the focus window.
             WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
-                let main = GetParent(hwnd).unwrap_or_default();
+                let main = GetAncestor(hwnd, GA_ROOT);
                 let h = if msg == WM_MOUSEHWHEEL { 0x8000 } else { 0 };
                 let _ = PostMessageW(Some(main), WM_APP_GRID_WHEEL, WPARAM((wp.0 & !0x8000) | h), lp);
                 LRESULT(0)

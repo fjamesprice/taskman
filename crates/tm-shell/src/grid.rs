@@ -659,7 +659,7 @@ impl Grid {
         self.access.place(full, visible);
         let mut sc = windows::Win32::Foundation::POINT { x: full.left, y: full.top };
         unsafe {
-            let parent = windows::Win32::UI::WindowsAndMessaging::GetParent(self.access.hwnd).unwrap_or_default();
+            let parent = windows::Win32::UI::WindowsAndMessaging::GetAncestor(self.access.hwnd, windows::Win32::UI::WindowsAndMessaging::GA_ROOT);
             let _ = windows::Win32::Graphics::Gdi::ClientToScreen(parent, &mut sc);
         }
         let mut m = self.access.model.lock().unwrap();
