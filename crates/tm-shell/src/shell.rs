@@ -856,14 +856,15 @@ impl Shell {
                 _ => {}
             }
         }
-        let first = self.current.is_none();
         self.current = Some(p);
-        // The start page's list takes the initial focus. Otherwise XAML gives it to the first
-        // focusable element, the filter box, which the original leaves unfocused at start-up.
-        if first {
-            if let Some(g) = self.grid_mut(p) {
-                g.focus();
-            }
+        // The page's list takes the focus, at start-up and after every navigation (observed:
+        // the sorted header item on Processes and App history, the list on Details and
+        // Services; Settings leaves it on the navigation item). At start-up XAML would otherwise
+        // give it to the first focusable element, the filter box.
+        match self.pages.get_mut(&p).map(|pg| &mut pg.content) {
+            Some(Content::Grid(g)) => g.focus(),
+            Some(Content::Details(l)) => l.focus(),
+            _ => {}
         }
         if let Some(d) = self.data.clone() {
             self.feed(p, d);
