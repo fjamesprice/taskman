@@ -257,7 +257,10 @@ impl DetailsList {
         let (cw, ch) = ((w * s).round() as i32, (h * s).round() as i32);
         unsafe {
             let _ = SetWindowPos(self.host, Some(HWND_TOP), x, y, cw, ch, SWP_NOACTIVATE);
-            let _ = SetWindowPos(self.lv, None, 0, 0, cw, ch, SWP_NOZORDER | SWP_NOACTIVATE);
+            // observed: the original's list sits 1 px in from the content area's left and top
+            // edges (its DirectUI host's inset)
+            let m = s.round() as i32;
+            let _ = SetWindowPos(self.lv, None, m, m, cw - m, ch - m, SWP_NOZORDER | SWP_NOACTIVATE);
             // A column whose width is still the LVCOLUMN default 0 (Description) fills the rest.
             if let Some(i) = self.shown.iter().position(|&b| self.widths[b as usize] == 0) {
                 SendMessageW(self.lv, LVM_SETCOLUMNWIDTH, Some(WPARAM(i)), Some(LPARAM(LVSCW_AUTOSIZE_USEHEADER as isize)));
@@ -386,14 +389,17 @@ impl DetailsList {
     }
 
     /// Fills the image list with the rows' icons as they arrive from the icon cache.
+    /// The image list cells are 24 DIPs with the 16 DIP icon centred (observed: icon 4 px in
+    /// from the column edge, text 25 px after it, 25 px rows at 100 %).
     pub fn load_icons(&mut self, icons: &mut IconCache) {
         let px = (16.0 * self.scale()).round() as u32;
+        let cell = (24.0 * self.scale()).round() as u32;
         unsafe {
             if self.icon_px != px || self.himl.is_invalid() {
                 if !self.himl.is_invalid() {
                     let _ = ImageList_Destroy(Some(self.himl));
                 }
-                self.himl = ImageList_Create(px as i32, px as i32, ILC_COLOR32, 64, 64);
+                self.himl = ImageList_Create(cell as i32, cell as i32, ILC_COLOR32, 64, 64);
                 SendMessageW(self.lv, LVM_SETIMAGELIST, Some(WPARAM(LVSIL_SMALL as usize)), Some(LPARAM(self.himl.0 as isize)));
                 self.icon_index.clear();
                 self.icon_px = px;
@@ -407,7 +413,7 @@ impl DetailsList {
             }
             let key = if p.is_empty() { "" } else { p.as_str() };
             if let Some(pixels) = icons.pixels(key, px) {
-                if let Some(i) = add_icon(self.himl, &pixels, px) {
+                if let Some(i) = add_icon(self.himl, &pixels, px, cell) {
                     self.icon_index.insert(p, i);
                     changed = true;
                 }
@@ -549,13 +555,13 @@ fn compare(a: &Row, b: &Row, def: &DetailsColumnDef) -> std::cmp::Ordering {
     o.then_with(|| a.pid.cmp(&b.pid))
 }
 
-fn add_icon(himl: HIMAGELIST, pbgra: &[u8], px: u32) -> Option<i32> {
+fn add_icon(himl: HIMAGELIST, pbgra: &[u8], px: u32, cell: u32) -> Option<i32> {
     unsafe {
         let bi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: px as i32,
-                biHeight: -(px as i32),
+                biWidth: cell as i32,
+                biHeight: -(cell as i32),
                 biPlanes: 1,
                 biBitCount: 32,
                 biCompression: BI_RGB.0,
@@ -565,7 +571,13 @@ fn add_icon(himl: HIMAGELIST, pbgra: &[u8], px: u32) -> Option<i32> {
         };
         let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
         let hbm = CreateDIBSection(None, &bi, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
-        std::ptr::copy_nonoverlapping(pbgra.as_ptr(), bits as *mut u8, (px * px * 4) as usize);
+        // The DIB section starts zeroed (transparent); copy the icon into its centre.
+        let off = ((cell - px) / 2) as usize;
+        for y in 0..px as usize {
+            let src = pbgra.as_ptr().add(y * px as usize * 4);
+            let dst = (bits as *mut u8).add(((y + off) * cell as usize + off) * 4);
+            std::ptr::copy_nonoverlapping(src, dst, px as usize * 4);
+        }
         let i = ImageList_Add(himl, hbm, None);
         let _ = DeleteObject(hbm.into());
         (i >= 0).then_some(i)
