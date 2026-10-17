@@ -1101,9 +1101,11 @@ impl Shell {
             let glyph = if *code == HTCLOSE && hover {
                 c(0xFF, 255, 255, 255)
             } else if !self.caption.active {
-                c(0x5D, fg, fg, fg)
+                // observed in light: #929292 glyphs (40 % black) when inactive
+                c(if dark { 0x5D } else { 0x66 }, fg, fg, fg)
             } else {
-                c(if dark { 0xFF } else { 0xE4 }, fg, fg, fg)
+                // observed: white in dark, pure black in light
+                c(0xFF, fg, fg, fg)
             };
             if let Some(g) = glyph {
                 let _ = self.caption.glyphs[i].SetForeground(&g);
@@ -1115,7 +1117,8 @@ impl Shell {
             let _ = self.caption.glyphs[1].SetGlyph(&HSTRING::from(if max { "\u{E923}" } else { "\u{E922}" }));
         }
         if let Ok(t) = find::<tm_xaml::Windows::UI::Xaml::Controls::TextBlock>(&self.root, "FilterControl_AppTitleTextBlock") {
-            let b = if self.caption.active { c(if dark { 0xFF } else { 0xE4 }, fg, fg, fg) } else { c(0x5D, fg, fg, fg) };
+            // observed in light: black when active, #616161 (60 % black) when inactive
+            let b = if self.caption.active { c(0xFF, fg, fg, fg) } else { c(if dark { 0x5D } else { 0x99 }, fg, fg, fg) };
             if let Some(b) = b {
                 let _ = t.SetForeground(&b);
             }
