@@ -115,6 +115,7 @@ impl DetailsList {
             SendMessageW(lv, CCM_SETUNICODEFORMAT, Some(WPARAM(1)), None);
             let header = HWND(SendMessageW(lv, LVM_GETHEADER, None, None).0 as *mut _);
             let _ = SetWindowSubclass(header, Some(header_proc), 1, Rc::as_ptr(&shared) as usize);
+            let _ = SetWindowSubclass(lv, Some(list_proc), 2, 0);
 
             let mask = saved.as_ref().map(|t| t.selected).unwrap_or(tm_model::views::DETAILS_DEFAULT_MASK) | 1;
             let shown: Vec<u32> = (0..DETAILS.len() as u32).filter(|b| mask & (1u64 << b) != 0).collect();
@@ -190,6 +191,12 @@ impl DetailsList {
                 if b == self.sort {
                     f |= if self.descending { HDF_SORTDOWN.0 } else { HDF_SORTUP.0 };
                 }
+                // observed (HDM_GETITEM on the original): the Name item (string 32003) also
+                // carries HDF_CHECKBOX, set in WdcListView::ChangeColumns; without the header's
+                // HDS_CHECKBOXES style it draws no box but moves the label 4 px right.
+                if DETAILS[b as usize].header == 32003 {
+                    f |= HDF_CHECKBOX.0;
+                }
                 hd.fmt = HEADER_CONTROL_FORMAT_FLAGS(f);
                 SendMessageW(self.header, HDM_SETITEMW, Some(WPARAM(i)), Some(LPARAM(&hd as *const _ as isize)));
             }
@@ -199,7 +206,7 @@ impl DetailsList {
     pub fn set_theme(&mut self, dark: bool) {
         unsafe {
             // GetColorPalette entries 1 (background) and 0x10 (text): the content card's colors
-            // with the XAML UI (inferred; no screenshot of the real Details page yet).
+            // with the XAML UI (matched against the original's Details page in dark and light).
             let (bk, fg) = if crate::theme::high_contrast() {
                 (GetSysColor(COLOR_WINDOW), GetSysColor(COLOR_WINDOWTEXT))
             } else if dark {
@@ -213,6 +220,10 @@ impl DetailsList {
             let hc = crate::theme::high_contrast();
             if !hc {
                 let list = if dark { w!("DarkMode_Explorer") } else { w!("Explorer") };
+                // Without the dark-mode window property the dark header theme draws its labels
+                // black (observed); the original's are white.
+                crate::window::set_dark(self.lv, dark);
+                crate::window::set_dark(self.header, dark);
                 let _ = SetWindowTheme(self.lv, list, None);
                 let _ = SetWindowTheme(self.header, if dark { w!("DarkMode_ItemsView") } else { w!("ItemsView") }, None);
                 let tip = HWND(SendMessageW(self.lv, LVM_GETTOOLTIPS, None, None).0 as *mut _);
@@ -587,6 +598,19 @@ fn add_icon(himl: HIMAGELIST, pbgra: &[u8], px: u32, cell: u32) -> Option<i32> {
 unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let shared = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const RefCell<Shared>;
     match msg {
+        // The 1 px the list is inset by shows the list's own background (observed: #191919 in
+        // dark, white in light), not black.
+        WM_ERASEBKGND => unsafe {
+            let hdc = HDC(wp.0 as *mut _);
+            let lv = GetWindow(hwnd, GW_CHILD).unwrap_or_default();
+            let bk = SendMessageW(lv, LVM_GETBKCOLOR, None, None).0 as u32;
+            let br = CreateSolidBrush(COLORREF(bk));
+            let mut rc = RECT::default();
+            let _ = GetClientRect(hwnd, &mut rc);
+            FillRect(hdc, &rc, br);
+            let _ = DeleteObject(br.into());
+            LRESULT(1)
+        },
         WM_NOTIFY if !shared.is_null() => {
             let shared = unsafe { &*shared };
             let hdr = unsafe { &*(lp.0 as *const NMHDR) };
@@ -670,6 +694,41 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
     }
+}
+
+/// `WdcListViewProc` 0x1400cfd40: the list answers its header's NM_CUSTOMDRAW. Items are drawn
+/// with a transparent background and the list's text colour (palette entry 0x10, white in
+/// dark; the header theme alone would draw them grey), and after painting the focused header
+/// item gets a focus rectangle while the header has the keyboard focus.
+unsafe extern "system" fn list_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _id: usize, _data: usize) -> LRESULT {
+    if msg == WM_NOTIFY {
+        let nm = unsafe { &*(lp.0 as *const NMHDR) };
+        let header = HWND(unsafe { SendMessageW(hwnd, LVM_GETHEADER, None, None) }.0 as *mut _);
+        if nm.code == NM_CUSTOMDRAW && nm.hwndFrom == header {
+            let cd = unsafe { &*(lp.0 as *const NMCUSTOMDRAW) };
+            match cd.dwDrawStage {
+                CDDS_PREPAINT => return LRESULT((CDRF_NOTIFYITEMDRAW | CDRF_NOTIFYPOSTPAINT) as isize),
+                CDDS_POSTPAINT => unsafe {
+                    if windows::Win32::UI::Input::KeyboardAndMouse::GetFocus() == header {
+                        let i = SendMessageW(header, HDM_GETFOCUSEDITEM, None, None).0 as i32;
+                        let mut rc = RECT::default();
+                        if i >= 0 && SendMessageW(header, HDM_GETITEMRECT, Some(WPARAM(i as usize)), Some(LPARAM(&mut rc as *mut _ as isize))).0 != 0 {
+                            let _ = DrawFocusRect(cd.hdc, &rc);
+                        }
+                    }
+                    return LRESULT(CDRF_DODEFAULT as isize);
+                },
+                CDDS_ITEMPREPAINT => unsafe {
+                    SetBkMode(cd.hdc, TRANSPARENT);
+                    let fg = SendMessageW(hwnd, LVM_GETTEXTCOLOR, None, None).0 as u32;
+                    SetTextColor(cd.hdc, COLORREF(fg));
+                    return LRESULT(CDRF_NEWFONT as isize);
+                },
+                _ => {}
+            }
+        }
+    }
+    unsafe { DefSubclassProc(hwnd, msg, wp, lp) }
 }
 
 /// The original subclasses the header (`WdcListViewHeaderProc`) for its right-click menu.
