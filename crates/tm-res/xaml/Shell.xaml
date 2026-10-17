@@ -60,11 +60,8 @@
               <StaticResource x:Key="TextControlBorderBrush" ResourceKey="ControlElevationBorderBrush" />
               <StaticResource x:Key="TextControlBorderBrushPointerOver" ResourceKey="ControlElevationBorderBrush" />
             </ResourceDictionary>
-            <!-- observed: a flat box with no outline in a contrast theme -->
-            <ResourceDictionary x:Key="HighContrast">
-              <SolidColorBrush x:Key="TextControlBorderBrush" Color="Transparent" />
-              <SolidColorBrush x:Key="TextControlBorderBrushPointerOver" Color="Transparent" />
-            </ResourceDictionary>
+            <!-- Contrast themes keep WinUI's outline (observed white, ButtonText, in a scheme
+                 whose ButtonFace differs from it). -->
           </ResourceDictionary.ThemeDictionaries>
         </ResourceDictionary>
       </TextBox.Resources>
@@ -85,25 +82,26 @@
                 HorizontalAlignment="Right" VerticalAlignment="Top" IsHitTestVisible="False">
       <!-- Each button has the Segoe Fluent glyph and, for contrast themes, the system's aliased
            contrast glyph drawn pixel for pixel (observed in a contrast theme: a 10 x 8 area 18 px
-           from the box's left edge, 9 px from its top; shell.rs caption_visuals_hc). The restore
-           glyph wasn't observed; it is two 2 px boxes like the maximize one (assumed). -->
-      <Border x:Name="CaptionMin" Width="46" Height="30" Background="Transparent">
+           from the box's left edge, 9 px from its top; shell.rs caption_visuals_hc). -->
+      <Border x:Name="CaptionMin" Width="46" Height="30" VerticalAlignment="Top" Background="Transparent">
         <Grid>
           <FontIcon x:Name="CaptionMinGlyph" FontFamily="Segoe Fluent Icons" FontSize="10" Glyph="&#xE921;" Margin="2,2,0,0" />
           <Path x:Name="CaptionMinHc" Visibility="Collapsed" Width="10" Height="8" Margin="18,9,0,0"
                 HorizontalAlignment="Left" VerticalAlignment="Top" Data="F1 M0,5 H10 V8 H0 Z" />
         </Grid>
       </Border>
-      <Border x:Name="CaptionMax" Width="46" Height="30" Background="Transparent">
+      <Border x:Name="CaptionMax" Width="46" Height="30" VerticalAlignment="Top" Background="Transparent">
         <Grid>
           <FontIcon x:Name="CaptionMaxGlyph" FontFamily="Segoe Fluent Icons" FontSize="10" Glyph="&#xE922;" />
           <Path x:Name="CaptionMaxHc" Visibility="Collapsed" Width="10" Height="8" Margin="18,9,0,0"
                 HorizontalAlignment="Left" VerticalAlignment="Top" Data="F0 M0,0 H10 V8 H0 Z M2,2 V6 H8 V2 Z" />
-          <Path x:Name="CaptionRestoreHc" Visibility="Collapsed" Width="10" Height="8" Margin="18,9,0,0"
-                HorizontalAlignment="Left" VerticalAlignment="Top" Data="F0 M0,3 H7 V8 H0 Z M2,5 V6 H5 V5 Z M3,0 H10 V5 H8 V2 H3 Z" />
+          <!-- observed (maximized): a 10 x 10 glyph 17 px from the box's left, 8 from its top: an
+               8 x 8 front square with 2 px strokes and the back square's 1 px top and right -->
+          <Path x:Name="CaptionRestoreHc" Visibility="Collapsed" Width="10" Height="10" Margin="17,8,0,0"
+                HorizontalAlignment="Left" VerticalAlignment="Top" Data="F0 M0,2 H8 V10 H0 Z M2,4 V8 H6 V4 Z M2,0 H10 V1 H2 Z M9,1 H10 V8 H9 Z" />
         </Grid>
       </Border>
-      <Border x:Name="CaptionClose" Width="46" Height="30" Background="Transparent">
+      <Border x:Name="CaptionClose" Width="46" Height="30" VerticalAlignment="Top" Background="Transparent">
         <Grid>
           <FontIcon x:Name="CaptionCloseGlyph" FontFamily="Segoe Fluent Icons" FontSize="10" Glyph="&#xE8BB;" />
           <Path x:Name="CaptionCloseHc" Visibility="Collapsed" Width="9" Height="8" Margin="18,9,0,0"

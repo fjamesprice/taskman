@@ -1088,6 +1088,7 @@ impl Shell {
         self.show_hc_glyphs(false);
         for b in &self.caption.borders {
             let _ = b.SetMargin(tm_xaml::Windows::UI::Xaml::Thickness::default());
+            let _ = b.SetBorderThickness(tm_xaml::Windows::UI::Xaml::Thickness::default());
             let _ = b.SetWidth(window::CAPTION_W_DIP as f64);
             let _ = b.SetHeight(window::CAPTION_H_DIP as f64);
         }
@@ -1174,11 +1175,22 @@ impl Shell {
                 fill = mix(fill, caption, 0.4);
                 glyph = mix(glyph, fill, 0.4);
             }
-            // Measured boxes: 45, 44 and 45 px wide with 1, 2 and 2 px gaps on their left.
+            // Measured boxes: 45, 44 and 45 px wide with 1, 2 and 2 px gaps on their left. A hot
+            // (hovered or pressed) box gains a 1 px HighlightText border just outside it.
+            // Maximized (observed): 1 px from the top, 27 px tall, and 2 px further from the
+            // right edge.
             let (gap, w) = [(1.0, 45.0), (2.0, 44.0), (2.0, 45.0)][i];
-            let _ = self.caption.borders[i].SetMargin(tm_xaml::Windows::UI::Xaml::Thickness { Left: gap, Top: 2.0, Right: 0.0, Bottom: 0.0 });
-            let _ = self.caption.borders[i].SetWidth(w);
-            let _ = self.caption.borders[i].SetHeight(window::CAPTION_H_DIP as f64 - 2.0);
+            let o = if hot { 1.0 } else { 0.0 };
+            let maxed = window::is_maximized(self.hwnd);
+            let (top, h, right) = if maxed { (1.0, 27.0, if i == 2 { 2.0 } else { 0.0 }) } else { (2.0, window::CAPTION_H_DIP as f64 - 2.0, 0.0) };
+            let b = &self.caption.borders[i];
+            let _ = b.SetMargin(tm_xaml::Windows::UI::Xaml::Thickness { Left: gap - o, Top: top - o, Right: right - o, Bottom: 0.0 });
+            let _ = b.SetWidth(w + 2.0 * o);
+            let _ = b.SetHeight(h + 2.0 * o);
+            let _ = b.SetBorderThickness(tm_xaml::Windows::UI::Xaml::Thickness { Left: o, Top: o, Right: o, Bottom: o });
+            if let Some(bb) = brush(sys(14)) {
+                let _ = b.SetBorderBrush(&bb);
+            }
             if let Some(b) = brush(fill) {
                 let _ = self.caption.borders[i].SetBackground(&b);
             }
