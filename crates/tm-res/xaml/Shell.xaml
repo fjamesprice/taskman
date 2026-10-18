@@ -137,8 +137,26 @@
               <StaticResource x:Key="TextControlBorderBrush" ResourceKey="ControlElevationBorderBrush" />
               <StaticResource x:Key="TextControlBorderBrushPointerOver" ResourceKey="ControlElevationBorderBrush" />
             </ResourceDictionary>
-            <!-- Contrast themes keep WinUI's outline (observed white, ButtonText, in a scheme
-                 whose ButtonFace differs from it). -->
+            <!-- Contrast themes use the same elevation border, ButtonText at the top and sides
+                 and ButtonFace along the bottom (observed white and #202020 in High Contrast
+                 Black with a gold caption), and keep it when focused, where the stock box turns
+                 to a 2 px Highlight border (observed 2026-10-18). -->
+            <ResourceDictionary x:Key="HighContrast">
+              <!-- WinUI's elevation gradient (3 px, flipped to the bottom edge)
+                   in system colors; WinUI's own ControlElevationBorderBrush is plain ButtonText
+                   in contrast themes. -->
+              <LinearGradientBrush x:Key="FilterBoxElevationBorderBrush" MappingMode="Absolute" StartPoint="0,0" EndPoint="0,3">
+                <LinearGradientBrush.RelativeTransform>
+                  <ScaleTransform ScaleY="-1" CenterY="0.5" />
+                </LinearGradientBrush.RelativeTransform>
+                <GradientStop Offset="0.33" Color="{ThemeResource SystemColorWindowColor}" />
+                <GradientStop Offset="1.0" Color="{ThemeResource SystemColorButtonTextColor}" />
+              </LinearGradientBrush>
+              <StaticResource x:Key="TextControlBorderBrush" ResourceKey="FilterBoxElevationBorderBrush" />
+              <StaticResource x:Key="TextControlBorderBrushPointerOver" ResourceKey="FilterBoxElevationBorderBrush" />
+              <StaticResource x:Key="TextControlBorderBrushFocused" ResourceKey="FilterBoxElevationBorderBrush" />
+              <Thickness x:Key="TextControlBorderThemeThicknessFocused">1</Thickness>
+            </ResourceDictionary>
           </ResourceDictionary.ThemeDictionaries>
         </ResourceDictionary>
       </TextBox.Resources>

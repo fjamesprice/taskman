@@ -1271,6 +1271,9 @@ impl Shell {
             return;
         }
         let _ = find::<UIElement>(&self.root, "HcCaptionFill").and_then(|e| e.SetVisibility(Visibility::Collapsed));
+        if let Ok(b) = find::<TextBox>(&self.root, "FilterControl_AutoSuggestBox") {
+            let _ = b.ClearValue(&tm_xaml::Windows::UI::Xaml::Controls::Control::BorderBrushProperty().unwrap());
+        }
         if let Some(g) = &self.gap_brush {
             let v = if self.mode == Mode::Light { 0xF3 } else { 0x20 };
             let _ = g.SetColor(windows::UI::Color { A: 255, R: v, G: v, B: v });
@@ -1395,11 +1398,23 @@ impl Shell {
         // The system's aliased contrast glyphs (Shell.xaml Caption*Hc) replace the font glyphs.
         self.caption.maximized = None;
         self.show_hc_glyphs(true);
-        // Title in the caption text color: measured at 83 % opacity when inactive; active is
-        // assumed to use the normal title's 0xE4.
+        // The filter box's outline (observed): the elevation gradient (#202020 along the
+        // bottom) while the window is active, plain ButtonText all round while inactive.
+        if let Ok(b) = find::<TextBox>(&self.root, "FilterControl_AutoSuggestBox") {
+            let prop = tm_xaml::Windows::UI::Xaml::Controls::Control::BorderBrushProperty().unwrap();
+            if active {
+                let _ = b.ClearValue(&prop);
+            } else if let Some(br) = brush(sys(18)) {
+                let _ = b.SetBorderBrush(&br);
+            }
+        }
+        // Title (observed in High Contrast Black with a gold caption): opaque #202020 when
+        // active, the scheme's Window (= ButtonFace) color, and opaque white when inactive, its
+        // WindowText (the XBF's WindowInactive state sets ApplicationSecondaryForegroundThemeBrush);
+        // neither is the caption text color.
         if let Ok(t) = find::<tm_xaml::Windows::UI::Xaml::Controls::TextBlock>(&self.root, "FilterControl_AppTitleTextBlock") {
-            let tc = sys(if active { 9 } else { 19 });
-            let tb = SolidColorBrush::CreateInstanceWithColor(windows::UI::Color { A: if active { 0xE4 } else { 0xD4 }, R: tc[0], G: tc[1], B: tc[2] }).ok();
+            let tc = sys(if active { 5 } else { 8 });
+            let tb = SolidColorBrush::CreateInstanceWithColor(windows::UI::Color { A: 0xFF, R: tc[0], G: tc[1], B: tc[2] }).ok();
             if let Some(b) = tb {
                 let _ = t.SetForeground(&b);
             }
