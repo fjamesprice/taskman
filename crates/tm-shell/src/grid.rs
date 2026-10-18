@@ -527,7 +527,23 @@ impl Grid {
         }
         let needle = self.filter.trim().to_lowercase();
         let ctx = HeatCtx::new(&data);
-        let paths: HashMap<u32, &str> = data.snap.processes.iter().map(|p| (p.pid, p.info.image_path.as_str())).collect();
+        // observed: an immersive process shows its package's logo, a desktop process its Start
+        // menu shortcut's icon or else its file's (`WdcApplicationsMonitor::ResolveImageIcon`
+        // 0x1400273b4, `_HandleIconRequest` 0x14002320c); per process, (own key, logo key)
+        let paths: HashMap<u32, (String, Option<String>)> = data
+            .snap
+            .processes
+            .iter()
+            .map(|p| {
+                let logo = (!p.info.aumid.is_empty()).then(|| format!("{}{}", crate::gfx::LOGO, p.info.aumid));
+                let key = match &logo {
+                    Some(l) if p.info.ui_context == Some(1) => l.clone(),
+                    _ if p.info.image_path.is_empty() => String::new(),
+                    _ => format!("{}{}", crate::gfx::APP, p.info.image_path),
+                };
+                (p.pid, (key, logo))
+            })
+            .collect();
         let sort_i = self.sorted_col();
         let sort_cell = self.defs[sort_i].cell;
         let asc = cols::is_ascending(&self.cols[sort_i]);
@@ -698,7 +714,7 @@ impl Grid {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn vrow(&self, r: &Row, key: String, depth: u8, expandable: bool, expanded: bool, ctx: &HeatCtx, paths: &HashMap<u32, &str>) -> VRow {
+    fn vrow(&self, r: &Row, key: String, depth: u8, expandable: bool, expanded: bool, ctx: &HeatCtx, paths: &HashMap<u32, (String, Option<String>)>) -> VRow {
         let heat: Vec<f64> = self
             .defs
             .iter()
@@ -725,10 +741,15 @@ impl Grid {
             })
             .collect();
         let icon_pid = match r.kind {
-            RowKind::Group => r.members.first().copied(),
+            RowKind::Group => r.icon_pid.or(r.members.first().copied()),
             _ => r.pid,
         };
-        let icon = icon_pid.and_then(|p| paths.get(&p).map(|s| s.to_string()));
+        // a package group is immersive: its root's package logo whatever the root's own icon
+        // (Terminal's root may be a console host)
+        let icon = icon_pid.and_then(|p| paths.get(&p)).map(|(key, logo)| match logo {
+            Some(l) if r.package_group => l.clone(),
+            _ => key.clone(),
+        });
         let efficiency = r.cells.get("Status").is_some_and(|c| c.text == tm_res::mui(36016));
         VRow { key, kind: VKind::Item, row_kind: r.kind, depth, expandable, expanded, cells, heat, icon, efficiency, pid: r.pid, hwnd: r.hwnd, members: r.members.clone() }
     }

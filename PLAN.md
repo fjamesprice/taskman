@@ -260,7 +260,7 @@ Still differs (carried to the phases named; the follow-up below works through th
 - Keyboard cell navigation: fixed in the follow-up (item 2).
 - Ties in the sort: worked out in the follow-up (item 3); the starting order can't be reproduced.
 - Header drag feedback: fixed in the follow-up (item 4).
-- Packaged-app icons: the original shows the package logo (Terminal); the clone shows the exe's icon.
+- Packaged-app icons: fixed in the follow-up (item 5).
 - Group automation ids use the first member's PID instead of the original's aggregator number (0xFFFFFFFF000000nn, creation order in the data layer).
 - Contrast theme: the active title text is #202020 in the original against the clone's CaptionText at 0xE4; the hovered close box differs by a few pixels at the window edge.
 - Settings page: expander chevron size, the column of the combo boxes in some rows by 1 px; the page is phase 7.
@@ -286,6 +286,12 @@ Follow-up (2026-10-17, second elevated session), working through the list above.
    - A press on a header item gives it the header focus, shown by the fill alone; the arrow keys move a boxed focus on from there (Right after a press on Status boxes CPU), and after a drop the focus stays on the moved column. The clone kept the focus on the sorted column, and lost the list's focus to the XAML island when the pointer capture ended.
    - Result: all 15 frames of the rightward drag and all 14 of the leftward one agree on row 106 except for the original's leftover border on Name (Known bugs, which also leaves the Name label 1 px in); the other labels are identical apart from live totals. The white border on the ghost in the earlier captures was the same leftover: it shows only on an item that had the focus before.
    - Not checked: light and contrast themes. The light fill is the hover's #F5F5F5 as a layer (inferred); in a contrast theme the fills stay opaque and the separators are drawn over them.
+
+5. Process icons (decompiled `WdcApplicationsMonitor::ResolveImageIcon` 0x1400273b4, `_HandleIconRequest` 0x14002320c, `RuntimeIconFactory::GetShortcutIcon` 0x14001c990, `LoadImageFileAsIcon` 0x140076128, `TmGetLocalizedLogoPath` 0x140027798, `MrtProcessMRTFilePath` 0x140026158, `ScaleWICBitmapSource` 0x140076974). The original has two sources, and the clone now uses both:
+   - Rows with the immersive flag 0x100000 (immersive processes such as CalculatorApp, and package groups: Terminal, Calculator, Firefox, Narrator) show the package logo: `System.Tile.SmallLogoPath` from the Start menu cache's property store, resolved by the MRT resource manager of the package (a clone of the default context with the thread's UI language and contrast "standard", so contrast themes get the standard logo too), loaded with WIC as straight-alpha BGRA and fitted into 16 px (`floor(scale x 16 + 0.5)`) with the Fant scaler. For Terminal that is `Images\Square44x44Logo.scale-100.png`, the file that best matched the original's pixels among the package's logo files before the code was read.
+   - Other rows show the icon of the best Start menu shortcut for the image path (`IAppResolver_8::GetBestShortcutAndAppIDForAppPath`, slot 0x48) from the system small image list, else the file's own icon. WindowsTerminal.exe gets the package logo this way (its shortcut is the Terminal app entry), its OpenConsole.exe children keep the console icon although they carry the same AUMID.
+   - A group row shows its root's icon (the clone took the first member's, which made Terminal a console host), and the original leaves out the pixels that an icon's AND mask marks transparent (Discord's edge pixels at 51/255 alpha), which WIC's `CreateBitmapFromHICON` keeps.
+   - Checked on the Apps list (17 rows, expanded Terminal and Calculator included) and 24 background rows: every icon within 1 level of the original's. The Details page still shows file icons, which is what its separate monitor uses (not compared this session).
 
 Measurements (`tm-parity perf-clone --rate normal --seconds 60`; same method as the phase 2 table; Task Manager column is the phase 1 baseline). This session ran elevated, so the clone was measured both ways: `parity-out\clone-perf-8` unelevated (comparable with the earlier columns, launched through Explorer at medium integrity) and `clone-perf-7` elevated (the clone then opens every process, so more handles and CPU).
 

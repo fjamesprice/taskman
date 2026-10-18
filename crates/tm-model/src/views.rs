@@ -52,6 +52,14 @@ pub struct Row {
     /// Member PIDs when this is a group row.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub members: Vec<u32>,
+    /// The process whose icon a group row shows: the group's root (observed: Terminal shows
+    /// WindowsTerminal.exe's, not its console hosts').
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub icon_pid: Option<u32>,
+    /// A group of one package's processes (the original's group rows of package groups carry
+    /// the immersive item flag 0x100000: Terminal, Calculator, Firefox, Narrator).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub package_group: bool,
     pub cells: BTreeMap<&'static str, Cell>,
 }
 
@@ -261,7 +269,7 @@ fn push_node(c: &Ctx, node: &Node, out: &mut Vec<Row>) {
     }
     let members_idx: Vec<usize> = if node.members.is_empty() { vec![node.proc_index] } else { node.members.clone() };
     let members: Vec<&Process> = members_idx.iter().map(|&i| &snap.processes[i]).collect();
-    let mut row = Row { depth: 0, kind: RowKind::Group, pid: None, members: members.iter().map(|p| p.pid).collect(), ..Default::default() };
+    let mut row = Row { depth: 0, kind: RowKind::Group, pid: None, members: members.iter().map(|p| p.pid).collect(), icon_pid: Some(root.pid), package_group, ..Default::default() };
     // WebView2 roots are named by role ("WebView2 Manager"); an Edge browser root keeps its
     // description ("Microsoft Edge") (first elevated run).
     let base = edge_role(root)

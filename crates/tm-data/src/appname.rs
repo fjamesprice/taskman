@@ -71,20 +71,60 @@ fn resolve(value: &str, full_name: &str, package_name: &str) -> Option<String> {
     }
 }
 
-/// The name Task Manager gives an immersive app, from the Start menu's app cache: the
-/// original's `ImmersiveIdentityResolver::GetPropertyStore` 0x1400d4190 creates
+/// The Start menu app cache's property store for an AUMID: the original's
+/// `ImmersiveIdentityResolver::GetPropertyStore` 0x1400d4190 creates
 /// `CLSID_StartMenuCacheAndAppResolver` ({660b90c8-73a9-4b58-8cae-355b7f55341b}) as
-/// `IStartMenuAppItems` ({02c5ccf3-805f-4654-a7b7-340a74335365}), asks it for the AUMID's
+/// `IStartMenuAppItems` ({02c5ccf3-805f-4654-a7b7-340a74335365}) and asks it for the AUMID's
 /// property store (`TmGetImmersivePropertyStoreForAppUserModelID` 0x14009d828: vtable slot 4,
-/// flags 0) and reads `PKEY_Tile_LongDisplayName`, then `PKEY_ItemNameDisplay`
+/// flags 0). Needs COM on the calling thread.
+fn start_menu_store(aumid: &str) -> Option<windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore> {
+    use windows::core::{Interface, GUID, HRESULT};
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_HANDLER, CLSCTX_INPROC_SERVER};
+    use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
+    const CLSID: GUID = GUID::from_u128(0x660b90c8_73a9_4b58_8cae_355b7f55341b);
+    const IID_APP_ITEMS: GUID = GUID::from_u128(0x02c5ccf3_805f_4654_a7b7_340a74335365);
+    type GetItem = unsafe extern "system" fn(*mut core::ffi::c_void, u32, PCWSTR, *const GUID, *mut *mut core::ffi::c_void) -> HRESULT;
+    unsafe {
+        let unk: windows::core::IUnknown = CoCreateInstance(&CLSID, None, CLSCTX_INPROC_SERVER | CLSCTX_INPROC_HANDLER).ok()?;
+        let mut items = std::ptr::null_mut();
+        unk.query(&IID_APP_ITEMS, &mut items).ok().ok()?;
+        let items = windows::core::IUnknown::from_raw(items);
+        let vtbl = *(items.as_raw() as *const *const usize);
+        let get: GetItem = std::mem::transmute(*vtbl.add(4));
+        let w = wide(aumid);
+        let mut store = std::ptr::null_mut();
+        get(items.as_raw(), 0, PCWSTR(w.as_ptr()), &IPropertyStore::IID, &mut store).ok().ok()?;
+        Some(IPropertyStore::from_raw(store))
+    }
+}
+
+/// A string property of a store (`IPropertyStore_GetString`), None when missing or empty.
+fn store_string(store: &windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore, key: &windows::Win32::Foundation::PROPERTYKEY) -> Option<String> {
+    unsafe {
+        let v = store.GetValue(key).ok()?;
+        let s = windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc(&v).ok()?;
+        let r = s.to_string().ok();
+        windows::Win32::System::Com::CoTaskMemFree(Some(s.0 as *const _));
+        r.filter(|t| !t.is_empty())
+    }
+}
+
+/// A property key by its canonical name ("System.Tile.SmallLogoPath").
+fn property_key(name: &str) -> Option<windows::Win32::Foundation::PROPERTYKEY> {
+    let w = wide(name);
+    let mut key = windows::Win32::Foundation::PROPERTYKEY::default();
+    unsafe { windows::Win32::UI::Shell::PropertiesSystem::PSGetPropertyKeyFromName(PCWSTR(w.as_ptr()), &mut key).ok()? };
+    Some(key)
+}
+
+/// The name Task Manager gives an immersive app, from the Start menu's app cache
+/// (`start_menu_store`): `PKEY_Tile_LongDisplayName`, then `PKEY_ItemNameDisplay`
 /// (`GetFriendlyNameFromImmersivePropertyStore` 0x140025590). Unlike `shell:AppsFolder` the
 /// cache also knows apps hidden from the app list (NarratorQuickStart is "Narrator" there).
 /// Needs COM on the calling thread.
 pub fn start_menu_app_name(aumid: &str) -> Option<String> {
-    use windows::core::{Interface, GUID, HRESULT};
-    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_HANDLER, CLSCTX_INPROC_SERVER};
+    use windows::core::GUID;
     use windows::Win32::Foundation::PROPERTYKEY;
-    use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
     if aumid.is_empty() {
         return None;
     }
@@ -92,35 +132,107 @@ pub fn start_menu_app_name(aumid: &str) -> Option<String> {
     if let Some(v) = CACHE.lock().unwrap().get_or_insert_with(HashMap::new).get(&key) {
         return if v.is_empty() { None } else { Some(v.clone()) };
     }
-    const CLSID: GUID = GUID::from_u128(0x660b90c8_73a9_4b58_8cae_355b7f55341b);
-    const IID_APP_ITEMS: GUID = GUID::from_u128(0x02c5ccf3_805f_4654_a7b7_340a74335365);
     const LONG_DISPLAY_NAME: PROPERTYKEY = PROPERTYKEY { fmtid: GUID::from_u128(0x86d40b4d_9069_443c_819a_2a54090dccec), pid: 11 };
     const ITEM_NAME_DISPLAY: PROPERTYKEY = PROPERTYKEY { fmtid: GUID::from_u128(0xb725f130_47ef_101a_a5f1_02608c9eebac), pid: 10 };
-    type GetItem = unsafe extern "system" fn(*mut core::ffi::c_void, u32, PCWSTR, *const GUID, *mut *mut core::ffi::c_void) -> HRESULT;
-    let name = unsafe {
-        (|| -> Option<String> {
-            let unk: windows::core::IUnknown = CoCreateInstance(&CLSID, None, CLSCTX_INPROC_SERVER | CLSCTX_INPROC_HANDLER).ok()?;
-            let mut items = std::ptr::null_mut();
-            unk.query(&IID_APP_ITEMS, &mut items).ok().ok()?;
-            let items = windows::core::IUnknown::from_raw(items);
-            let vtbl = *(items.as_raw() as *const *const usize);
-            let get: GetItem = std::mem::transmute(*vtbl.add(4));
-            let w = wide(aumid);
-            let mut store = std::ptr::null_mut();
-            get(items.as_raw(), 0, PCWSTR(w.as_ptr()), &IPropertyStore::IID, &mut store).ok().ok()?;
-            let store = IPropertyStore::from_raw(store);
-            let read = |k: &PROPERTYKEY| -> Option<String> {
-                let v = store.GetValue(k).ok()?;
-                let s = windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc(&v).ok()?;
-                let r = s.to_string().ok();
-                windows::Win32::System::Com::CoTaskMemFree(Some(s.0 as *const _));
-                r.filter(|t| !t.is_empty())
-            };
-            read(&LONG_DISPLAY_NAME).or_else(|| read(&ITEM_NAME_DISPLAY))
-        })()
-    };
+    let name = start_menu_store(aumid).and_then(|store| store_string(&store, &LONG_DISPLAY_NAME).or_else(|| store_string(&store, &ITEM_NAME_DISPLAY)));
     CACHE.lock().unwrap().get_or_insert_with(HashMap::new).insert(key, name.clone().unwrap_or_default());
     name
+}
+
+/// The image file Task Manager shows as an immersive app's icon (`TmGetLocalizedLogoPath`
+/// 0x140027798): `PKEY_Tile_SmallLogoPath` from the Start menu cache's store. A "file://"
+/// value is the file itself; anything else, less an "ms-appx:///" prefix
+/// (`FindNonMRTSubstring`), is a file resource of the package, resolved by the MRT resource
+/// manager (`InitializeMRTResourceManager`: the package full name, else the install path's
+/// resources.pri; `MrtProcessMRTFilePath`: the main map's file path for a clone of the
+/// default context with the thread's UI language and contrast "standard" whatever the theme,
+/// at the default context's scale), else joined to the install path. Needs COM on the
+/// calling thread.
+pub fn start_menu_logo_path(aumid: &str) -> Option<String> {
+    use windows::core::{Interface, GUID, HRESULT, PWSTR};
+    use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_HANDLER, CLSCTX_INPROC_SERVER};
+    type Obj = *mut core::ffi::c_void;
+    type InitStr = unsafe extern "system" fn(Obj, PCWSTR) -> HRESULT;
+    type GetObj = unsafe extern "system" fn(Obj, *const GUID, *mut Obj) -> HRESULT;
+    type CloneCtx = unsafe extern "system" fn(Obj, *mut Obj) -> HRESULT;
+    type SetInt = unsafe extern "system" fn(Obj, i32) -> HRESULT;
+    type GetPath = unsafe extern "system" fn(Obj, Obj, PCWSTR, *mut PWSTR) -> HRESULT;
+    // CLSID_MrtResourceManager and the IMrtResourceManager, IResourceMap and IResourceContext
+    // IIDs Task Manager uses; the vtable offsets are those of its calls
+    const CLSID_MRT: GUID = GUID::from_u128(0xdbce7e40_7345_439d_b12c_114a11819a09);
+    const IID_MANAGER: GUID = GUID::from_u128(0x130a2f65_2be7_4309_9a58_a9052ff2b61c);
+    const IID_MAP: GUID = GUID::from_u128(0x6e21e72b_b9b0_42ae_a686_983cf784edcd);
+    const IID_CONTEXT: GUID = GUID::from_u128(0xe3c22b30_8502_4b2f_9133_559674587e51);
+    if aumid.is_empty() {
+        return None;
+    }
+    let key = format!("logo:{aumid}");
+    if let Some(v) = CACHE.lock().unwrap().get_or_insert_with(HashMap::new).get(&key) {
+        return if v.is_empty() { None } else { Some(v.clone()) };
+    }
+    let path = (|| -> Option<String> {
+        let store = start_menu_store(aumid)?;
+        let logo = store_string(&store, &property_key("System.Tile.SmallLogoPath")?)?;
+        if logo.len() > 7 && logo[..7].eq_ignore_ascii_case("file://") {
+            return Some(logo[7..].to_string());
+        }
+        let name = if logo.len() >= 11 && logo[..11].eq_ignore_ascii_case("ms-appx:///") { &logo[11..] } else { &logo[..] };
+        let full_name = property_key("System.AppUserModel.PackageFullName").and_then(|k| store_string(&store, &k));
+        let install = property_key("System.AppUserModel.PackageInstallPath").and_then(|k| store_string(&store, &k));
+        let vt = |o: Obj, off: usize| unsafe { *(*(o as *const *const usize)).add(off / 8) };
+        let resolved = unsafe {
+            (|| -> Option<String> {
+                let unk: windows::core::IUnknown = CoCreateInstance(&CLSID_MRT, None, CLSCTX_INPROC_SERVER | CLSCTX_INPROC_HANDLER).ok()?;
+                let mut m = std::ptr::null_mut();
+                unk.query(&IID_MANAGER, &mut m).ok().ok()?;
+                let mgr = windows::core::IUnknown::from_raw(m);
+                let mo = mgr.as_raw();
+                match (&full_name, &install) {
+                    (Some(f), _) => std::mem::transmute::<usize, InitStr>(vt(mo, 0x28))(mo, PCWSTR(wide(f).as_ptr())).ok().ok()?,
+                    (None, Some(dir)) => {
+                        let pri = format!("{}\\resources.pri", dir.trim_end_matches('\\'));
+                        std::mem::transmute::<usize, InitStr>(vt(mo, 0x30))(mo, PCWSTR(wide(&pri).as_ptr())).ok().ok()?
+                    }
+                    _ => return None,
+                }
+                let mut c = std::ptr::null_mut();
+                std::mem::transmute::<usize, GetObj>(vt(mo, 0x48))(mo, &IID_CONTEXT, &mut c).ok().ok()?;
+                let default = windows::core::IUnknown::from_raw(c);
+                let mut mp = std::ptr::null_mut();
+                std::mem::transmute::<usize, GetObj>(vt(mo, 0x38))(mo, &IID_MAP, &mut mp).ok().ok()?;
+                let map = windows::core::IUnknown::from_raw(mp);
+                let mut c2 = std::ptr::null_mut();
+                std::mem::transmute::<usize, CloneCtx>(vt(default.as_raw(), 0xb0))(default.as_raw(), &mut c2).ok().ok()?;
+                let ctx = windows::core::IUnknown::from_raw(c2);
+                if let Some(lang) = ui_language() {
+                    std::mem::transmute::<usize, InitStr>(vt(ctx.as_raw(), 0x58))(ctx.as_raw(), PCWSTR(wide(&lang).as_ptr())).ok().ok()?;
+                }
+                // TILE_THEME_SELECTOR 0 -> contrast 0
+                std::mem::transmute::<usize, SetInt>(vt(ctx.as_raw(), 0x80))(ctx.as_raw(), 0).ok().ok()?;
+                let mut out = PWSTR::null();
+                std::mem::transmute::<usize, GetPath>(vt(map.as_raw(), 0x40))(map.as_raw(), ctx.as_raw(), PCWSTR(wide(name).as_ptr()), &mut out).ok().ok()?;
+                let r = out.to_string().ok();
+                CoTaskMemFree(Some(out.0 as *const _));
+                r.map(|p| p.trim_end_matches('\\').to_string())
+            })()
+        };
+        resolved.or_else(|| install.map(|dir| format!("{}\\{}", dir.trim_end_matches('\\'), name)))
+    })();
+    CACHE.lock().unwrap().get_or_insert_with(HashMap::new).insert(key, path.clone().unwrap_or_default());
+    path
+}
+
+/// The thread's first preferred UI language (`MrtGetThreadPreferredUILanguageName`).
+fn ui_language() -> Option<String> {
+    use windows::Win32::Globalization::{GetThreadPreferredUILanguages, MUI_LANGUAGE_NAME};
+    let (mut n, mut len) = (0u32, 0u32);
+    unsafe {
+        GetThreadPreferredUILanguages(MUI_LANGUAGE_NAME, &mut n, None, &mut len).ok()?;
+        let mut buf = vec![0u16; len as usize];
+        GetThreadPreferredUILanguages(MUI_LANGUAGE_NAME, &mut n, Some(windows::core::PWSTR(buf.as_mut_ptr())), &mut len).ok()?;
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        (end > 0).then(|| String::from_utf16_lossy(&buf[..end]))
+    }
 }
 
 /// Display name of `shell:AppsFolder\<AUMID>` (what the state repository shows for the
@@ -278,7 +390,7 @@ mod tests {
             let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
         }
         for a in std::env::var("AUMIDS").unwrap_or_default().split(';').filter(|a| !a.is_empty()) {
-            println!("{a}: start menu {:?}, AppsFolder {:?}", super::start_menu_app_name(a), super::shell_app_name(a));
+            println!("{a}: start menu {:?}, AppsFolder {:?}, logo {:?}", super::start_menu_app_name(a), super::shell_app_name(a), super::start_menu_logo_path(a));
         }
     }
 }
