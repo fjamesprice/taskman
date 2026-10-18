@@ -308,18 +308,20 @@ Follow-up (2026-10-17, second elevated session), working through the list above.
 
    Also found while comparing icons: the suspended status glyph. `AtmViewItem::SetStatusColumnTextAndIcon` 0x140019fb4 shows a glyph in the Status cell for efficiency mode (F1E8, #6CCB5F dark, #0F7B0F light, strings 36016 and 39012/39013) and, when the status is Suspended and the item is immersive or a broker (flags 0x300000), a pause glyph (F2D9, #FCE100 dark, #9D5D00 light, named 36005 "Suspended" with help 39010 for a group, 39011 for a process). The clone drew only the leaf; it now draws both, and the automation pane matches ("Suspended", the group's help text on Calculator (2)). Both glyphs were also too small: the original's ink is 16 x 14 (leaf) and 15 x 15 (pause), i.e. a 16 px glyph, where the clone used 14 px and sat 1 px left; with 16 px and the position fixed, the leaf differs in 21 pixels and the pause in 55 (ClearType sub-pixel phase), down from whole-glyph misses.
 
-Measurements (`tm-parity perf-clone --rate normal --seconds 60`; same method as the phase 2 table; Task Manager column is the phase 1 baseline). This session ran elevated, so the clone was measured both ways: `parity-out\clone-perf-8` unelevated (comparable with the earlier columns, launched through Explorer at medium integrity) and `clone-perf-7` elevated (the clone then opens every process, so more handles and CPU).
+Measurements (`tm-parity perf-clone --rate normal --seconds 60`; same method as the phase 2 table; Task Manager column is the phase 1 baseline). This session ran elevated, so the clone was measured both ways: `parity-out\clone-perf-8` unelevated (comparable with the earlier columns, launched through Explorer at medium integrity) and `clone-perf-7` elevated (the clone then opens every process, so more handles and CPU). The follow-up's runs (2026-10-18, item 9) are `clone-perf-10` unelevated, launched the same way (`clone-perf-10.level.txt` records Medium Mandatory Level), and `clone-perf-9` elevated, both with the real Task Manager closed.
 
-| Metric | Task Manager | Clone, phase 3 close (unelevated) | Clone, phase 3 close (elevated) | Clone, phase 3 mid | Clone, phase 2 close |
-|---|---|---|---|---|---|
-| Window visible after launch | 431-722 ms | 349-400 ms | 401-444 ms | 348-379 ms | 351-392 ms |
-| First painted frame / populated grid | 682-972 ms (grid) | 446-506 / 448-509 ms | 507-547 / 510-550 ms | 427-461 / 429-463 ms | 430-484 / 432-486 ms |
-| CPU per refresh | 57.2 / 80.3 / 103.8 ms | 19.4 ms, 72.6 Mcycles | 23.9 ms, 79.4 Mcycles | 19.9 ms, 72.3 Mcycles | 18.6 / 19.9 ms, 65.0 / 64.3 Mcycles |
-| Private working set | 93-96 MB | 47.3 MB average, 49.4 MB peak | 48.2 MB, 50.4 MB peak | 47.7 MB, 49.5 MB peak | 47.0-47.2 MB, 48.8-49.1 MB peak |
-| Handles | 1,268-1,277 | 1,057 average | 1,240 average | 1,081 | 1,076-1,084 |
-| Threads | 47 | 44 average | 43 average | 44 | 43-45 |
+| Metric | Task Manager | Clone, follow-up (unelevated) | Clone, follow-up (elevated) | Clone, phase 3 close (unelevated) | Clone, phase 3 close (elevated) | Clone, phase 3 mid | Clone, phase 2 close |
+|---|---|---|---|---|---|---|---|
+| Window visible after launch | 431-722 ms | 344-370 ms | 343-356 ms | 349-400 ms | 401-444 ms | 348-379 ms | 351-392 ms |
+| First painted frame / populated grid | 682-972 ms (grid) | 431-457 / 433-460 ms | 425-445 / 428-447 ms | 446-506 / 448-509 ms | 507-547 / 510-550 ms | 427-461 / 429-463 ms | 430-484 / 432-486 ms |
+| CPU per refresh | 57.2 / 80.3 / 103.8 ms | 19.9 ms, 74.5 Mcycles | 19.1 ms, 73.6 Mcycles | 19.4 ms, 72.6 Mcycles | 23.9 ms, 79.4 Mcycles | 19.9 ms, 72.3 Mcycles | 18.6 / 19.9 ms, 65.0 / 64.3 Mcycles |
+| Private working set | 93-96 MB | 48.6 MB average, 50.6 MB peak | 48.7 MB, 50.8 MB peak | 47.3 MB average, 49.4 MB peak | 48.2 MB, 50.4 MB peak | 47.7 MB, 49.5 MB peak | 47.0-47.2 MB, 48.8-49.1 MB peak |
+| Handles | 1,268-1,277 | 1,098 average | 1,271 average | 1,057 average | 1,240 average | 1,081 | 1,076-1,084 |
+| Threads | 47 | 45 average | 45 average | 44 average | 43 average | 44 | 43-45 |
 
-The clone still beats the baseline on every number. First frame is 20-45 ms later than in mid-phase 3, most likely from the larger XAML at start-up (Styles.xaml now carries the Settings and Expander styles, Shell.xaml the Minimal-mode button); cycles per refresh are unchanged. The elevated run's slowest window (444 ms) is above the original's fastest (431 ms); the original was itself measured elevated, so the elevated comparison is the closer one for that number and is the one to watch.
+Follow-up: the clone beats the baseline on start-up, CPU and memory in both runs, and the elevated window now appears at 343-356 ms, below the original's fastest 431 ms (it was 401-444 ms at the phase 3 close). Handles rose by about 30 in both runs (1,057 -> 1,098 unelevated, 1,240 -> 1,271 elevated): counted by object type, the Start menu shortcut and logo lookups of item 5 hold 26 more registry keys, 6 more events, 2 timers and a thread-pool object (the shell's association and property caches; the original makes the same lookups). The elevated count is now within the original's 1,268-1,277 rather than below it; handles are not one of the four performance goals (CPU, memory, start-up, stalls), so this is recorded, not fixed. Cycles per refresh are 1-2 Mcycles above the phase 3 close, within run-to-run noise.
+
+Phase 3 close: the clone still beat the baseline on every number. First frame is 20-45 ms later than in mid-phase 3, most likely from the larger XAML at start-up (Styles.xaml now carries the Settings and Expander styles, Shell.xaml the Minimal-mode button); cycles per refresh are unchanged. The elevated run's slowest window (444 ms) is above the original's fastest (431 ms); the original was itself measured elevated, so the elevated comparison is the closer one for that number and is the one to watch.
 
 ### Phase 4: Performance page (5-7 weeks)
 
