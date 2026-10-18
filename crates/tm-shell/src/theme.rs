@@ -111,6 +111,7 @@ pub struct Palette {
     pub text: Rgba,
     pub text_secondary: Rgba,
     pub divider: Rgba,
+    /// The header's hover, focus and drag-ghost fill: a layer over the separators.
     pub header_hover: Rgba,
     pub row_hover: Rgba,
     pub row_selected: Rgba,
@@ -169,7 +170,8 @@ impl Palette {
                     // observed: #2D2D2D over the list, (49,50,53) over a heat cell: #3D3D3D at
                     // 142/255
                     divider: Rgba(61.0 / 255.0, 61.0 / 255.0, 61.0 / 255.0, 142.0 / 255.0),
-                    header_hover: Rgba::hex(0x272727),
+                    // observed: #191919 -> #272727 and a separator's #2D2D2D -> #3A3A3A under it
+                    header_hover: Rgba(1.0, 1.0, 1.0, 15.0 / 255.0),
                     // observed: each layer (group hover, row hover, selection) is white at
                     // 15/255 (#191919 -> #272727 -> #343434)
                     row_hover: Rgba(1.0, 1.0, 1.0, 15.0 / 255.0),
@@ -202,7 +204,8 @@ impl Palette {
                     text: Rgba::hex(0x1B1B1B),
                     text_secondary: Rgba::hex(0x616161),
                     divider: Rgba::hex(0xE9E9E9),
-                    header_hover: Rgba::hex(0xF5F5F5),
+                    // observed #F5F5F5 on white, a layer as in dark (inferred)
+                    header_hover: Rgba(0.0, 0.0, 0.0, 10.0 / 255.0),
                     // observed: hover and selection both #F6F6F6 on white (black at 9/255),
                     // under the heat tint like dark's layers
                     row_hover: Rgba(0.0, 0.0, 0.0, 9.0 / 255.0),

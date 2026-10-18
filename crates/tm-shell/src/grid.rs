@@ -45,8 +45,14 @@ const PAD: f32 = 6.0;
 const FONT: f32 = 12.0;
 /// Pixels either side of a column edge that start a resize.
 const RESIZE_SLOP: f32 = 4.0;
-/// Pixels of horizontal movement before a header press becomes a column drag.
-const DRAG_SLOP: f32 = 5.0;
+/// A header press becomes a column drag once the pointer is more than this far from the press
+/// (observed: 5 px starts it, SM_CXDRAG).
+const DRAG_SLOP: f32 = 4.0;
+/// Header items slide to their new places over this long while a column is dragged, easing in
+/// and out quadratically (measured on the original, 23 samples of a 176 px slide: 14 % of the
+/// way at 91 ms, 48 % at 162 ms, 85 % at 245 ms, there at about 350 ms; of the curves tried
+/// this one fits best, at 335 ms).
+const SLIDE_S: f32 = 0.335;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum VKind {
@@ -90,7 +96,9 @@ pub struct Selection {
 enum Drag {
     /// Left button down on a header item; becomes a column move after DRAG_SLOP.
     Press { col: usize, x: f32 },
-    Move { col: usize, x: f32, grab: f32 },
+    /// Moving a column: the pointer is at `x`; the item's ghost is `x - start` from its slot
+    /// (`start` is where the pointer was when the drag began).
+    Move { col: usize, x: f32, start: f32 },
     Resize { col: usize, x: f32, width: f32 },
 }
 
@@ -133,6 +141,9 @@ pub struct Grid {
     /// Keyboard focus on a header item (visible index). The original starts with focus on the
     /// sorted column's header and draws it boxed (observed at start-up in two launches).
     hdr_focus: Option<usize>,
+    /// The header focus came from a press: the item shows the focus fill without the border
+    /// until a key moves the focus (observed).
+    hdr_mouse: bool,
     /// Up on the first item under a group header: the original moves its focus to the
     /// (unmarked) group header first and to the column header only on the next Up.
     up_at_group: bool,
@@ -171,6 +182,9 @@ pub struct Grid {
     /// by Name, equal names stay in their CPU order.
     order_rank: HashMap<String, u64>,
     next_rank: u64,
+    /// While a column is dragged: the other header items' slide to their places in the order
+    /// the drop would give (catalog column -> left edge from, to, since).
+    slides: HashMap<usize, (f32, f32, std::time::Instant)>,
     text: Vec<u16>,
     dirty: bool,
 }
@@ -219,6 +233,7 @@ impl Grid {
             hover: None,
             hdr_hover: None,
             hdr_focus: None,
+            hdr_mouse: false,
             up_at_group: false,
             cell: None,
             focused: false,
@@ -239,6 +254,7 @@ impl Grid {
             visible: false,
             order_rank: HashMap::new(),
             next_rank: 0,
+            slides: HashMap::new(),
             text: Vec::with_capacity(128),
             dirty: true,
         };
@@ -294,7 +310,7 @@ impl Grid {
     /// The header grows by the focus box's border when it is on a two-line column.
     fn set_header_height(&mut self) {
         self.sync_header_focus();
-        let boxed_heat = self.focused && self.hdr_focus.and_then(|v| self.vis.get(v)).is_some_and(|&i| self.defs[i].heat());
+        let boxed_heat = self.focused && !self.hdr_mouse && self.hdr_focus.and_then(|v| self.vis.get(v)).is_some_and(|&i| self.defs[i].heat());
         let h = HEADER_H + if boxed_heat { 2.0 } else { 0.0 };
         if h != self.header_h {
             self.header_h = h;
@@ -396,7 +412,70 @@ impl Grid {
     }
 
     pub fn needs_redraw(&self) -> bool {
-        self.dirty
+        self.dirty || self.sliding()
+    }
+
+    /// Header items are still sliding (redraw every frame, and once more after the last step
+    /// so the items end exactly in place).
+    fn sliding(&self) -> bool {
+        self.slides.values().any(|&(_, _, t0)| t0.elapsed().as_secs_f32() < SLIDE_S + 0.05)
+    }
+
+    /// Where the dragged column would go and the ghost's left edge (content x). Observed: the
+    /// column takes the place of the column whose undragged rectangle the pointer is over (CPU
+    /// moves as soon as the pointer enters it, and moves back when the pointer leaves it even
+    /// where CPU no longer is), its own place over its own rectangle, the first place left of
+    /// that (Name stays first), the last past the last column. The ghost never goes left of the
+    /// first place and has no limit on the right.
+    fn drop_order(&self, col: usize, x: f32, start: f32) -> (Vec<usize>, f32) {
+        let xs = self.xs();
+        let n = self.vis.len();
+        let v = self.vis.iter().position(|&i| i == col).unwrap_or(0);
+        let left = (xs[v] + x - start).max(xs[1.min(n)]);
+        let px = x + self.scroll_x;
+        let k = if px >= xs[n] { n - 1 } else { (0..n).rfind(|&k| px >= xs[k]).unwrap_or(0) };
+        let mut order: Vec<usize> = self.vis.iter().copied().filter(|&i| i != col).collect();
+        order.insert(k.clamp(1, order.len()), col);
+        (order, left)
+    }
+
+    /// Left edges of the columns laid out in `order`.
+    fn lefts(&self, order: &[usize]) -> HashMap<usize, f32> {
+        let mut x = 0.0;
+        let mut m = HashMap::new();
+        for &i in order {
+            m.insert(i, x);
+            x += self.cols[i].width as f32;
+        }
+        m
+    }
+
+    /// Starts the header items sliding towards the drop order's places.
+    fn retarget_slides(&mut self, order: &[usize]) {
+        let to = self.lefts(order);
+        let now = std::time::Instant::now();
+        let cur = self.slide_lefts();
+        for (&i, &t) in &to {
+            let from = cur.get(&i).copied().unwrap_or(t);
+            match self.slides.get(&i) {
+                Some(&(_, t_old, _)) if t_old == t => {}
+                _ => {
+                    self.slides.insert(i, (from, t, now));
+                }
+            }
+        }
+    }
+
+    /// The header items' left edges now (sliding or at rest).
+    fn slide_lefts(&self) -> HashMap<usize, f32> {
+        let xs = self.xs();
+        let mut m: HashMap<usize, f32> = self.vis.iter().enumerate().map(|(v, &i)| (i, xs[v])).collect();
+        for (&i, &(from, to, t0)) in &self.slides {
+            let u = (t0.elapsed().as_secs_f32() / SLIDE_S).min(1.0);
+            let e = if u < 0.5 { 2.0 * u * u } else { 1.0 - 2.0 * (1.0 - u) * (1.0 - u) };
+            m.insert(i, from + (to - from) * e);
+        }
+        m
     }
 
     pub fn invalidate(&mut self) {
@@ -1192,15 +1271,21 @@ impl Grid {
                 }
                 return o;
             }
+            // observed: the ghost moves with the pointer from where the drag began (a 6 px jump
+            // leaves it in its slot; 5 px then 6 moves it 1 px)
             Some(Drag::Press { col, x: x0 }) if (x - x0).abs() > DRAG_SLOP && col != 0 => {
-                let xs = self.xs();
-                let v = self.vis.iter().position(|&i| i == col).unwrap_or(0);
-                self.drag = Some(Drag::Move { col, x, grab: x0 + self.scroll_x - xs[v] });
+                let start = x;
+                self.drag = Some(Drag::Move { col, x, start });
+                self.slides.clear();
+                let (order, _) = self.drop_order(col, x, start);
+                self.retarget_slides(&order);
                 self.dirty = true;
                 return o;
             }
-            Some(Drag::Move { col, grab, .. }) => {
-                self.drag = Some(Drag::Move { col, x, grab });
+            Some(Drag::Move { col, start, .. }) => {
+                self.drag = Some(Drag::Move { col, x, start });
+                let (order, _) = self.drop_order(col, x, start);
+                self.retarget_slides(&order);
                 self.dirty = true;
                 return o;
             }
@@ -1227,6 +1312,13 @@ impl Grid {
         let Some((v, resizer)) = self.header_hit(x) else { return };
         let col = self.vis[v];
         self.drag = Some(if resizer { Drag::Resize { col, x, width: self.cols[col].width as f32 } } else { Drag::Press { col, x } });
+        if !resizer {
+            // observed: the pressed item takes the header focus, shown as its fill only
+            self.hdr_focus = Some(v);
+            self.hdr_mouse = true;
+            self.set_header_height();
+            self.dirty = true;
+        }
     }
 
     /// Left button released over the header: a click sorts, a drag moves the column.
@@ -1236,22 +1328,16 @@ impl Grid {
             Some(Drag::Press { col, .. }) => {
                 o = self.sort_by(col);
             }
-            Some(Drag::Move { col, x: px, grab }) => {
-                // Insert before the first column whose midpoint is right of the dragged item's
-                // left edge; Name stays first.
-                let left = px + self.scroll_x - grab;
-                let xs = self.xs();
-                let mut target = self.vis.len();
-                for v in 1..self.vis.len() {
-                    if self.vis[v] != col && left < (xs[v] + xs[v + 1]) / 2.0 {
-                        target = v;
-                        break;
-                    }
-                }
-                let mut order: Vec<usize> = self.vis.iter().copied().filter(|&i| i != col).collect();
-                let t = if target > self.vis.iter().position(|&i| i == col).unwrap_or(0) { target - 1 } else { target };
-                order.insert(t.clamp(1, order.len()), col);
+            Some(Drag::Move { col, x: px, start }) => {
+                // The order the header showed while dragging; the rows follow now.
+                let (order, _) = self.drop_order(col, px, start);
+                self.slides.clear();
                 self.apply_visible_order(&order);
+                // observed: the moved column keeps the focus at its new place
+                if self.hdr_focus.is_some() {
+                    self.hdr_focus = self.vis.iter().position(|&i| i == col);
+                    self.set_header_height();
+                }
                 o.columns_changed = true;
                 let _ = x;
             }
@@ -1323,6 +1409,7 @@ impl Grid {
         let mut o = Outcome::default();
         let k = windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY(vk);
         if let Some(v) = self.hdr_focus {
+            self.hdr_mouse = false;
             match k {
                 VK_LEFT => self.hdr_focus = Some(v.saturating_sub(1)),
                 VK_RIGHT => self.hdr_focus = Some((v + 1).min(self.vis.len().saturating_sub(1))),
@@ -1366,6 +1453,7 @@ impl Grid {
                 }
                 if cur.is_none() || cur == first_item {
                     self.hdr_focus = self.sorted_visible().or(Some(0));
+                    self.hdr_mouse = false;
                     self.set_header_height();
                     self.dirty = true;
                     return o;
@@ -1479,6 +1567,7 @@ impl Grid {
         }
         if back {
             self.hdr_focus = self.sorted_visible().or(Some(0));
+            self.hdr_mouse = false;
             self.set_header_height();
             self.dirty = true;
             return None;
@@ -1492,6 +1581,7 @@ impl Grid {
     pub fn enter(&mut self, header: bool) {
         if header {
             self.hdr_focus = self.sorted_visible().or(Some(0));
+            self.hdr_mouse = false;
         } else {
             self.hdr_focus = None;
         }
@@ -1753,36 +1843,76 @@ impl Grid {
             dc.PushAxisAlignedClip(&rect(0.0, 0.0, w, top), D2D1_ANTIALIAS_MODE_ALIASED);
             let sorted = s.sorted_col();
             let mut box_rect = None;
-            let moving = match s.drag {
-                Some(Drag::Move { col, x, grab }) => Some((col, x - grab)),
+            // observed while a column is dragged: the other items slide to the places the drop
+            // would give them, the dragged column's place stays empty, and the item itself
+            // follows the pointer as a ghost with the focus fill and no border, over the rest
+            // (the original's white border on a ghost is the leftover rectangle of an earlier
+            // drag, Known bugs); the rows don't move
+            let dragging = match s.drag {
+                Some(Drag::Move { col, x, start }) => Some((col, x, start)),
                 _ => None,
             };
+            let lefts = if dragging.is_some() { s.slide_lefts() } else { HashMap::new() };
+            // (visible index, catalog index, left, right, ghost)
+            let mut items: Vec<(usize, usize, f32, f32, bool)> = Vec::with_capacity(s.vis.len() + 1);
             for (v, &ci) in s.vis.iter().enumerate() {
-                let (mut l, mut rr) = (xs[v] - sx, xs[v + 1] - sx);
-                if let Some((mc, left)) = moving {
-                    if mc == ci {
-                        rr = left + (rr - l);
-                        l = left;
+                let wd = xs[v + 1] - xs[v];
+                match dragging {
+                    Some((dcol, _, _)) if dcol == ci => {}
+                    Some(_) => {
+                        let l = lefts.get(&ci).copied().unwrap_or(xs[v]) - sx;
+                        items.push((v, ci, l, l + wd, false));
+                    }
+                    None => items.push((v, ci, xs[v] - sx, xs[v + 1] - sx, false)),
+                }
+            }
+            if let Some((dcol, x, start)) = dragging {
+                let (_, left) = s.drop_order(dcol, x, start);
+                if let Some(v) = s.vis.iter().position(|&i| i == dcol) {
+                    items.push((v, dcol, left - sx, left - sx + (xs[v + 1] - xs[v]), true));
+                }
+            }
+            // The keyboard focus is boxed; focus from a press shows only the fill (observed:
+            // a pressed header item takes the focus, and Right then boxes the next item).
+            let key_box = |v: usize| s.focused && !s.hdr_mouse && s.hdr_focus == Some(v);
+            // Separators first, then the translucent hover, focus and ghost fills over them
+            // (observed: #2D2D2D -> #3A3A3A under a fill), then the labels, then the focus
+            // border. A boxed item's separator moves 1 px in with its content. The empty slot
+            // of a dragged column has none. In a contrast theme the fills are opaque and the
+            // separators go over them.
+            let seps: Vec<f32> = items.iter().map(|&(v, _, _, rr, ghost)| rr.floor() + 0.5 - if !ghost && key_box(v) { 1.0 } else { 0.0 }).collect();
+            let fills: Vec<_> = items
+                .iter()
+                .filter(|&&(v, _, _, _, ghost)| ghost || (s.focused && s.hdr_focus == Some(v)) || (dragging.is_none() && s.hdr_hover == Some(v)))
+                .map(|&(_, _, l, rr, _)| rect(l + 1.0, 0.0, rr + 1.0, hh))
+                .collect();
+            let hc = pal.mode == Mode::HighContrast;
+            for pass in 0..2 {
+                if (pass == 0) != hc {
+                    set(pal.divider);
+                    for &x in &seps {
+                        if x > 0.0 && x < w {
+                            dc.DrawLine(Vector2 { X: x, Y: 0.0 }, Vector2 { X: x, Y: top }, &brush, 1.0, None);
+                        }
+                    }
+                } else {
+                    set(pal.header_hover);
+                    for f in &fills {
+                        dc.FillRectangle(f, &brush);
                     }
                 }
+            }
+            for &(v, ci, l, rr, ghost) in &items {
                 if rr < 0.0 || l > w {
                     continue;
                 }
                 let def = &s.defs[ci];
-                let boxed = s.focused && s.hdr_focus == Some(v);
-                // observed: the header item spans the column's pixels from 1 px right of the
-                // clone's column edge through the separator (the original's DirectUI host is 1 px
-                // further in)
-                let (bl, br) = (l + 1.0, rr + 1.0);
+                let boxed = !ghost && key_box(v);
                 if boxed {
-                    set(pal.header_hover);
-                    dc.FillRectangle(&rect(bl, 0.0, br, hh), &brush);
-                    // the border goes over the separators (observed: white on the separator's
-                    // pixel)
-                    box_rect = Some(rect(bl + 0.5, 0.5, br - 0.5, hh - 0.5));
-                } else if s.hdr_hover == Some(v) || moving.is_some_and(|m| m.0 == ci) {
-                    set(pal.header_hover);
-                    dc.FillRectangle(&rect(bl, 0.0, br, hh), &brush);
+                    // observed: the header item spans the column's pixels from 1 px right of
+                    // the clone's column edge through the separator (the original's DirectUI
+                    // host is 1 px further in); the border goes over the separator's pixel
+                    box_rect = Some(rect(l + 1.5, 0.5, rr + 0.5, hh - 0.5));
                 }
                 let two_line = def.heat();
                 // The focus border sits inside the item and pushes its content in by 1 px: the
@@ -1810,13 +1940,6 @@ impl Grid {
                 }
             }
             set(pal.divider);
-            // observed: one after the last column as well
-            for v in 1..=s.vis.len() {
-                let x = (xs[v] - sx).floor() + 0.5;
-                if x > 0.0 && x < w {
-                    dc.DrawLine(Vector2 { X: x, Y: 0.0 }, Vector2 { X: x, Y: top }, &brush, 1.0, None);
-                }
-            }
             dc.DrawLine(Vector2 { X: 0.0, Y: hh + 0.5 }, Vector2 { X: w, Y: hh + 0.5 }, &brush, 1.0, None);
             if let Some(b) = box_rect {
                 set(pal.focus);

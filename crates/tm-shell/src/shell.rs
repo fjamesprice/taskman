@@ -1212,6 +1212,13 @@ impl Shell {
             if let Err(e) = r {
                 log!("render {:?} failed: {e:?}", p);
             }
+            // A header drag's items are sliding: draw again next frame (XAML raises no
+            // Rendering events while it has nothing of its own to draw).
+            if matches!(&page.content, Content::Grid(g) if g.needs_redraw()) {
+                unsafe {
+                    SetTimer(Some(self.hwnd), ANIMATION_TIMER, 15, None);
+                }
+            }
         }
         if self.populated_ms.is_none() && self.data.is_some() {
             if let Some(f) = self.first_frame_ms {
@@ -1736,8 +1743,17 @@ impl Shell {
                 if let Some(g) = self.grid_mut(p) {
                     match kind {
                         PtrKind::Moved => out = g.header_moved(x, y),
-                        PtrKind::Pressed => g.header_pressed(x, y),
-                        PtrKind::Released => out = g.header_released(x, y),
+                        // The header is part of the list (the original's DirectUI window), so a
+                        // click on it leaves the keyboard focus with the list; XAML moves the
+                        // focus to its island when the pointer capture ends.
+                        PtrKind::Pressed => {
+                            g.header_pressed(x, y);
+                            g.focus();
+                        }
+                        PtrKind::Released => {
+                            out = g.header_released(x, y);
+                            g.focus();
+                        }
                         PtrKind::Exited => g.header_exited(),
                         PtrKind::RightTap => out = g.header_right_tapped(x, y),
                         PtrKind::DoubleTap => {}
@@ -2318,6 +2334,8 @@ fn with_shell<R>(f: impl FnOnce(&mut Shell) -> R) -> Option<R> {
 
 /// Retries events the shell was too busy to take (see drain_events).
 const EVENTS_RETRY_TIMER: usize = 0x7E57;
+/// Redraws a grid whose header items are sliding.
+const ANIMATION_TIMER: usize = 0x7E58;
 
 fn drain_events() {
     loop {
@@ -2625,6 +2643,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 DefWindowProcW(hwnd, msg, wp, lp)
             }
             WM_APP_EVENTS => {
+                drain_events();
+                LRESULT(0)
+            }
+            WM_TIMER if wp.0 == ANIMATION_TIMER => {
+                let _ = KillTimer(Some(hwnd), ANIMATION_TIMER);
                 drain_events();
                 LRESULT(0)
             }
