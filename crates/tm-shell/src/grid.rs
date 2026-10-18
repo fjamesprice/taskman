@@ -1143,6 +1143,7 @@ impl Grid {
             self.layout_bars();
         } else {
             self.bars.hide();
+            self.access.hide();
         }
     }
 

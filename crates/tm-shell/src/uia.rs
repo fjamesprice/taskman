@@ -1065,6 +1065,14 @@ impl Access {
         }
     }
 
+    /// Hides the host (another page is shown). It is layered, so while visible it keeps showing
+    /// the last bars inside its region even with the bar windows hidden.
+    pub fn hide(&self) {
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(self.host, windows::Win32::UI::WindowsAndMessaging::SW_HIDE);
+        }
+    }
+
     pub fn focus(&self) {
         unsafe {
             let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(self.hwnd));
