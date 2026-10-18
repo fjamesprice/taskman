@@ -101,8 +101,9 @@ pub struct Item {
     pub h: f32,
     /// Index among the displayed rows (GridItem.Row of its cells).
     pub row: usize,
-    /// Help text of the efficiency-mode status icon, when the row shows one.
-    pub status_icon: Option<String>,
+    /// Name and help text of the Status cell's icon (efficiency leaf or suspended pause), when
+    /// the row shows one.
+    pub status_icon: Option<(String, String)>,
 }
 
 #[derive(Default)]
@@ -538,7 +539,7 @@ impl IRawElementProviderSimple_Impl for Provider_Impl {
                 Node::Details(_) => s(tm_res::mui(37201)),
                 Node::Icon(_) => s("Icon"),
                 Node::Clipped(_) => s(""),
-                Node::StatusIcon(_) => s(tm_res::mui(36016)),
+                Node::StatusIcon(k) => s(&m.item(k).and_then(|i| i.status_icon.as_ref().map(|t| t.0.clone())).unwrap_or_default()),
                 Node::VScroll => s("Vertical"),
                 Node::HScroll => s("Horizontal"),
                 Node::Cell(k, c) => {
@@ -599,7 +600,7 @@ impl IRawElementProviderSimple_Impl for Provider_Impl {
                 Node::Header => s(tm_res::mui(37223)),
                 Node::Details(_) => s(tm_res::mui(37201)),
                 Node::HeaderItem(id) => s(&m.columns.iter().find(|c| &c.id == id).map(|c| c.help.clone()).unwrap_or_default()),
-                Node::StatusIcon(k) => s(&m.item(k).and_then(|i| i.status_icon.clone()).unwrap_or_default()),
+                Node::StatusIcon(k) => s(&m.item(k).and_then(|i| i.status_icon.as_ref().map(|t| t.1.clone())).unwrap_or_default()),
                 _ => VARIANT::default(),
             },
             UIA_IsKeyboardFocusablePropertyId => VARIANT::from(matches!(n, Node::Item(_) | Node::HeaderItem(_) | Node::Grid | Node::StatusIcon(_))),

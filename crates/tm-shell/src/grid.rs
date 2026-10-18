@@ -76,6 +76,9 @@ struct VRow {
     /// The green leaf in the Status cell: the process is in efficiency mode, or for a group
     /// row any member is (observed: Firefox (41), Signal (5) groups).
     efficiency: bool,
+    /// The process is suspended, or for a group row a member is; the pause glyph shows when
+    /// the row is also immersive or a broker (`SetStatusColumnTextAndIcon` 0x140019fb4).
+    suspended: bool,
     pid: Option<u32>,
     hwnd: Option<usize>,
     members: Vec<u32>,
@@ -594,6 +597,7 @@ impl Grid {
                 let mut vr = self.vrow(top, key, 0, expandable, expanded, &ctx, &paths);
                 if top.kind == RowKind::Group {
                     vr.efficiency = children.iter().any(|c| c.cells.get("Status").is_some_and(|s| s.text == eco));
+                    vr.suspended = children.iter().any(|c| c.cells.get("Status").is_some_and(|s| s.text == tm_res::mui(32212)));
                 }
                 sec_rows.push(vr);
                 if expandable && (expanded || want_hidden) {
@@ -633,6 +637,7 @@ impl Grid {
                     heat: vec![f64::NAN; self.defs.len()],
                     icon: None,
                     efficiency: false,
+                    suspended: false,
                     pid: None,
                     hwnd: None,
                     members: Vec::new(),
@@ -796,7 +801,19 @@ impl Grid {
             _ => key.clone(),
         });
         let efficiency = r.cells.get("Status").is_some_and(|c| c.text == tm_res::mui(36016));
-        VRow { key, kind: VKind::Item, row_kind: r.kind, depth, expandable, expanded, cells, heat, icon, efficiency, pid: r.pid, hwnd: r.hwnd, members: r.members.clone(), package_group: r.package_group }
+        let suspended = r.cells.get("Status").is_some_and(|c| c.text == tm_res::mui(32212));
+        VRow { key, kind: VKind::Item, row_kind: r.kind, depth, expandable, expanded, cells, heat, icon, efficiency, suspended, pid: r.pid, hwnd: r.hwnd, members: r.members.clone(), package_group: r.package_group }
+    }
+
+    /// The Status cell's glyph, its (light, dark) color, and the strings for its automation
+    /// name and help (the group's; the process's is the next): the efficiency leaf, or the pause
+    /// glyph of a suspended immersive process or broker (`SetStatusColumnTextAndIcon`).
+    fn status_glyph(&self, r: &VRow) -> Option<(&'static str, (u32, u32), u32, u32)> {
+        if r.efficiency {
+            return Some(("\u{F1E8}", (0x0F7B0F, 0x6CCB5F), 36016, 39012));
+        }
+        let uwp = self.snap_types.get(&r.key).is_some_and(|t| t & 0x30_0000 != 0);
+        (r.suspended && uwp).then_some(("\u{F2D9}", (0x9D5D00, 0xFCE100), 36005, 39010))
     }
 
     /// Visible columns' left edges in content coordinates, plus the right edge of the last.
@@ -1053,7 +1070,7 @@ impl Grid {
                 h: laid.map_or(ROW_H, |i| self.row_y[i + 1] - self.row_y[i]),
                 row: shown.len(),
                 // TmStatusIcon's help: 39012 on a group row, 39013 on a process
-                status_icon: r.efficiency.then(|| tm_res::mui(if r.row_kind == RowKind::Group { 39012 } else { 39013 }).to_string()),
+                status_icon: self.status_glyph(r).map(|(_, _, name, help)| (tm_res::mui(name).to_string(), tm_res::mui(if r.row_kind == RowKind::Group { help } else { help + 1 }).to_string())),
             });
             if laid.is_some() {
                 shown.push(idx);
@@ -1737,7 +1754,8 @@ impl Grid {
             let f_group = gfx.format(16.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, true);
             let f_total = gfx.format(16.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING, false);
             let f_chevron = gfx.icon_format(12.0);
-            let f_leaf = gfx.icon_format(14.0);
+            // observed: 16 x 14 px of leaf ink, 15 x 15 of pause
+            let f_leaf = gfx.icon_format(16.0);
             // Measured: a 9 x 5 px chevron with 2 px strokes (`SortAscending` is extra bold),
             // which Segoe Fluent Icons draws at 11 px.
             let f_arrow = gfx.icon_format_weight(11.0, DWRITE_FONT_WEIGHT_EXTRA_BOLD);
@@ -1892,11 +1910,11 @@ impl Grid {
                         let f = if def.left_aligned() { &f_left } else { &f_right };
                         dc.DrawText(&text, f, &rect(l + PAD + 1.0, ty, rr - PAD, tb), &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
                     }
-                    if status && r.efficiency {
-                        // The green leaf at the right edge of the Status cell (observed).
-                        set(Rgba::hex(if pal.mode == Mode::Light { 0x0F7B0F } else { 0x6CCB5F }));
-                        utf16("\u{F1E8}", &mut text);
-                        dc.DrawText(&text, &f_leaf, &rect(rr - 30.0, y, rr - 8.0, y + rh), &brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+                    if let Some((glyph, (light, dark), _, _)) = s.status_glyph(r).filter(|_| status) {
+                        // The glyph at the right edge of the Status cell (observed for the leaf).
+                        set(Rgba::hex(if pal.mode == Mode::Light { light } else { dark }));
+                        utf16(glyph, &mut text);
+                        dc.DrawText(&text, &f_leaf, &rect(rr - 29.0, y, rr - 7.0, y + rh), &brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
                     }
                 }
             }
