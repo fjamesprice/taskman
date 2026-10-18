@@ -159,6 +159,8 @@ enum Ev {
     Scroll(PageId),
     Resize(PageId),
     Pointer(PageId, PtrKind, f32, f32),
+    /// Mouse wheel over a list: delta, horizontal.
+    Wheel(PageId, i16, bool),
     Header(PageId, PtrKind, f32, f32),
     GridFocus(PageId, bool),
     /// Tab from the XAML content reached the page's list (true: forward, onto its header).
@@ -808,6 +810,19 @@ fn wire_grid_page(page: PageId, root: &FrameworkElement, grid: &Grid) -> Result<
     content.PointerMoved(&PointerEventHandler::new(move |_: Ref<IInspectable>, a: Ref<PointerRoutedEventArgs>| {
         if let Some((x, y)) = a.as_ref().and_then(&p1) {
             post(Ev::Pointer(page, PtrKind::Moved, x, y));
+        }
+        Ok(())
+    }))?;
+    // The list scrolls by its own rule, not XAML's ScrollViewer's (observed: 132 px a notch in
+    // the clone before, 30 in the original).
+    content.PointerWheelChanged(&PointerEventHandler::new(move |_: Ref<IInspectable>, a: Ref<PointerRoutedEventArgs>| {
+        if let Some(a) = a.as_ref() {
+            if let Ok(props) = a.GetCurrentPoint(None).and_then(|p| p.Properties()) {
+                let delta = props.MouseWheelDelta().unwrap_or(0) as i16;
+                let horizontal = props.IsHorizontalMouseWheel().unwrap_or(false);
+                let _ = a.SetHandled(true);
+                post(Ev::Wheel(page, delta, horizontal));
+            }
         }
         Ok(())
     }))?;
@@ -1751,6 +1766,11 @@ impl Shell {
                 }
                 self.update_commands();
                 self.grid_outcome(p, out);
+            }
+            Ev::Wheel(p, delta, horizontal) => {
+                if let Some(g) = self.grid_mut(p) {
+                    g.wheel(delta, horizontal);
+                }
             }
             Ev::Header(p, kind, x, y) => {
                 let mut out = Outcome::default();

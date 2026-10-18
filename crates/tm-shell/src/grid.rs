@@ -948,8 +948,18 @@ impl Grid {
     /// A wheel turn forwarded by the access window: 3 rows per notch vertically (the system's
     /// wheel lines), 20 DIPs horizontally.
     pub fn wheel(&mut self, delta: i16, horizontal: bool) {
+        use windows::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETWHEELSCROLLCHARS, SPI_GETWHEELSCROLLLINES, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS};
         let notches = delta as f32 / 120.0;
-        let (x, y) = if horizontal { (Some((self.scroll_x + notches * 20.0).max(0.0)), None) } else { (None, Some((self.scroll_y - notches * 3.0 * ROW_H).max(0.0))) };
+        // observed: the original's list scrolls 10 px per wheel line (30 px a notch with the
+        // default 3 lines, 10 with 1); a page per notch when the setting is "one screen".
+        // Horizontal: 10 px per wheel character (inferred).
+        let mut n = 3u32;
+        unsafe {
+            let _ = SystemParametersInfoW(if horizontal { SPI_GETWHEELSCROLLCHARS } else { SPI_GETWHEELSCROLLLINES }, 0, Some(&mut n as *mut u32 as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
+        }
+        let page = self.surf().size().1 - self.header_h;
+        let step = if n == u32::MAX { page } else { n as f32 * 10.0 };
+        let (x, y) = if horizontal { (Some((self.scroll_x + notches * step).max(0.0)), None) } else { (None, Some((self.scroll_y - notches * step).max(0.0))) };
         let _ = self.uia_action(uia::Action::ScrollTo(x, y));
     }
 
