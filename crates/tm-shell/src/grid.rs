@@ -79,6 +79,8 @@ struct VRow {
     pid: Option<u32>,
     hwnd: Option<usize>,
     members: Vec<u32>,
+    /// A group of one package's processes.
+    package_group: bool,
 }
 
 /// The selected row, for its context menu and commands.
@@ -170,6 +172,12 @@ pub struct Grid {
     access: Access,
     /// Item types for the automation ids, from the last snapshot.
     snap_types: HashMap<String, u32>,
+    /// Each group's number for its automation id, and the next number. The original's data
+    /// layer numbers aggregators 1, 2, 3... in creation order for the session
+    /// (`AggregatorDataUnit::s_aggregatorCounter`, pre-incremented in every aggregation pass)
+    /// and the row id is 0xFFFFFFFF00000000 | number; a number is never reused.
+    group_ids: HashMap<String, u64>,
+    next_group_id: u64,
     /// The child rows of collapsed items, for UI Automation only: the original exposes them as
     /// offscreen TreeItems (built only while a client is listening).
     hidden: HashMap<String, Vec<VRow>>,
@@ -250,6 +258,8 @@ impl Grid {
             bars,
             access,
             snap_types: HashMap::new(),
+            group_ids: HashMap::new(),
+            next_group_id: 1,
             hidden: HashMap::new(),
             visible: false,
             order_rank: HashMap::new(),
@@ -626,6 +636,7 @@ impl Grid {
                     pid: None,
                     hwnd: None,
                     members: Vec::new(),
+                    package_group: false,
                 });
             }
             out.extend(sec_rows);
@@ -691,9 +702,43 @@ impl Grid {
                     RowKind::Group => r.members.first().copied(),
                     _ => r.pid,
                 };
-                (r.key.clone(), crate::menus::item_type(Some(&*data.snap), r.row_kind, pid, r.hwnd))
+                let mut t = crate::menus::item_type(Some(&*data.snap), r.row_kind, pid, r.hwnd);
+                if r.row_kind == RowKind::Group {
+                    // observed: a group's UI flag is its own, 0x100000 for a package group
+                    // (Terminal, Calculator: 0x80100002), none otherwise (Discord: 0x80000002),
+                    // whatever its first member is
+                    use crate::menus::item::{BROKER, IMMERSIVE};
+                    t &= !(IMMERSIVE | BROKER);
+                    if r.package_group {
+                        t |= IMMERSIVE;
+                    }
+                }
+                (r.key.clone(), t)
             })
             .collect();
+        // Groups seen for the first time take the next numbers: observed in the original's
+        // first pass, groups by ancestry before package groups (1-11 Discord, Vivaldi, ...,
+        // 12-17 XBOX, Start, ...); later numbers interleave as the data layer's async data
+        // arrives, which can't be reproduced. Each kind goes in data order.
+        let groups: Vec<(&String, bool, u32)> = self
+            .rows
+            .iter()
+            .chain(hidden.values().flatten())
+            .filter(|r| r.kind == VKind::Item && r.row_kind == RowKind::Group)
+            .map(|r| (&r.key, r.package_group, r.members.first().copied().unwrap_or(0)))
+            .collect();
+        let live: HashSet<&String> = groups.iter().map(|g| g.0).collect();
+        self.group_ids.retain(|k, _| live.contains(k));
+        let mut new: Vec<(bool, usize, String)> = groups
+            .iter()
+            .filter(|g| !self.group_ids.contains_key(g.0))
+            .map(|&(k, pkg, pid)| (pkg, data.snap.processes.iter().position(|p| p.pid == pid).unwrap_or(usize::MAX), k.clone()))
+            .collect();
+        new.sort();
+        for (_, _, k) in new {
+            self.group_ids.insert(k, self.next_group_id);
+            self.next_group_id += 1;
+        }
         self.hidden = hidden;
         let no_results = self.rows.is_empty() && !needle.is_empty();
         if no_results != self.no_results {
@@ -751,7 +796,7 @@ impl Grid {
             _ => key.clone(),
         });
         let efficiency = r.cells.get("Status").is_some_and(|c| c.text == tm_res::mui(36016));
-        VRow { key, kind: VKind::Item, row_kind: r.kind, depth, expandable, expanded, cells, heat, icon, efficiency, pid: r.pid, hwnd: r.hwnd, members: r.members.clone() }
+        VRow { key, kind: VKind::Item, row_kind: r.kind, depth, expandable, expanded, cells, heat, icon, efficiency, pid: r.pid, hwnd: r.hwnd, members: r.members.clone(), package_group: r.package_group }
     }
 
     /// Visible columns' left edges in content coordinates, plus the right edge of the last.
@@ -979,7 +1024,7 @@ impl Grid {
             let flags = self.snap_types.get(&r.key).copied().unwrap_or(0);
             let id = match r.row_kind {
                 RowKind::Window => r.hwnd.unwrap_or(0) as u64,
-                RowKind::Group => r.members.first().copied().unwrap_or(0) as u64,
+                RowKind::Group => 0xFFFF_FFFF_0000_0000 | self.group_ids.get(&r.key).copied().unwrap_or(0),
                 _ => r.pid.unwrap_or(0) as u64,
             };
             let parent = if r.depth > 0 { last_top } else { None };
