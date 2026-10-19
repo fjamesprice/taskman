@@ -712,7 +712,8 @@ impl PerfPage {
             // Info blocks: as tall as the taller of the two.
             let stat_h = statics.len() as f32 * STAT_ROW;
             let dyn_h = dynamic.len() as f32 * DYN_ROW - 8.0;
-            let legend = legend_color(pal.mode);
+            let line = Rgba::from_colorref(self.chart_colors(e.kind, false, pal).line);
+            let legend = legend_color(pal.mode, line);
             let info_h = dyn_h.max(stat_h).ceil();
             let info_top = (h - PAD_B - info_h).floor();
             let chart_bottom = info_top - INFO_GAP;
@@ -1259,11 +1260,12 @@ fn disk_type_text(st: &DiskStatic) -> String {
 }
 
 /// Legend bars of the disk and network speeds (`TmLegendElement::LoadColors`): dark mode
-/// takes entry 2 of the table at 0x1402e9f10 (#218B8B).
-fn legend_color(mode: Mode) -> Rgba {
+/// takes entry 2 of the table at 0x1402e9f10 (#218B8B), otherwise the chart type's line part
+/// (observed: #4A7500, CHARTVIEW part 18, on the light Disk view).
+fn legend_color(mode: Mode, line: Rgba) -> Rgba {
     match mode {
         Mode::Dark => Rgba::from_colorref(0x8B8B21),
-        _ => Rgba::from_colorref(0xCFB86C),
+        _ => line,
     }
 }
 
