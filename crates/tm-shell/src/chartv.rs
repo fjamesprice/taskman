@@ -28,6 +28,19 @@ pub struct ChartColors {
     pub line2: u32,
     pub fill2: u32,
     pub fill2_alpha: u8,
+    /// Scale reference line and its text (parts 7 and 8 of the chart type,
+    /// `_GetScaleReferenceLineColor`, `SetChartScaleReferenceStyle`).
+    pub reference: u32,
+    pub reference_text: u32,
+}
+
+/// The scale reference line (element 7) of an auto-scaled chart: `pos` percent of the plot
+/// height from the bottom (message 0x419), with its text right-aligned above it. Nothing is
+/// drawn at 0 or 100.
+#[derive(Clone, Copy)]
+pub struct Reference<'a> {
+    pub pos: u16,
+    pub text: &'a str,
 }
 
 /// Grid of a main chart (`CvCategoryAxis::LayoutGrid` with grid animation on,
@@ -74,6 +87,7 @@ pub struct Chart<'a> {
     /// Value at the top of the plot (the value axis runs from 0).
     pub max: f64,
     pub dpi: u32,
+    pub reference: Option<Reference<'a>>,
 }
 
 /// A reusable memory bitmap the charts are drawn into.
@@ -86,6 +100,8 @@ pub struct Canvas {
     h: i32,
     pen: *mut GpPen,
     brush: *mut GpSolidFill,
+    /// The reference line's 8 pt font (`CvDraftSurface::ApplyStyle`), created on first use.
+    font: HFONT,
 }
 
 static GDIPLUS: Once = Once::new();
@@ -103,7 +119,7 @@ impl Canvas {
             let _ = gp::GdipCreatePen1(0, 0.0, gp::UnitWorld, &mut pen);
             let mut brush = std::ptr::null_mut();
             let _ = gp::GdipCreateSolidFill(0, &mut brush);
-            Canvas { dc, bmp: HBITMAP::default(), old: HGDIOBJ::default(), bits: std::ptr::null_mut(), w: 0, h: 0, pen, brush }
+            Canvas { dc, bmp: HBITMAP::default(), old: HGDIOBJ::default(), bits: std::ptr::null_mut(), w: 0, h: 0, pen, brush, font: HFONT::default() }
         }
     }
 
@@ -168,6 +184,10 @@ impl Canvas {
             if let Some(grid) = c.grid {
                 // The category axis takes the x of its lines from the last series added.
                 self.grid(c, grid, (l, t, r, b), pts2.as_deref().unwrap_or(&pts));
+            }
+            // Element 7 is drawn after the axes and before the series (CvLineChart::Render).
+            if let Some(rf) = c.reference {
+                self.reference(g, c, rf, (l, t, r, b));
             }
             // CvLineChart::Render clips to the plot, 4 px higher (lines over the maximum reach
             // 4 px above the plot).
@@ -249,6 +269,47 @@ impl Canvas {
         }
     }
 
+    /// Element 7 (`CvLineChart::LayoutChart`, `CvElement::Render` kind 5): a two-point line
+    /// from left + 1 to right - 1 at (100 - pos) % of the height, drawn with GDI+ (a 1 px solid
+    /// antialiased line, so both end pixels are partly covered; unlike the grid lines it does
+    /// not take the GDI path, as the pixel test shows), and the text in an 8 pt ClearType "Segoe UI" (`CreateFontW`
+    /// in `CvDraftSurface::ApplyStyle`) with `DrawTextW(DT_END_ELLIPSIS)`, its box ending 3 px
+    /// left of the line's end and 3 px above it, or 3 px below when it would reach the top.
+    unsafe fn reference(&mut self, g: *mut GpGraphics, c: &Chart, rf: Reference, (l, t, r, b): (i32, i32, i32, i32)) {
+        if rf.pos == 0 || rf.pos == 100 {
+            return;
+        }
+        unsafe {
+            let y = ((100 - rf.pos as u32) * (b - t) as u32 / 100) as i32;
+            gp::GdipSetPenColor(self.pen, argb(c.colors.reference, 255));
+            gp::GdipSetPenWidth(self.pen, 1.0);
+            gp::GdipSetPenDashStyle(self.pen, gp::DashStyleSolid);
+            let line = [Point { X: l + 1, Y: y }, Point { X: r - 1, Y: y }];
+            gp::GdipDrawLinesI(g, self.pen, line.as_ptr(), 2);
+            if rf.text.is_empty() {
+                return;
+            }
+            if self.font.is_invalid() {
+                // MulDiv(8, LOGPIXELSY, 72), rounded half away from zero.
+                let height = (8 * GetDeviceCaps(Some(self.dc), LOGPIXELSY) + 36) / 72;
+                self.font = CreateFontW(-height, 0, 0, 0, 400, 0, 0, 0, FONT_CHARSET(0), FONT_OUTPUT_PRECISION(0), FONT_CLIP_PRECISION(0), FONT_QUALITY(5), 0, windows::core::w!("Segoe UI"));
+            }
+            let old = SelectObject(self.dc, self.font.into());
+            let mut text: Vec<u16> = rf.text.encode_utf16().collect();
+            let mut size = windows::Win32::Foundation::SIZE::default();
+            let _ = GetTextExtentPoint32W(self.dc, &text, &mut size);
+            let mut rc = windows::Win32::Foundation::RECT { left: (r - 1 - size.cx) - 3, top: (y - size.cy) - 3, right: r - 4, bottom: y - 3 };
+            if rc.top <= t {
+                rc.top = y + 3;
+                rc.bottom = rc.top + size.cy;
+            }
+            SetTextColor(self.dc, COLORREF(c.colors.reference_text));
+            SetBkMode(self.dc, TRANSPARENT);
+            DrawTextW(self.dc, &mut text, &mut rc, DT_END_ELLIPSIS);
+            SelectObject(self.dc, old);
+        }
+    }
+
     /// `CvLine::Render` -> `CvPaintSurface::Polyline`: a filled series is the polygon of its
     /// points closed along the plot bottom, filled and then outlined with the line pen; an
     /// unfilled one is DrawLinesI. Dash styles: 0 solid, 1 dash, 2 dot (flat dash caps).
@@ -283,6 +344,9 @@ impl Drop for Canvas {
         unsafe {
             gp::GdipDeletePen(self.pen);
             gp::GdipDeleteBrush(self.brush as *mut GpBrush);
+            if !self.font.is_invalid() {
+                let _ = DeleteObject(self.font.into());
+            }
             if !self.bmp.is_invalid() {
                 SelectObject(self.dc, self.old);
                 let _ = DeleteObject(self.bmp.into());
@@ -388,8 +452,7 @@ mod tests {
         let mut cv = Canvas::new();
         let mut d = [0.0; POINTS];
         d[59] = 50.0;
-        let colors = ChartColors { background: 0x191919, background_alpha: 255, border: 0x757575, grid: 0x2C2C2C, line: 0xE3B839, fill: 0x6E5600, fill_alpha: 102, line2: 0xE3B839, fill2: 0x6E5600, fill2_alpha: 102 };
-        let c = Chart { w: 100, h: 164, colors, grid: Some(Grid::default()), data: &d, secondary: None, max: 100.0, dpi: 96 };
+        let c = Chart { w: 100, h: 164, colors: dark_cpu(), grid: Some(Grid::default()), data: &d, secondary: None, max: 100.0, dpi: 96, reference: None };
         let px = cv.draw(&c).unwrap();
         let at = |x: usize, y: usize| {
             let i = (y * 100 + x) * 4;
@@ -400,20 +463,44 @@ mod tests {
         assert_eq!(at(50, 52), (0x2C, 0x2C, 0x2C));
     }
 
+    /// One chart set up the way Taskmgr sets up its charts.
+    struct Case<'a> {
+        w: i32,
+        h: i32,
+        colors: ChartColors,
+        sidebar: bool,
+        data: &'a [f64; POINTS],
+        /// Second series and whether it is filled (CPU kernel times: filled; disk writes and
+        /// network sends: a dashed line).
+        second: Option<(&'a [f64; POINTS], bool)>,
+        /// Auto-scaled charts: the reference line (`SetChartScaleReferenceStyle` with more than
+        /// one scale) and the position and text sent with 0x419.
+        reference: Option<(u16, &'a str)>,
+    }
+
     /// Drives the system's CHARTV.dll the way Taskmgr's `WdcChart::SetChartStyle`,
-    /// `SetChartLineColors`, `SetChartBackgroundAndGridColors` and `UpdateChartData` do, renders
-    /// it with WM_PRINTCLIENT and compares its pixels with `Canvas::draw` on the same data.
-    /// Returns the number of differing pixels, or None when CHARTV.dll is missing.
-    fn chartv_dll_diff(w: i32, h: i32, c: &ChartColors, sidebar: bool, data: &[f64; POINTS], kernel: Option<&[f64; POINTS]>) -> Option<usize> {
+    /// `SetChartLineColors`, `SetChartScaleReferenceStyle`, `SetChartBackgroundAndGridColors`
+    /// and `UpdateChartData` do, renders it with WM_PRINTCLIENT and compares its pixels with
+    /// `Canvas::draw` on the same data. Returns the number of differing pixels, or None when
+    /// CHARTV.dll is missing.
+    fn chartv_dll_diff(k: &Case) -> Option<usize> {
         use windows::core::{s, w};
-        use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
         use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
         use windows::Win32::UI::WindowsAndMessaging::*;
         #[repr(C)]
         #[derive(Clone, Copy)]
+        struct Font {
+            size: i32,
+            weight: i32,
+            color: u32,
+            face: [u16; 32],
+        }
+        #[repr(C)]
+        #[derive(Clone, Copy)]
         struct Style {
             flags: u32,
-            font: [u8; 0x4c],
+            font: Font,
             width: i32,
             line_transparency: i32,
             line: u32,
@@ -428,7 +515,9 @@ mod tests {
             v: f64,
             p: u64,
         }
-        let style = |flags: u32| Style { flags, font: [0; 0x4c], width: 0, line_transparency: 0, line: 0, dash: 0, fill_transparency: 0, fill: 0 };
+        assert_eq!(std::mem::size_of::<Style>(), 0x68);
+        let (w, h, c, sidebar) = (k.w, k.h, &k.colors, k.sidebar);
+        let style = |flags: u32| Style { flags, font: Font { size: 0, weight: 0, color: 0, face: [0; 32] }, width: 0, line_transparency: 0, line: 0, dash: 0, fill_transparency: 0, fill: 0 };
         unsafe {
             let lib = LoadLibraryW(w!("chartv.dll")).ok()?;
             let init: extern "C" fn() -> i32 = std::mem::transmute(GetProcAddress(lib, s!("CvInitialize"))?);
@@ -441,15 +530,15 @@ mod tests {
             send(0x411, 0, 2);
             send(0x40e, 0, 2);
             send(0x409, 0, 1);
-            let source = |vals: Option<&[f64; POINTS]>| {
+            let source = || {
                 let mut hs = 0u64;
                 create(0, 5, 60, &mut hs);
                 for i in 0..60 {
-                    set(hs, i, &Var { vt: 5, r: [0; 3], v: vals.map(|v| v[i as usize]).unwrap_or(0.0), p: 0 });
+                    set(hs, i, &Var { vt: 5, r: [0; 3], v: 0.0, p: 0 });
                 }
                 hs
             };
-            let primary = source(None);
+            let primary = source();
             send(0x401, 0, primary as isize);
             let mut st = style(3);
             st.width = 1;
@@ -458,22 +547,37 @@ mod tests {
             st.fill = c.fill;
             send(0x405, primary as usize, &st as *const _ as isize);
             let mut second = 0;
-            if kernel.is_some() {
-                second = source(None);
+            if let Some((_, filled)) = k.second {
+                second = source();
                 send(0x401, 0, second as isize);
-                let mut st = style(3);
+                let mut st = style(if filled { 3 } else { 1 });
                 st.width = 1;
                 st.line = c.line2;
                 st.dash = if sidebar { 2 } else { 1 };
-                st.fill_transparency = 255 - c.fill2_alpha as i32;
-                st.fill = c.fill2;
+                if filled {
+                    st.fill_transparency = 255 - c.fill2_alpha as i32;
+                    st.fill = c.fill2;
+                }
                 send(0x405, second as usize, &st as *const _ as isize);
             }
             let scale1 = [0.0f64, 59.0, 0.0, 0.0];
             let scale2 = [0.0f64, 100.0, 0.0, 0.0];
             send(0x403, 1, scale1.as_ptr() as isize);
             send(0x403, 2, scale2.as_ptr() as isize);
-            send(0x407, 7, &style(0x1001) as *const _ as isize);
+            if k.reference.is_some() {
+                let mut st = style(5);
+                st.font.size = 8;
+                st.font.weight = 400;
+                st.font.color = c.reference_text;
+                for (i, ch) in "Segoe UI".encode_utf16().enumerate() {
+                    st.font.face[i] = ch;
+                }
+                st.width = 1;
+                st.line = c.reference;
+                send(0x407, 7, &st as *const _ as isize);
+            } else {
+                send(0x407, 7, &style(0x1001) as *const _ as isize);
+            }
             let mut cat = 0u64;
             create(1, 5, 60, &mut cat);
             send(0x401, 0, cat as isize);
@@ -502,10 +606,14 @@ mod tests {
             }
             send(0x410, 0, 0);
             for i in 0..60u32 {
-                set(primary, i, &Var { vt: 5, r: [0; 3], v: data[i as usize], p: 0 });
-                if let Some(k) = kernel {
-                    set(second, i, &Var { vt: 5, r: [0; 3], v: k[i as usize], p: 0 });
+                set(primary, i, &Var { vt: 5, r: [0; 3], v: k.data[i as usize], p: 0 });
+                if let Some((d, _)) = k.second {
+                    set(second, i, &Var { vt: 5, r: [0; 3], v: d[i as usize], p: 0 });
                 }
+            }
+            let text: Vec<u16> = k.reference.map(|r| r.1).unwrap_or("").encode_utf16().chain([0]).collect();
+            if let Some((pos, _)) = k.reference {
+                send(0x419, pos as usize, text.as_ptr() as isize);
             }
             send(0x41d, 0, 0);
             send(0x410, 0, 0);
@@ -520,9 +628,18 @@ mod tests {
             let _ = GdiFlush();
             theirs.copy_from_slice(std::slice::from_raw_parts(cv.bits, (w * h * 4) as usize));
             let _ = DestroyWindow(hwnd);
-            let chart = Chart { w, h, colors: *c, grid: (!sidebar).then_some(Grid { counter: 0 }), data, secondary: kernel.map(|k| Secondary { data: k, dotted: sidebar, filled: true }), max: 100.0, dpi: 96 };
             // Each layout advances the grid animation, so the second frame has counter 1.
-            let chart = Chart { grid: (!sidebar).then_some(Grid { counter: 1 }), ..chart };
+            let chart = Chart {
+                w,
+                h,
+                colors: *c,
+                grid: (!sidebar).then_some(Grid { counter: 1 }),
+                data: k.data,
+                secondary: k.second.map(|(d, filled)| Secondary { data: d, dotted: sidebar, filled }),
+                max: 100.0,
+                dpi: 96,
+                reference: k.reference.map(|(pos, text)| Reference { pos, text }),
+            };
             let ours = cv.draw(&chart)?.to_vec();
             let mut n = 0;
             for i in 0..(w * h) as usize {
@@ -533,13 +650,38 @@ mod tests {
                     n += 1;
                 }
             }
-            let _ = HWND::default();
+            if n > 0 {
+                if let Some((pos, _)) = k.reference {
+                    let y = ((100 - pos as u32) * (h - 1) as u32 / 100) as usize;
+                    let row = |v: &[u8], x: usize| format!("{:02x}{:02x}{:02x}", v[(y * w as usize + x) * 4 + 2], v[(y * w as usize + x) * 4 + 1], v[(y * w as usize + x) * 4]);
+                    let xs: Vec<usize> = vec![0, 1, 2, 3, w as usize - 4, w as usize - 3, w as usize - 2, w as usize - 1];
+                    println!("  ref {:06x} y {y} ours {:?} theirs {:?}", c.reference, xs.iter().map(|&x| row(&ours, x)).collect::<Vec<_>>(), xs.iter().map(|&x| row(&theirs, x)).collect::<Vec<_>>());
+                }
+            }
             Some(n)
         }
     }
 
     fn dark_cpu() -> ChartColors {
-        ChartColors { background: 0x191919, background_alpha: 255, border: 0x757575, grid: 0x2C2C2C, line: 0xE3B839, fill: 0x6E5600, fill_alpha: 102, line2: 0xE3B839, fill2: 0x6E5600, fill2_alpha: 102 }
+        ChartColors {
+            background: 0x191919,
+            background_alpha: 255,
+            border: 0x757575,
+            grid: 0x2C2C2C,
+            line: 0xE3B839,
+            fill: 0x6E5600,
+            fill_alpha: 102,
+            line2: 0xE3B839,
+            fill2: 0x6E5600,
+            fill2_alpha: 102,
+            reference: 0x9ADEA4,
+            reference_text: 0x707070,
+        }
+    }
+
+    /// Dark disk colours (DARKMODE::CHARTVIEW parts 15-21, 39 and 40), read from the theme.
+    fn disk_colors(light: bool) -> ChartColors {
+        crate::perf::theme_chart_colors(2, false, if light { crate::theme::Mode::Light } else { crate::theme::Mode::Dark })
     }
 
     fn wave(seed: u32) -> [f64; POINTS] {
@@ -566,8 +708,9 @@ mod tests {
             for seed in 1..4 {
                 let d = wave(seed);
                 let k: [f64; POINTS] = std::array::from_fn(|i| d[i] * 0.4);
-                let Some(n) = chartv_dll_diff(w, h, &c, sidebar, &d, None) else { return };
-                let n2 = chartv_dll_diff(w, h, &c, sidebar, &d, Some(&k)).unwrap();
+                let case = Case { w, h, colors: c, sidebar, data: &d, second: None, reference: None };
+                let Some(n) = chartv_dll_diff(&case) else { return };
+                let n2 = chartv_dll_diff(&Case { second: Some((&k, true)), ..case }).unwrap();
                 println!("{w}x{h} sidebar {sidebar} seed {seed}: {n} / with kernel {n2}");
                 bad += n + n2;
             }
@@ -575,4 +718,26 @@ mod tests {
         assert_eq!(bad, 0);
     }
 
+    /// The disk transfer-rate chart (716 x 67 on the original's page, and a taller one): read
+    /// filled, write as a dashed line, the reference line with its text above it, below it
+    /// near the top, and hidden at 0 and 100.
+    #[test]
+    fn same_pixels_as_chartv_dll_auto_scaled() {
+        let mut bad = 0;
+        for light in [false, true] {
+            let c = disk_colors(light);
+            for (w, h) in [(716, 67), (524, 300), (60, 46)] {
+                for (pos, text) in [(90u16, "450 KB/s"), (50, "125 MB/s"), (10, "10 GB/s"), (100, ""), (95, "2 GB/s")] {
+                    let d = wave(pos as u32);
+                    let wr: [f64; POINTS] = std::array::from_fn(|i| wave(7)[i] * 0.6);
+                    let sidebar = w == 60;
+                    let case = Case { w, h, colors: c, sidebar, data: &d, second: Some((&wr, false)), reference: Some((pos, text)) };
+                    let Some(n) = chartv_dll_diff(&case) else { return };
+                    println!("{w}x{h} light {light} ref {pos} {text:?}: {n}");
+                    bad += n;
+                }
+            }
+        }
+        assert_eq!(bad, 0);
+    }
 }

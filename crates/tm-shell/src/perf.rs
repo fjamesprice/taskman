@@ -564,6 +564,7 @@ impl PerfPage {
                     secondary: j.kernel.as_ref().map(|d| Secondary { data: d, dotted: j.sidebar, filled: true }),
                     max: j.max,
                     dpi,
+                    reference: None,
                 };
                 let Some(px) = canvas.draw(&chart) else { continue };
                 let bmp = match bitmaps.get(&(*pw, *ph)) {
@@ -820,7 +821,7 @@ impl Text {
 /// Reads a chart type's colours from the CHARTVIEW theme class (DARKMODE::CHARTVIEW in dark
 /// mode), as `WdcMonitor::RefreshThemeData` opens it and `WdcChart` reads it. Sidebar charts
 /// in dark mode take the palette's colour 2 as background (#292929, measured).
-fn theme_chart_colors(chart_type: usize, sidebar: bool, mode: Mode) -> ChartColors {
+pub(crate) fn theme_chart_colors(chart_type: usize, sidebar: bool, mode: Mode) -> ChartColors {
     let parts = CHART_PARTS[chart_type];
     let dark = mode == Mode::Dark;
     let hc = mode == Mode::HighContrast;
@@ -842,6 +843,10 @@ fn theme_chart_colors(chart_type: usize, sidebar: bool, mode: Mode) -> ChartColo
             line2: color(parts[5], 3802, 0xCF5B26),
             fill2: color(parts[6], 3802, 0xC39705),
             fill2_alpha: fill_alpha(parts[6]),
+            // `_GetScaleReferenceLineColor` (default #A4DE9A) and the text colour that
+            // `SetChartScaleReferenceStyle` reads (TMT_TEXTCOLOR, default #707070).
+            reference: color(parts[7], 3802, 0x9ADEA4),
+            reference_text: color(parts[8], 3803, 0x707070),
         };
         if !theme.is_invalid() {
             let _ = CloseThemeData(theme);
