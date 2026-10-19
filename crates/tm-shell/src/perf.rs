@@ -190,6 +190,8 @@ pub struct PerfPage {
     entry_w: Vec<f32>,
     sb_over: Option<(f32, f32)>,
     tb_over: Option<(f32, f32)>,
+    /// Width of the navigation pane while it lies over the page (DIPs from the window's left).
+    overlay: Option<f32>,
     dirty: bool,
 }
 
@@ -301,6 +303,7 @@ impl PerfPage {
             entry_w: Vec::new(),
             sb_over: None,
             tb_over: None,
+            overlay: None,
             dirty: true,
         })
     }
@@ -369,6 +372,15 @@ impl PerfPage {
                     h.place(windows::Win32::Foundation::RECT::default(), false, &[]);
                 }
             }
+        }
+    }
+
+    /// The navigation pane opened over the page (its width) or closed: the bars, being
+    /// windows, would show through it, so its area is cut out of their region.
+    pub fn set_overlay(&mut self, pane: Option<f32>) {
+        if self.overlay != pane {
+            self.overlay = pane;
+            self.dirty = true;
         }
     }
 
@@ -495,7 +507,10 @@ impl PerfPage {
             (rc, (px(self.tb_scroll), px(view).max(1), px(content) - 1))
         });
         bars.place(v, hb, self.visible);
-        host.place(full, self.visible, bars.rects());
+        let cut = self.overlay.map(|p| px(p - origin.X)).unwrap_or(i32::MIN);
+        let shown: Vec<windows::Win32::Foundation::RECT> =
+            bars.rects().iter().map(|r| windows::Win32::Foundation::RECT { left: r.left.max(cut), ..*r }).filter(|r| r.left < r.right).collect();
+        host.place(full, self.visible, &shown);
     }
 
     pub fn pointer_exited(&mut self) {

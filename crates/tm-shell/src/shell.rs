@@ -1524,9 +1524,11 @@ impl Shell {
         let _ = button.as_ref().map(|b| b.SetVisibility(vis(page && minimal && !self.search_expanded)));
         if !box_on {
             self.update_clear_glyph();
-            // The glass leaves a hole over the toggle button and the search button only.
+            // The glass leaves a hole over the toggle button (48 DIPs, the compact pane) and,
+            // on pages with a search box, the search button.
             let s = window::scale_for(self.hwnd);
-            let hole = if page && minimal { RECT { left: 0, top: 0, right: (120.0 * s).ceil() as i32, bottom: (52.0 * s) as i32 } } else { RECT::default() };
+            let hole_w = if page { 120.0 } else { 48.0 };
+            let hole = if minimal { RECT { left: 0, top: 0, right: (hole_w * s).ceil() as i32, bottom: (52.0 * s) as i32 } } else { RECT::default() };
             window::set_filter_rect(hole);
             window::set_filter_glass(false);
             self.glass.layout(self.hwnd);
@@ -1719,6 +1721,12 @@ impl Shell {
             Ev::PaneOpened(open) => {
                 self.settings.set_bool(keys::IS_NAVIGATION_MENU_OPENED, open);
                 self.save_settings();
+                use tm_xaml::Microsoft::UI::Xaml::Controls::NavigationViewDisplayMode;
+                let overlay = open && !self.nav.DisplayMode().is_ok_and(|m| m == NavigationViewDisplayMode::Expanded);
+                let pane = self.nav.OpenPaneLength().unwrap_or(0.0) as f32;
+                if let Some(Page { content: Content::Perf(pp), .. }) = self.pages.get_mut(&PageId::Performance) {
+                    pp.set_overlay(overlay.then_some(pane));
+                }
             }
             Ev::FilterChanged => self.apply_filter(),
             Ev::ResetFilter => {
