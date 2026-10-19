@@ -53,6 +53,9 @@ pub struct History {
     pub memory: Series,
     /// Per physical disk (index order of the snapshot), active time %.
     pub disks: Vec<Series>,
+    /// Per physical disk, read and write bytes per second.
+    pub disk_read: Vec<Series>,
+    pub disk_write: Vec<Series>,
     /// Per connected adapter (snapshot order), send + receive bits per second.
     pub adapters: Vec<Series>,
     pub gpus: Vec<Series>,
@@ -164,8 +167,12 @@ fn record(h: &mut History, s: &Snapshot) {
     let m = &s.memory;
     h.memory.push(if m.total > 0 { m.in_use as f64 * 100.0 / m.total as f64 } else { 0.0 });
     h.disks.resize(s.disks.len(), Series::default());
+    h.disk_read.resize(s.disks.len(), Series::default());
+    h.disk_write.resize(s.disks.len(), Series::default());
     for (i, d) in s.disks.iter().enumerate() {
         h.disks[i].push(d.active_time);
+        h.disk_read[i].push(d.read_bps);
+        h.disk_write[i].push(d.write_bps);
     }
     let adapters: Vec<_> = s.network.adapters.iter().filter(|a| a.connected).collect();
     h.adapters.resize(adapters.len(), Series::default());

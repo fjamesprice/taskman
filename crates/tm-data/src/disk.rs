@@ -13,7 +13,8 @@ pub struct Disk {
     pub active_time: f64,
     pub read_bps: f64,
     pub write_bps: f64,
-    /// Average response time in ms over the interval's I/Os.
+    /// "Average response time" in ms: the interval's read and write time divided by the
+    /// number of reads alone, or not divided when there were none (`WdcDiskMonitor::Query`).
     pub avg_response_ms: f64,
     pub queue_depth: u32,
 }
@@ -32,7 +33,12 @@ pub struct DiskCollector {
 
 impl DiskCollector {
     pub fn new() -> Self {
-        let disks = (0..32).filter_map(PhysicalDisk::open).map(|disk| DiskState { disk, prev: None }).collect();
+        // File-backed virtual disks are left out, as `ShouldIncludeDisk` does.
+        let disks = (0..32)
+            .filter_map(PhysicalDisk::open)
+            .filter(|d| !crate::diskinfo::excluded(d.facts().bus_type))
+            .map(|disk| DiskState { disk, prev: None })
+            .collect();
         let fs = pcw::Query::new(fsa::SET, "*", fsa::MASK).ok();
         DiskCollector { disks, fs, fs_prev: None, fs_samples: 0 }
     }
@@ -50,10 +56,12 @@ impl DiskCollector {
                     let secs = dt as f64 / 1e7;
                     r.read_bps = (p.BytesRead - q.BytesRead) as f64 / secs;
                     r.write_bps = (p.BytesWritten - q.BytesWritten) as f64 / secs;
-                    let ios = (p.ReadCount - q.ReadCount) as i64 + (p.WriteCount - q.WriteCount) as i64;
-                    if ios > 0 {
-                        r.avg_response_ms = ((p.ReadTime - q.ReadTime) + (p.WriteTime - q.WriteTime)) as f64 / ios as f64 / 1e4;
+                    let mut ms = ((p.WriteTime - q.WriteTime) - q.ReadTime + p.ReadTime) as f64 / 10000.0;
+                    let reads = p.ReadCount.wrapping_sub(q.ReadCount);
+                    if reads != 0 {
+                        ms /= reads as f64;
                     }
+                    r.avg_response_ms = ms.max(0.0);
                 }
             }
             d.prev = Some(p);

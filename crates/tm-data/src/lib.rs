@@ -6,6 +6,7 @@ pub mod collector;
 pub mod cpu;
 pub mod cpuinfo;
 pub mod disk;
+pub mod diskinfo;
 pub mod features;
 pub mod gpu;
 pub mod memory;

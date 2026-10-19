@@ -4,13 +4,16 @@
 //! drawn with Direct2D into one surface. The charts are drawn the original's way, with
 //! GDI/GDI+ (`chartv.rs`), and copied in as bitmaps. Findings: `taskmgr-exe.md` section 15.
 
-use crate::chartv::{self, Canvas, Chart, ChartColors, Grid, Secondary, POINTS};
+use crate::chartv::{self, Canvas, Chart, ChartColors, Grid, Reference, Secondary, POINTS};
 use crate::data::{Series, UiData};
+use crate::scale::{self, AutoScale};
 use crate::gfx::{rect, utf16, Gfx, Surface};
 use crate::theme::{Mode, Palette, Rgba};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tm_data::cpuinfo::CpuStatic;
+use tm_data::diskinfo::DiskStatic;
+use tm_model::NumberFormat;
 use tm_res::{fmt, mui};
 use tm_settings::RefreshRate;
 use tm_xaml::Windows::UI::Xaml::FrameworkElement;
@@ -93,6 +96,8 @@ type Run = (String, f32);
 #[derive(Clone)]
 struct Entry {
     kind: Kind,
+    /// Position of the resource in its snapshot list (disks, adapters, GPUs).
+    slot: usize,
     name: String,
     lines: Vec<Vec<Run>>,
     series: [f64; POINTS],
@@ -124,8 +129,20 @@ struct ChartJob {
     kind: Kind,
     sidebar: bool,
     data: [f64; POINTS],
-    kernel: Option<[f64; POINTS]>,
+    /// The second series and whether it is filled: CPU kernel times (filled), disk writes (a
+    /// dashed line).
+    second: Option<([f64; POINTS], bool)>,
     max: f64,
+    /// Auto-scaled charts: the reference line's position and text.
+    reference: Option<(u16, String)>,
+}
+
+/// One value of the dynamic block: label, value, and for the disk and network speeds the
+/// legend bar in front of them (`TmLegendElement`; true when dashed).
+type Dyn = (String, String, Option<bool>);
+
+fn dy(label: &str, value: String) -> Dyn {
+    (label.to_string(), value, None)
 }
 
 pub struct PerfPage {
@@ -149,6 +166,13 @@ pub struct PerfPage {
     text: Vec<u16>,
     /// chartInfo of the last frame, where a right click offers "Show kernel times".
     chart_info: D2D_RECT_F,
+    /// Static facts of the snapshot's disks, read again when the set of disks changes.
+    disks: Vec<DiskStatic>,
+    /// Transfer-rate chart scale per disk number, from the first time its view was shown.
+    disk_scales: HashMap<u32, AutoScale>,
+    /// Refreshes seen: the original's history position (the slot order of its rings).
+    samples: u64,
+    nf: NumberFormat,
     dirty: bool,
 }
 
@@ -246,8 +270,17 @@ impl PerfPage {
             formats: HashMap::new(),
             text: Vec::new(),
             chart_info: rect(0.0, 0.0, 0.0, 0.0),
+            disks: Vec::new(),
+            disk_scales: HashMap::new(),
+            samples: 0,
+            nf: NumberFormat::from_user_locale(),
             dirty: true,
         })
+    }
+
+    /// `_SetNextScale`: at the Low and Paused speeds the scale goes straight to its target.
+    fn jump_scale(&self) -> bool {
+        matches!(self.rate, RefreshRate::Low | RefreshRate::Paused)
     }
 
     pub fn needs_redraw(&self) -> bool {
@@ -269,14 +302,29 @@ impl PerfPage {
     pub fn set_data(&mut self, d: Arc<UiData>) {
         let new_sample = d.snap.seq != self.last_seq;
         self.last_seq = d.snap.seq;
+        let numbers: Vec<u32> = d.snap.disks.iter().map(|x| x.index).collect();
+        if !numbers.iter().eq(self.disks.iter().map(|x| &x.index)) {
+            self.disks = tm_data::diskinfo::disk_static(&numbers);
+        }
         if new_sample {
             // The grid moves one sample left per new sample (WdcChart::Render unpauses the
             // animation only when the history position changed).
             for (c, _) in self.grids.values_mut() {
                 *c += 1;
             }
+            // Each refresh renders the disk charts created so far and then counts their trend
+            // down (TmTraceControl::ForceRenderUI: WdcMonitor::Render, then DecrementTrend).
+            self.samples += 1;
+            let jump = self.jump_scale();
+            for (num, sc) in self.disk_scales.iter_mut() {
+                if let Some(i) = d.snap.disks.iter().position(|x| x.index == *num) {
+                    let (a, b) = disk_rings(&d, i, self.samples);
+                    sc.render(&scale::DISK_RATE, 0, &a, Some(&b), jump);
+                }
+                sc.decrement();
+            }
         }
-        self.entries = build_entries(&d);
+        self.entries = build_entries(&d, &self.disks);
         if self.selected >= self.entries.len() {
             self.selected = 0;
         }
@@ -457,7 +505,7 @@ impl PerfPage {
                 fills.push((rect(r.left, r.top, r.right.min(SB_VIEW_R), r.bottom), sel_fill));
             }
             let ch = chart_h(e);
-            jobs.push(ChartJob { key: format!("sb{i}"), r: rect(r.left + 10.0, r.top + 10.0, r.left + 70.0, r.top + 10.0 + ch), kind: e.kind, sidebar: true, data: e.series, kernel: None, max: e.max });
+            jobs.push(ChartJob { key: format!("sb{i}"), r: rect(r.left + 10.0, r.top + 10.0, r.left + 70.0, r.top + 10.0 + ch), kind: e.kind, sidebar: true, data: e.series, second: None, max: e.max, reference: None });
             let tx = r.left + SB_TEXT_X;
             // The value lines are drawn 1 px right of their elements (measured).
             texts.push(Text::new(&e.name, 16.0, tx, r.top + 5.0, SB_VIEW_R, primary));
@@ -486,6 +534,7 @@ impl PerfPage {
             // Info blocks: as tall as the taller of the two.
             let stat_h = statics.len() as f32 * STAT_ROW;
             let dyn_h = dynamic.len() as f32 * DYN_ROW - 8.0;
+            let legend = legend_color(pal.mode);
             let info_h = dyn_h.max(stat_h).ceil();
             let info_top = (h - PAD_B - info_h).floor();
             let chart_bottom = info_top - INFO_GAP;
@@ -495,7 +544,20 @@ impl PerfPage {
             let mut y = info_top;
             for row in &dynamic {
                 let mut x = inner;
-                for (label, value) in row {
+                for (label, value, dashed) in row {
+                    // The legend bar: 2 px wide, from 3 px under the label's top to the end of
+                    // the value (40 px), solid or in 3 px dashes; the text starts 8 px further.
+                    if let Some(dashed) = dashed {
+                        if *dashed {
+                            for k in 0..7 {
+                                let t = y + 3.0 + 6.0 * k as f32;
+                                fills.push((rect(x, t, x + 2.0, t + 3.0), legend));
+                            }
+                        } else {
+                            fills.push((rect(x, y + 3.0, x + 2.0, y + 43.0), legend));
+                        }
+                        x += 8.0;
+                    }
                     let cw = self.measure(gfx, label, 12.0).max(self.measure(gfx, value, VALUE_FONT)).ceil();
                     texts.push(Text::new(label, 12.0, x, y, x + cw + 1.0, secondary));
                     texts.push(Text::new(value, VALUE_FONT, x, y + DYN_LABEL_H, x + cw + 1.0, primary));
@@ -561,10 +623,10 @@ impl PerfPage {
                     colors: *colors,
                     grid: *grid,
                     data: &j.data,
-                    secondary: j.kernel.as_ref().map(|d| Secondary { data: d, dotted: j.sidebar, filled: true }),
+                    secondary: j.second.as_ref().map(|(d, filled)| Secondary { data: d, dotted: j.sidebar, filled: *filled }),
                     max: j.max,
                     dpi,
-                    reference: None,
+                    reference: j.reference.as_ref().map(|(pos, text)| Reference { pos: *pos, text }),
                 };
                 let Some(px) = canvas.draw(&chart) else { continue };
                 let bmp = match bitmaps.get(&(*pw, *ph)) {
@@ -616,7 +678,7 @@ impl PerfPage {
     }
 
     /// Title, resource name, dynamic rows (label, value) and static rows of the view.
-    fn details(&self, e: &Entry, d: &UiData) -> (String, String, Vec<Vec<(String, String)>>, Vec<(String, String)>) {
+    fn details(&self, e: &Entry, d: &UiData) -> (String, String, Vec<Vec<Dyn>>, Vec<(String, String)>) {
         let s = &d.snap;
         match e.kind {
             Kind::Cpu => {
@@ -624,9 +686,9 @@ impl PerfPage {
                 let st = self.cpu.clone().unwrap_or_default();
                 let cache = |b: u64| if b >= 1048576 { format!("{:.1} MB", b as f64 / 1048576.0) } else { format!("{} KB", b / 1024) };
                 let dynamic = vec![
-                    vec![(mui(34270).into(), pct(c.utilization)), (mui(34271).into(), format!("{:.2} GHz", c.speed_ghz))],
-                    vec![(mui(34273).into(), c.process_count.to_string()), (mui(34274).into(), c.thread_count.to_string()), (mui(34275).into(), c.handle_count.to_string())],
-                    vec![(mui(34272).into(), duration(c.uptime_100ns))],
+                    vec![dy(mui(34270), pct(c.utilization)), dy(mui(34271), format!("{:.2} GHz", c.speed_ghz))],
+                    vec![dy(mui(34273), c.process_count.to_string()), dy(mui(34274), c.thread_count.to_string()), dy(mui(34275), c.handle_count.to_string())],
+                    vec![dy(mui(34272), duration(c.uptime_100ns))],
                 ];
                 let mut statics = vec![
                     (mui(34250).to_string(), format!("{:.2} GHz", st.max_mhz as f64 / 1000.0)),
@@ -648,9 +710,9 @@ impl PerfPage {
                 let m = &s.memory;
                 let in_use = if m.compression_enabled { format!("{} ({})", bytes_text(m.in_use), bytes_text(m.compressed_in_use)) } else { bytes_text(m.in_use) };
                 let dynamic = vec![
-                    vec![(mui(34399).into(), in_use), (mui(34352).into(), bytes_text(m.available))],
-                    vec![(mui(34354).into(), pair_text(m.committed, m.commit_limit)), (mui(34353).into(), bytes_text(m.cached))],
-                    vec![(mui(34356).into(), bytes_text(m.paged_pool)), (mui(34358).into(), bytes_text(m.nonpaged_pool))],
+                    vec![dy(mui(34399), in_use), dy(mui(34352), bytes_text(m.available))],
+                    vec![dy(mui(34354), pair_text(m.committed, m.commit_limit)), dy(mui(34353), bytes_text(m.cached))],
+                    vec![dy(mui(34356), bytes_text(m.paged_pool)), dy(mui(34358), bytes_text(m.nonpaged_pool))],
                 ];
                 let statics = vec![
                     (mui(34349).to_string(), fmt(mui(48192), &[&m.ram_speed.to_string()]).replace("%u", &m.ram_speed.to_string())),
@@ -660,7 +722,25 @@ impl PerfPage {
                 ];
                 (mui(33855).into(), format!("{} {}", bytes_text(m.installed.max(m.total)), memory_type_name(m.memory_type)), dynamic, statics)
             }
-            _ => (e.name.clone(), String::new(), vec![e.lines.iter().map(|l| (String::new(), l.iter().map(|r| r.0.as_str()).collect::<String>())).collect()], Vec::new()),
+            Kind::Disk => {
+                // AtmDiskView::Update (dynamic) and ResetStaticContent (static).
+                let disk = s.disks.get(e.slot).cloned().unwrap_or_default();
+                let st = self.disks.iter().find(|x| x.index == disk.index).cloned().unwrap_or_default();
+                let dynamic = vec![
+                    vec![dy(mui(34461), pct(disk.active_time)), dy(mui(34459), ms_text(&self.nf, disk.avg_response_ms))],
+                    vec![(mui(34457).to_string(), speed_text(&self.nf, disk.read_bps), Some(false)), (mui(34458).to_string(), speed_text(&self.nf, disk.write_bps), Some(true))],
+                ];
+                let mut statics = Vec::new();
+                if st.capacity > 0 {
+                    statics.push((mui(34453).to_string(), size_text(&self.nf, st.capacity)));
+                }
+                statics.push((mui(34454).to_string(), size_text(&self.nf, st.formatted)));
+                statics.push((mui(34455).to_string(), mui(if st.system { 32280 } else { 32281 }).to_string()));
+                statics.push((mui(34456).to_string(), mui(if st.page_file { 32280 } else { 32281 }).to_string()));
+                statics.push((mui(34451).to_string(), disk_type_text(&st)));
+                (e.name.clone(), st.name.clone(), dynamic, statics)
+            }
+            _ => (e.name.clone(), String::new(), vec![e.lines.iter().map(|l| dy("", l.iter().map(|r| r.0.as_str()).collect::<String>())).collect()], Vec::new()),
         }
     }
 
@@ -706,7 +786,7 @@ impl PerfPage {
                     let y0 = top + ((row as f32 * (gh + 4.0)) / rows as f32).floor();
                     let y1 = top + (((row + 1) as f32 * (gh + 4.0)) / rows as f32).floor() - 4.0;
                     let kernel = self.kernel_times.then(|| h.per_cpu_kernel[k].points());
-                    jobs.push(ChartJob { key: format!("cpu{k}"), r: rect(x0, y0, x1, y1), kind: Kind::Cpu, sidebar: false, data: h.per_cpu[k].points(), kernel, max: 100.0 });
+                    jobs.push(ChartJob { key: format!("cpu{k}"), r: rect(x0, y0, x1, y1), kind: Kind::Cpu, sidebar: false, data: h.per_cpu[k].points(), second: kernel.map(|k| (k, true)), max: 100.0, reference: None });
                 }
             }
             Kind::Cpu => {
@@ -714,7 +794,7 @@ impl PerfPage {
                 texts.push(Text::right(mui(33836), 11.0, left, CHART_Y, right, secondary));
                 let cb = bottom - LABEL_H - 2.0;
                 let kernel = self.kernel_times.then(|| h.cpu_kernel.points());
-                jobs.push(ChartJob { key: "cpu".into(), r: rect(left, CHART_Y + LABEL_H + 3.0, right, cb), kind: Kind::Cpu, sidebar: false, data: e.series, kernel, max: 100.0 });
+                jobs.push(ChartJob { key: "cpu".into(), r: rect(left, CHART_Y + LABEL_H + 3.0, right, cb), kind: Kind::Cpu, sidebar: false, data: e.series, second: kernel.map(|k| (k, true)), max: 100.0, reference: None });
                 texts.push(Text::new(rate_label, 11.0, left, cb + 2.0, right, secondary));
                 texts.push(Text::right(mui(33824), 11.0, left, cb + 2.0, right, secondary));
             }
@@ -727,7 +807,7 @@ impl PerfPage {
                 let bar_top = bottom - 84.0;
                 let rate_y = bar_top - 6.0 - LABEL_H;
                 let cb = rate_y - 2.0;
-                jobs.push(ChartJob { key: "mem".into(), r: rect(left, CHART_Y + LABEL_H + 3.0, right, cb), kind: Kind::Memory, sidebar: false, data: e.series, kernel: None, max: 100.0 });
+                jobs.push(ChartJob { key: "mem".into(), r: rect(left, CHART_Y + LABEL_H + 3.0, right, cb), kind: Kind::Memory, sidebar: false, data: e.series, second: None, max: 100.0, reference: None });
                 texts.push(Text::new(rate_label, 11.0, left, rate_y, right, secondary));
                 texts.push(Text::right(mui(33818), 11.0, left, rate_y, right, secondary));
                 texts.push(Text::new(mui(34361), 11.0, left, bar_top, right, secondary));
@@ -757,10 +837,52 @@ impl PerfPage {
                     x += wseg;
                 }
             }
+            Kind::Disk => {
+                // disk_chart: the active time chart, then the transfer rate chart, 67 px high
+                // (secondaryChart 67rp), each with a 13 px title row 3 px above it and a rate
+                // label row 2 px under it; 6 px between the first label row and the second title.
+                let num = d.snap.disks.get(e.slot).map(|x| x.index).unwrap_or(0);
+                let rate_label_y = bottom - LABEL_H;
+                let rate_bottom = rate_label_y - 2.0;
+                let rate_top = rate_bottom - 67.0;
+                let rate_title_y = rate_top - LABEL_H - 3.0;
+                let time_label_y = rate_title_y - 6.0 - LABEL_H;
+                texts.push(Text::new(mui(34461), 11.0, left, CHART_Y, right, secondary));
+                texts.push(Text::right(mui(34462), 11.0, left, CHART_Y, right, secondary));
+                jobs.push(ChartJob { key: format!("diskt{num}"), r: rect(left, CHART_Y + LABEL_H + 3.0, right, time_label_y - 2.0), kind: Kind::Disk, sidebar: false, data: e.series, second: None, max: 100.0, reference: None });
+                texts.push(Text::new(rate_label, 11.0, left, time_label_y, right, secondary));
+                texts.push(Text::right(mui(34478), 11.0, left, time_label_y, right, secondary));
+                // The chart is created when the view is first shown and rendered at once.
+                if !self.disk_scales.contains_key(&num) {
+                    let mut sc = AutoScale::default();
+                    let (a, b) = disk_rings(d, e.slot, self.samples);
+                    sc.render(&scale::DISK_RATE, 0, &a, Some(&b), self.jump_scale());
+                    self.disk_scales.insert(num, sc);
+                }
+                let sc = scale::DISK_RATE[self.disk_scales[&num].current.unwrap_or(0)];
+                texts.push(Text::new(mui(34460), 11.0, left, rate_title_y, right, secondary));
+                texts.push(Text::right(mui(sc.label), 11.0, left, rate_title_y, right, secondary));
+                let f = sc.factor();
+                let read = h.disk_read.get(e.slot).map(Series::points).unwrap_or([0.0; POINTS]).map(|v| v * f);
+                let write = h.disk_write.get(e.slot).map(Series::points).unwrap_or([0.0; POINTS]).map(|v| v * f);
+                let text = if sc.reference != 0 { mui(sc.reference).to_string() } else { String::new() };
+                jobs.push(ChartJob {
+                    key: format!("diskr{num}"),
+                    r: rect(left, rate_top, right, rate_bottom),
+                    kind: Kind::Disk,
+                    sidebar: false,
+                    data: read,
+                    second: Some((write, false)),
+                    max: 100.0,
+                    reference: Some((sc.pos, text)),
+                });
+                texts.push(Text::new(rate_label, 11.0, left, rate_label_y, right, secondary));
+                texts.push(Text::right(mui(34478), 11.0, left, rate_label_y, right, secondary));
+            }
             _ => {
                 texts.push(Text::new(over_title, 11.0, left, CHART_Y, right, secondary));
                 let cb = bottom - LABEL_H - 2.0;
-                jobs.push(ChartJob { key: format!("{:?}", e.kind), r: rect(left, CHART_Y + LABEL_H + 3.0, right, cb), kind: e.kind, sidebar: false, data: e.series, kernel: None, max: e.max });
+                jobs.push(ChartJob { key: format!("{:?}", e.kind), r: rect(left, CHART_Y + LABEL_H + 3.0, right, cb), kind: e.kind, sidebar: false, data: e.series, second: None, max: e.max, reference: None });
                 texts.push(Text::new(rate_label, 11.0, left, cb + 2.0, right, secondary));
             }
         }
@@ -874,12 +996,90 @@ fn memory_bar_colors(mode: Mode) -> [Rgba; 4] {
     }
 }
 
-fn build_entries(d: &UiData) -> Vec<Entry> {
+/// The disk's read and write histories in the original's ring slot order.
+fn disk_rings(d: &UiData, slot: usize, samples: u64) -> ([f64; POINTS], [f64; POINTS]) {
+    let h = &d.history;
+    let a = h.disk_read.get(slot).map(Series::points).unwrap_or([0.0; POINTS]);
+    let b = h.disk_write.get(slot).map(Series::points).unwrap_or([0.0; POINTS]);
+    (scale::ring(&a, samples), scale::ring(&b, samples))
+}
+
+/// `TmPrintOrFormatBuffer`: `%.1f`, then `GetNumberFormatW` with `digits` decimals.
+fn tm_print(nf: &NumberFormat, v: f64, digits: u32) -> String {
+    nf.number(&format!("{v:.1}"), digits, 1)
+}
+
+/// A size in bytes as the Disk view shows it: whole MB through `DashboardResourceValuePicker`.
+fn size_text(nf: &NumberFormat, bytes: u64) -> String {
+    let (v, d, u) = mb_value((bytes / 1048576) as f64);
+    format!("{} {u}", tm_print(nf, v, d as u32))
+}
+
+/// Read and write speed (`AtmBaseView::GetBestFitUnit` with the scale table at 0x1402e5df0):
+/// KB/s up to 999999 B/s, then MB/s and GB/s, in powers of 1000; one decimal from 0.05 to
+/// below 100.
+fn speed_text(nf: &NumberFormat, bps: f64) -> String {
+    const SCALES: [(f64, f64, u32); 3] = [(999999.0, 0.001, 32880), (999999999.0, 1e-6, 32881), (999999999999.0, 1e-9, 32882)];
+    let i = if bps == 0.0 { 0 } else { SCALES.iter().position(|s| bps <= s.0).unwrap_or(0) };
+    let v = bps * SCALES[i].1;
+    let digits = (0.05..100.0).contains(&v) as u32;
+    fmt(mui(34563), &[&tm_print(nf, v, digits), mui(SCALES[i].2)])
+}
+
+/// Average response time: "%s ms", one decimal from 0.05 to below 99.95.
+fn ms_text(nf: &NumberFormat, ms: f64) -> String {
+    let digits = (0.05..99.95).contains(&ms) as u32;
+    mui(34466).replace("%s", &tm_print(nf, ms, digits))
+}
+
+/// "Disk 0 (C: D:)", or "Disk 0" when the disk has no drive (`AtmDiskView::GetDisplayName`).
+fn disk_name(index: u32, st: Option<&DiskStatic>) -> String {
+    match st.and_then(|s| s.drives.as_deref()) {
+        Some(drives) => fmt(mui(34450), &[&index.to_string(), drives]),
+        None => mui(34463).replace("%d", &index.to_string()),
+    }
+}
+
+/// `AtmDiskView::SetDiskType`: the type ("SSD"), with the bus in parentheses when both are
+/// known ("SSD (NVMe)"); bus names from `_GetDiskBusTypeResourceId`'s map.
+fn disk_type_text(st: &DiskStatic) -> String {
+    let kind = mui(match st.kind {
+        1 => 34470,
+        2 => 34469,
+        3 => 34471,
+        4 => 34474,
+        5 => 34473,
+        6 => 34472,
+        _ => 34477,
+    });
+    if st.kind == 0 || st.bus == 0 {
+        return kind.to_string();
+    }
+    let bus = match st.bus {
+        1..=14 => 48271 + st.bus,
+        15 => 48285,
+        16..=19 => 48270 + st.bus,
+        _ => 34477,
+    };
+    fmt(mui(48304), &[kind, mui(bus)])
+}
+
+/// Legend bars of the disk and network speeds (`TmLegendElement::LoadColors`): dark mode
+/// takes entry 2 of the table at 0x1402e9f10 (#218B8B).
+fn legend_color(mode: Mode) -> Rgba {
+    match mode {
+        Mode::Dark => Rgba::from_colorref(0x8B8B21),
+        _ => Rgba::from_colorref(0xCFB86C),
+    }
+}
+
+fn build_entries(d: &UiData, disks: &[DiskStatic]) -> Vec<Entry> {
     let s = &d.snap;
     let mut items = Vec::new();
     let c = &s.cpu;
     items.push(Entry {
         kind: Kind::Cpu,
+        slot: 0,
         name: mui(33845).to_string(),
         lines: vec![vec![(pct(c.utilization), 0.0), (format!("{:.2} GHz", c.speed_ghz), 5.0)]],
         series: d.history.cpu.points(),
@@ -889,16 +1089,20 @@ fn build_entries(d: &UiData) -> Vec<Entry> {
     let load = if m.total > 0 { m.in_use as f64 * 100.0 / m.total as f64 } else { 0.0 };
     items.push(Entry {
         kind: Kind::Memory,
+        slot: 0,
         name: mui(33855).to_string(),
         lines: vec![vec![(format!("{} ({})", pair_text(m.in_use, m.total), pct(load)), 0.0)]],
         series: d.history.memory.points(),
         max: 100.0,
     });
     for (i, disk) in s.disks.iter().enumerate() {
+        // AddSidebarEntry and SidebarRender: the name, the type line and "%.0f%%".
+        let st = disks.iter().find(|x| x.index == disk.index);
         items.push(Entry {
             kind: Kind::Disk,
-            name: format!("{} {}", mui(33847), disk.index),
-            lines: vec![vec![(String::new(), 0.0)], vec![(pct(disk.active_time), 0.0)]],
+            slot: i,
+            name: disk_name(disk.index, st),
+            lines: vec![vec![(st.map(disk_type_text).unwrap_or_default(), 0.0)], vec![(format!("{:.0}%", disk.active_time), 0.0)]],
             series: d.history.disks.get(i).map(Series::points).unwrap_or([0.0; POINTS]),
             max: 100.0,
         });
@@ -910,6 +1114,7 @@ fn build_entries(d: &UiData) -> Vec<Entry> {
         let kind = if a.if_type == 71 { mui(34694) } else { mui(34693) };
         items.push(Entry {
             kind: Kind::Network,
+            slot: i,
             name: kind.to_string(),
             lines: vec![vec![(a.alias.clone(), 0.0)], vec![(format!("S: {} R: {}", kbps(a.send_bps * 8.0), kbps(a.receive_bps * 8.0)), 0.0)]],
             series,
@@ -919,6 +1124,7 @@ fn build_entries(d: &UiData) -> Vec<Entry> {
     for (i, g) in s.gpu.adapters.iter().enumerate() {
         items.push(Entry {
             kind: Kind::Gpu,
+            slot: i,
             name: format!("{} {}", mui(33860), g.index),
             lines: vec![vec![(g.max_engine.clone(), 0.0)], vec![(pct(g.utilization), 0.0)]],
             series: d.history.gpus.get(i).map(Series::points).unwrap_or([0.0; POINTS]),
