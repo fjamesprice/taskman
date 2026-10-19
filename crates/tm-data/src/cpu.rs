@@ -121,6 +121,12 @@ pub fn cpu_monitor_values(p: &ProcessorPcw) -> CpuMonitorValues {
             out.per_cpu.push((cur.name.clone(), busy, kernel, cur.v[pi::PARKING_STATUS as usize] != 0));
         }
     }
+    // Processor order ("group,number" compared as numbers), the order of the logical charts.
+    let key = |n: &str| {
+        let mut it = n.split(',').map(|p| p.parse::<u32>().unwrap_or(u32::MAX));
+        (it.next().unwrap_or(0), it.next().unwrap_or(0))
+    };
+    out.per_cpu.sort_by_key(|p| key(&p.0));
     out
 }
 

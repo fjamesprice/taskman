@@ -1,59 +1,160 @@
-//! Minimal Performance page (phase 2): a sidebar of resources (CPU, Memory, each disk, each
-//! connected adapter, each GPU) with sparklines and summary values, and the selected
-//! resource's 60-second chart with its main numbers. Everything is drawn with Direct2D into
-//! one composition surface, as the original draws this page with DirectUI. Full parity
-//! (logical processor grid, memory composition, every detail field) is phase 4.
+//! Performance page: the sidebar of resources (`performancetab_graphs`) and the selected
+//! resource's view (`performancetab_tables`), laid out with the original's DirectUI measures
+//! (UIFILE 30001 plus the element rectangles of the real app read over UI Automation) and
+//! drawn with Direct2D into one surface. The charts are drawn the original's way, with
+//! GDI/GDI+ (`chartv.rs`), and copied in as bitmaps. Findings: `taskmgr-exe.md` section 15.
 
-use crate::data::{Series, UiData, HISTORY};
+use crate::chartv::{self, Canvas, Chart, ChartColors, Grid, Secondary, POINTS};
+use crate::data::{Series, UiData};
 use crate::gfx::{rect, utf16, Gfx, Surface};
-use crate::theme::{Palette, Rgba};
+use crate::theme::{Mode, Palette, Rgba};
+use std::collections::HashMap;
 use std::sync::Arc;
+use tm_data::cpuinfo::CpuStatic;
 use tm_res::{fmt, mui};
+use tm_settings::RefreshRate;
 use tm_xaml::Windows::UI::Xaml::FrameworkElement;
-use windows::core::Result;
-use windows::Win32::Graphics::Direct2D::Common::{D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN};
-use windows_numerics::Vector2 as D2D_POINT_2F;
-fn pt2(x: f32, y: f32) -> D2D_POINT_2F {
-    D2D_POINT_2F { X: x, Y: y }
-}
+use windows::core::{w, Result};
+use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
-use windows_numerics::Vector2;
+use windows::Win32::UI::Controls::{CloseThemeData, GetThemeColor, GetThemeInt, OpenThemeData, THEME_PROPERTY_SYMBOL_ID};
 
-const SIDEBAR_W: f32 = 240.0;
-const ITEM_H: f32 = 68.0;
+// Geometry in DIPs, relative to the page host (the content area under the command bar,
+// frame x 242 / y 104 at 100 %). Sidebar page: 1 px in, 218 wide; its scroll viewer
+// (rect(3rp,7rp,0,0)) shows 210 px (an 8 px divider graphic follows); buttons 204 wide
+// (padding rect(10rp,5rp,9rp,10rp)); charts 60 x 40, or 60 x 46 with three text lines.
+const SB_X: f32 = 1.0;
+const SB_W: f32 = 218.0;
+const SB_VIEW_R: f32 = SB_X + 210.0;
+const BTN_X: f32 = SB_X + 3.0;
+const BTN_Y: f32 = 7.0;
+const BTN_W: f32 = 204.0;
+const SB_TEXT_X: f32 = 80.0;
+/// Tables page: from the sidebar's right edge to the host's right edge; its content
+/// (`detailInfo`, rect(0rp,10rp,24rp,20rp) inside a 17 px left padding).
+const TB_X: f32 = SB_X + SB_W;
+const PAD_L: f32 = 17.0;
+const PAD_R: f32 = 24.0;
+const PAD_B: f32 = 20.0;
+const TITLE_Y: f32 = 10.0;
+const TITLE_H: f32 = 38.0;
+/// chartInfo starts 5 px under the title row and ends 10 px over the info blocks.
+const CHART_Y: f32 = TITLE_Y + TITLE_H + 5.0;
+const INFO_GAP: f32 = 10.0;
+/// Dynamic block: label rows 15 px, value rows 28 px, 8 px between the pairs, 20 px between
+/// columns; static block: 18 px rows, 10 px in and 10 px between label and value columns.
+const DYN_LABEL_H: f32 = 15.0;
+const DYN_VALUE_H: f32 = 28.0;
+const DYN_ROW: f32 = DYN_LABEL_H + DYN_VALUE_H + 8.0;
+const DYN_GAP: f32 = 20.0;
+const STAT_ROW: f32 = 18.0;
+/// Chart titles and min/max labels: 13 px rows, the chart 3 px under the title.
+const LABEL_H: f32 = 13.0;
+/// The title and the dynamic values: the theme's parts 14 and 19 give 29 and 21 px fonts
+/// and the elements are laid out for those, but the glyphs on screen are those of 28 and
+/// 20 px (measured: "CPU" 49 px wide, "4.75 GHz" 79).
+const TITLE_FONT: f32 = 28.0;
+const VALUE_FONT: f32 = 20.0;
+/// Vertical offset of the drawn text in its box (none with GDI-classic measuring).
+const TEXT_DY: f32 = 0.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Kind {
+    Cpu,
+    Memory,
+    Disk,
+    Network,
+    Gpu,
+}
+
+impl Kind {
+    /// CHART_TYPE, the row of the chart theme-part table at 0x1402e2190.
+    fn chart_type(self) -> usize {
+        match self {
+            Kind::Cpu => 0,
+            Kind::Memory => 1,
+            Kind::Disk => 2,
+            Kind::Network => 3,
+            Kind::Gpu => 4,
+        }
+    }
+}
+
+/// CHARTVIEW parts per chart type: background, border, grid, line, fill, second line,
+/// second fill, scale reference line, its text (`DAT_1402e2190`, 9 ints a row).
+const CHART_PARTS: [[i32; 9]; 5] =
+    [[1, 2, 3, 4, 5, 6, 7, 35, 36], [8, 9, 10, 11, 12, 13, 14, 37, 38], [15, 16, 17, 18, 19, 20, 21, 39, 40], [22, 23, 24, 25, 26, 27, 28, 41, 42], [43, 44, 45, 46, 47, 48, 49, 50, 51]];
+
+/// One text run of a sidebar line: text and the run's left padding (the CPU speed and GPU
+/// temperature elements have rect(5rp,0,0,0)).
+type Run = (String, f32);
 
 #[derive(Clone)]
-struct Item {
-    title: String,
-    subtitle: String,
-    value: String,
-    series: Series,
-    /// Full scale of the series (100 for percentages, or the max seen for throughput).
-    scale: f64,
-    color: fn(&Palette) -> Rgba,
-    /// Main panel: (label, value) pairs.
-    stats: Vec<(String, String)>,
-    chart_label: String,
+struct Entry {
+    kind: Kind,
+    name: String,
+    lines: Vec<Vec<Run>>,
+    series: [f64; POINTS],
+    max: f64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CpuMode {
+    Overall,
+    Logical,
+    Numa,
+}
+
+impl CpuMode {
+    /// `CpuMode` in settings.json: 0 overall, 1 logical processors, 2 NUMA nodes.
+    pub fn from_setting(v: Option<u64>) -> Self {
+        match v {
+            Some(1) => CpuMode::Logical,
+            Some(2) => CpuMode::Numa,
+            _ => CpuMode::Overall,
+        }
+    }
+}
+
+struct ChartBitmap {
+    bmp: ID2D1Bitmap1,
+    w: i32,
+    h: i32,
+}
+
+/// A chart to draw this frame: key, rectangle in DIPs, what to draw.
+struct ChartJob {
+    key: String,
+    r: D2D_RECT_F,
+    kind: Kind,
+    sidebar: bool,
+    data: [f64; POINTS],
+    kernel: Option<[f64; POINTS]>,
+    max: f64,
 }
 
 pub struct PerfPage {
     surface: Surface,
     data: Option<Arc<UiData>>,
     selected: usize,
-    items: Vec<Item>,
+    hover: Option<usize>,
+    entries: Vec<Entry>,
+    cpu: Option<CpuStatic>,
+    cpu_mode: CpuMode,
+    kernel_times: bool,
+    rate: RefreshRate,
+    canvas: Canvas,
+    bitmaps: HashMap<String, ChartBitmap>,
+    /// Each chart's last frame, drawn over by the next one (see `Canvas::draw`).
+    frames: HashMap<String, Vec<u8>>,
+    /// Grid animation counters per main chart: (counter, interval it was counted for).
+    grids: HashMap<String, (u32, u32)>,
+    last_seq: u64,
+    colors: HashMap<(usize, bool, u8), ChartColors>,
+    formats: HashMap<(u32, i32), IDWriteTextFormat>,
     text: Vec<u16>,
     dirty: bool,
-}
-
-fn gb(b: u64) -> f64 {
-    b as f64 / 1073741824.0
-}
-
-fn bits(bps: f64) -> String {
-    // Throughput shown with the largest unit that keeps the number >= 1, one decimal.
-    let (v, u) = if bps >= 1e9 { (bps / 1e9, "Gbps") } else if bps >= 1e6 { (bps / 1e6, "Mbps") } else { (bps / 1e3, "Kbps") };
-    format!("{v:.1} {u}")
 }
 
 fn duration(t100ns: i64) -> String {
@@ -61,9 +162,91 @@ fn duration(t100ns: i64) -> String {
     format!("{}:{:02}:{:02}:{:02}", s / 86400, (s / 3600) % 24, (s / 60) % 60, s % 60)
 }
 
+/// `AtmBaseView::DashboardResourceValuePicker` for a value in MB: MB below 1024 (one decimal
+/// between 0.1 and 100), GB below 1024 GB, then TB, PB; one decimal below 100.
+fn mb_value(mb: f64) -> (f64, usize, &'static str) {
+    let r = (mb + 0.5) as u64;
+    if r < 1024 {
+        (mb, if mb < 100.0 && mb > 0.1 { 1 } else { 0 }, "MB")
+    } else if r < 0x10_0000 {
+        let v = mb / 1024.0;
+        (v, (v < 100.0) as usize, "GB")
+    } else if r < 0x4000_0000 {
+        let v = mb / 1048576.0;
+        (v, (v < 100.0) as usize, "TB")
+    } else {
+        let v = mb / 1073741824.0;
+        (v, (v < 100.0) as usize, "PB")
+    }
+}
+
+fn bytes_text(b: u64) -> String {
+    let (v, d, u) = mb_value(b as f64 / 1048576.0);
+    format!("{v:.d$} {u}")
+}
+
+/// "a/b GB": both in the unit of `b` (`MatchResourceUnit`, one decimal below 1).
+fn pair_text(a: u64, b: u64) -> String {
+    let (vb, db, u) = mb_value(b as f64 / 1048576.0);
+    let scale = match u {
+        "MB" => 1.0,
+        "GB" => 1024.0,
+        "TB" => 1048576.0,
+        _ => 1073741824.0,
+    };
+    let va = a as f64 / 1048576.0 / scale;
+    let da = if va < 1.0 { 1 } else { db };
+    format!("{va:.da$}/{vb:.db$} {u}")
+}
+
+/// SMBIOS type 17 memory type and form factor names, the original's tables at 0x14041a070
+/// and 0x419dc0 (code, name).
+fn memory_type_name(t: u8) -> &'static str {
+    const T: [&str; 36] = [
+        "", "Other", "Unknown", "DRAM", "EDRAM", "VRAM", "SRAM", "RAM", "ROM", "FLASH", "EEPROM", "FEPROM", "EPROM", "CDRAM", "3DRAM", "SDRAM", "SGRAM", "RDRAM", "DDR", "DDR2", "DDR2 FB-DIMM", "Reserved", "Reserved",
+        "Reserved", "DDR3", "FBD2", "DDR4", "LPDDR", "LPDDR2", "LPDDR3", "LPDDR4", "Logical non-volatile device", "HBM", "HBM2", "DDR5", "LPDDR5",
+    ];
+    match t {
+        0x24 => "HBM3",
+        1..=0x23 => T[t as usize],
+        _ => "Not Found",
+    }
+}
+
+fn form_factor_name(f: u8) -> &'static str {
+    const F: [&str; 18] = ["", "Other", "Unknown", "SIMM", "SIP", "Chip", "DIP", "ZIP", "Proprietary Card", "DIMM", "TSOP", "Row of chips", "RIMM", "SODIMM", "SRIMM", "FB-DIMM", "Die", "CAMM"];
+    match f {
+        1..=0x11 => F[f as usize],
+        _ => "Not Found",
+    }
+}
+
+fn pct(v: f64) -> String {
+    format!("{}%", v.round() as i64)
+}
+
 impl PerfPage {
-    pub fn new(gfx: &Gfx, host: &FrameworkElement) -> Result<Self> {
-        Ok(PerfPage { surface: Surface::new(gfx, host)?, data: None, selected: 0, items: Vec::new(), text: Vec::new(), dirty: true })
+    pub fn new(gfx: &Gfx, host: &FrameworkElement, cpu_mode: CpuMode, kernel_times: bool) -> Result<Self> {
+        Ok(PerfPage {
+            surface: Surface::new_opaque(gfx, host)?,
+            data: None,
+            selected: 0,
+            hover: None,
+            entries: Vec::new(),
+            cpu: None,
+            cpu_mode,
+            kernel_times,
+            rate: RefreshRate::Normal,
+            canvas: Canvas::new(),
+            bitmaps: HashMap::new(),
+            frames: HashMap::new(),
+            grids: HashMap::new(),
+            last_seq: 0,
+            colors: HashMap::new(),
+            formats: HashMap::new(),
+            text: Vec::new(),
+            dirty: true,
+        })
     }
 
     pub fn needs_redraw(&self) -> bool {
@@ -71,267 +254,594 @@ impl PerfPage {
     }
 
     pub fn invalidate(&mut self) {
+        self.colors.clear();
         self.dirty = true;
     }
 
+    pub fn set_rate(&mut self, r: RefreshRate) {
+        if self.rate != r {
+            self.rate = r;
+            self.dirty = true;
+        }
+    }
+
     pub fn set_data(&mut self, d: Arc<UiData>) {
-        self.items = build_items(&d);
-        if self.selected >= self.items.len() {
+        let new_sample = d.snap.seq != self.last_seq;
+        self.last_seq = d.snap.seq;
+        if new_sample {
+            // The grid moves one sample left per new sample (WdcChart::Render unpauses the
+            // animation only when the history position changed).
+            for (c, _) in self.grids.values_mut() {
+                *c += 1;
+            }
+        }
+        self.entries = build_entries(&d);
+        if self.selected >= self.entries.len() {
             self.selected = 0;
         }
         self.data = Some(d);
         self.dirty = true;
     }
 
-    /// Pointer press in host coordinates: selects a sidebar item.
+    fn entry_rects(&self) -> Vec<D2D_RECT_F> {
+        let mut y = BTN_Y;
+        self.entries
+            .iter()
+            .map(|e| {
+                let h = 5.0 + chart_h(e) + 5.0 + 10.0;
+                let r = rect(BTN_X, y, BTN_X + BTN_W, y + h);
+                y += h;
+                r
+            })
+            .collect()
+    }
+
+    fn hit(&self, x: f32, y: f32) -> Option<usize> {
+        if x < SB_X || x >= SB_VIEW_R {
+            return None;
+        }
+        self.entry_rects().iter().position(|r| x >= r.left && x < r.right && y >= r.top && y < r.bottom)
+    }
+
+    /// Pointer press in host coordinates: selects a sidebar entry.
     pub fn pointer_pressed(&mut self, x: f32, y: f32) {
-        if x < SIDEBAR_W {
-            let i = ((y - 8.0) / ITEM_H).floor();
-            if i >= 0.0 && (i as usize) < self.items.len() && self.selected != i as usize {
-                self.selected = i as usize;
+        if let Some(i) = self.hit(x, y) {
+            if i != self.selected {
+                self.selected = i;
                 self.dirty = true;
             }
         }
     }
 
+    pub fn pointer_moved(&mut self, x: f32, y: f32) {
+        let h = self.hit(x, y);
+        if h != self.hover {
+            self.hover = h;
+            self.dirty = true;
+        }
+    }
+
+    pub fn pointer_exited(&mut self) {
+        if self.hover.take().is_some() {
+            self.dirty = true;
+        }
+    }
+
+    fn format(&mut self, gfx: &Gfx, size: f32, align: DWRITE_TEXT_ALIGNMENT) -> IDWriteTextFormat {
+        self.formats
+            .entry((size.to_bits(), align.0))
+            .or_insert_with(|| unsafe {
+                let f = gfx.dwrite.CreateTextFormat(w!("Segoe UI"), None, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("en-us")).expect("CreateTextFormat");
+                let _ = f.SetTextAlignment(align);
+                let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+                let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                f
+            })
+            .clone()
+    }
+
+    fn chart_colors(&mut self, kind: Kind, sidebar: bool, pal: &Palette) -> ChartColors {
+        let key = (kind.chart_type(), sidebar, pal.mode as u8);
+        if let Some(c) = self.colors.get(&key) {
+            return *c;
+        }
+        let c = theme_chart_colors(kind.chart_type(), sidebar, pal.mode);
+        self.colors.insert(key, c);
+        c
+    }
+
     pub fn render(&mut self, gfx: &Gfx, pal: &Palette) -> Result<()> {
         self.dirty = false;
-        let items = &self.items;
-        let sel = self.selected;
-        let mut text = std::mem::take(&mut self.text);
-        let r = self.surface.draw(gfx, |dc, w, h| unsafe {
+        if self.cpu.is_none() {
+            self.cpu = Some(tm_data::cpuinfo::cpu_static());
+        }
+        let (w, h) = self.surface.size();
+        let scale = self.surface.scale.max(1.0);
+        let dpi = (96.0 * scale).round() as u32;
+        let mut texts: Vec<Text> = Vec::new();
+        let mut jobs: Vec<ChartJob> = Vec::new();
+        let mut fills: Vec<(D2D_RECT_F, Rgba)> = Vec::new();
+        let secondary = if pal.mode == Mode::Dark { Rgba::hex(0xCDCDCD) } else { Rgba::hex(0x5D5D5D) };
+        let primary = pal.text;
+        let sel_fill = if pal.mode == Mode::Dark { Rgba::hex(0x272727) } else { Rgba::hex(0xF0F0F0) };
+
+        // Sidebar.
+        let rects = self.entry_rects();
+        let entries = std::mem::take(&mut self.entries);
+        for (i, (e, r)) in entries.iter().zip(&rects).enumerate() {
+            if i == self.selected || self.hover == Some(i) {
+                fills.push((rect(r.left, r.top, r.right.min(SB_VIEW_R), r.bottom), sel_fill));
+            }
+            let ch = chart_h(e);
+            jobs.push(ChartJob { key: format!("sb{i}"), r: rect(r.left + 10.0, r.top + 10.0, r.left + 70.0, r.top + 10.0 + ch), kind: e.kind, sidebar: true, data: e.series, kernel: None, max: e.max });
+            let tx = r.left + SB_TEXT_X;
+            // DirectUI draws the sidebar text 2 px lower in its boxes than the tables page's
+            // (measured), and the value lines 1 px further right.
+            texts.push(Text::new(&e.name, 16.0, tx, r.top + 5.0 + 2.0, SB_VIEW_R, primary));
+            let mut y = r.top + 5.0 + 21.0 + 2.0;
+            for line in &e.lines {
+                let mut x = tx + 1.0;
+                for (s, pad) in line {
+                    x += pad;
+                    let t = Text::new(s, 12.0, x, y, SB_VIEW_R, secondary);
+                    x += self.measure(gfx, s, 12.0);
+                    texts.push(t);
+                }
+                y += 15.0;
+            }
+        }
+        self.entries = entries;
+
+        // Selected resource.
+        let left = TB_X + PAD_L;
+        let right = (w - PAD_R).max(left + 100.0);
+        if let (Some(e), Some(d)) = (self.entries.get(self.selected).cloned(), self.data.clone()) {
+            let (title, name, dynamic, statics) = self.details(&e, &d);
+            texts.push(Text::new(&title, TITLE_FONT, left, TITLE_Y, right, primary));
+            let title_w = self.measure(gfx, &title, TITLE_FONT);
+            texts.push(Text::right(&name, 16.0, left + title_w + 15.0, TITLE_Y + 14.0, right, primary));
+            // Info blocks: as tall as the taller of the two.
+            let stat_h = statics.len() as f32 * STAT_ROW;
+            let dyn_h = dynamic.len() as f32 * DYN_ROW - 8.0;
+            let info_h = dyn_h.max(stat_h).ceil();
+            let info_top = (h - PAD_B - info_h).floor();
+            let chart_bottom = info_top - INFO_GAP;
+            let inner = left + 2.0;
+            let mut dyn_right = inner;
+            let mut y = info_top;
+            for row in &dynamic {
+                let mut x = inner;
+                for (label, value) in row {
+                    let cw = self.measure(gfx, label, 12.0).max(self.measure(gfx, value, VALUE_FONT)).ceil();
+                    texts.push(Text::new(label, 12.0, x, y, x + cw + 1.0, secondary));
+                    texts.push(Text::new(value, VALUE_FONT, x, y + DYN_LABEL_H, x + cw + 1.0, primary));
+                    x += cw + DYN_GAP;
+                    dyn_right = dyn_right.max(x - DYN_GAP);
+                }
+                y += DYN_ROW;
+            }
+            // Static labels and values are drawn 2 px into elements 4 px wider than their text.
+            let label_w = statics.iter().map(|(l, _)| self.measure(gfx, l, 12.0).ceil()).fold(0.0, f32::max) + 4.0;
+            for (k, (l, v)) in statics.iter().enumerate() {
+                let y = info_top + k as f32 * STAT_ROW;
+                texts.push(Text::new(l, 12.0, dyn_right + 10.0 + 2.0, y, right, secondary));
+                texts.push(Text::new(v, 12.0, dyn_right + 10.0 + label_w + 10.0 + 2.0, y, right, primary));
+            }
+            self.layout_charts(&e, &d, left, right, chart_bottom, pal, secondary, &mut texts, &mut jobs, &mut fills);
+        }
+
+        // Chart bitmaps: drawn with GDI/GDI+ at device pixels.
+        let mut drawn: Vec<(D2D_RECT_F, ID2D1Bitmap1)> = Vec::new();
+        for j in &jobs {
+            let pw = ((j.r.right - j.r.left) * scale).round() as i32;
+            let ph = ((j.r.bottom - j.r.top) * scale).round() as i32;
+            let colors = self.chart_colors(j.kind, j.sidebar, pal);
+            let grid = if j.sidebar {
+                None
+            } else {
+                let interval = chartv::grid_interval(pw - 1, dpi);
+                let g = self.grids.entry(j.key.clone()).or_insert((0, interval));
+                if g.1 != interval {
+                    *g = (0, interval);
+                }
+                Some(Grid { counter: g.0 % interval })
+            };
+            let kernel = j.kernel;
+            let chart = Chart {
+                w: pw,
+                h: ph,
+                colors,
+                grid,
+                data: &j.data,
+                secondary: kernel.as_ref().map(|k| Secondary { data: k, dotted: j.sidebar, filled: true }),
+                max: j.max,
+                dpi,
+            };
+            let prev = self.frames.get(&j.key).map(|v| v.as_slice());
+            let Some(px) = self.canvas.draw(&chart, prev) else { continue };
+            let frame = self.frames.entry(j.key.clone()).or_default();
+            frame.clear();
+            frame.extend_from_slice(px);
+            let bmp = match self.bitmaps.get(&j.key) {
+                Some(b) if b.w == pw && b.h == ph => {
+                    unsafe {
+                        let _ = b.bmp.CopyFromMemory(None, px.as_ptr() as *const _, (pw * 4) as u32);
+                    }
+                    b.bmp.clone()
+                }
+                _ => {
+                    let Some(b) = gfx.bitmap_from_pbgra(pw as u32, ph as u32, px) else { continue };
+                    self.bitmaps.insert(j.key.clone(), ChartBitmap { bmp: b.clone(), w: pw, h: ph });
+                    b
+                }
+            };
+            drawn.push((rect(j.r.left, j.r.top, j.r.left + pw as f32 / scale, j.r.top + ph as f32 / scale), bmp));
+        }
+
+        let mut formats: HashMap<(u32, bool), IDWriteTextFormat> = HashMap::new();
+        for t in &texts {
+            let k = (t.size.to_bits(), t.right_aligned);
+            if !formats.contains_key(&k) {
+                let f = self.format(gfx, t.size, if t.right_aligned { DWRITE_TEXT_ALIGNMENT_TRAILING } else { DWRITE_TEXT_ALIGNMENT_LEADING });
+                formats.insert(k, f);
+            }
+        }
+        let mut buf = std::mem::take(&mut self.text);
+        let r = self.surface.draw(gfx, |dc, _w, _h| unsafe {
             dc.Clear(Some(&pal.background.d2d()));
             let brush = dc.CreateSolidColorBrush(&pal.text.d2d(), None)?;
-            let set = |c: Rgba| brush.SetColor(&c.d2d());
-            let f_title = gfx.format(14.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, true);
-            let f_small = gfx.format(12.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, true);
-            let f_small_r = gfx.format(12.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING, true);
-            let f_big = gfx.format(28.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, true);
-            let f_big_r = gfx.format(14.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING, true);
-            let f_stat = gfx.format(20.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, true);
-
-            // Sidebar.
-            for (i, it) in items.iter().enumerate() {
-                let y = 8.0 + i as f32 * ITEM_H;
-                if y > h {
-                    break;
-                }
-                if i == sel {
-                    set(pal.row_selected);
-                    dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rect(6.0, y + 2.0, SIDEBAR_W - 6.0, y + ITEM_H - 2.0), radiusX: 4.0, radiusY: 4.0 }, &brush);
-                    set(pal.accent);
-                    dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rect(6.0, y + 22.0, 9.0, y + ITEM_H - 22.0), radiusX: 1.5, radiusY: 1.5 }, &brush);
-                }
-                let spark = rect(16.0, y + 10.0, 86.0, y + ITEM_H - 10.0);
-                chart(dc, &brush, gfx, &it.series, it.scale, spark, (it.color)(pal), pal, false)?;
-                set(pal.text);
-                utf16(&it.title, &mut text);
-                dc.DrawText(&text, &f_title, &rect(98.0, y + 8.0, SIDEBAR_W - 8.0, y + 28.0), &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
-                set(pal.text_secondary);
-                utf16(&it.subtitle, &mut text);
-                dc.DrawText(&text, &f_small, &rect(98.0, y + 27.0, SIDEBAR_W - 8.0, y + 44.0), &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
-                utf16(&it.value, &mut text);
-                dc.DrawText(&text, &f_small, &rect(98.0, y + 43.0, SIDEBAR_W - 8.0, y + 60.0), &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+            for (r, c) in &fills {
+                brush.SetColor(&c.d2d());
+                dc.FillRectangle(r, &brush);
             }
-            set(pal.divider);
-            dc.DrawLine(Vector2 { X: SIDEBAR_W + 0.5, Y: 0.0 }, Vector2 { X: SIDEBAR_W + 0.5, Y: h }, &brush, 1.0, None);
-
-            // Main panel.
-            let Some(it) = items.get(sel) else { return Ok(()) };
-            let l = SIDEBAR_W + 24.0;
-            let r = (w - 24.0).max(l + 100.0);
-            set(pal.text);
-            utf16(&it.title, &mut text);
-            dc.DrawText(&text, &f_big, &rect(l, 12.0, r, 52.0), &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
-            utf16(&it.subtitle, &mut text);
-            dc.DrawText(&text, &f_big_r, &rect(l, 12.0, r, 52.0), &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
-            set(pal.text_secondary);
-            utf16(&it.chart_label, &mut text);
-            dc.DrawText(&text, &f_small, &rect(l, 56.0, r, 72.0), &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
-            let scale_label = if it.scale == 100.0 { "100%".to_string() } else { bits(it.scale) };
-            utf16(&scale_label, &mut text);
-            dc.DrawText(&text, &f_small_r, &rect(l, 56.0, r, 72.0), &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
-            let stats_h = 30.0 + 48.0 * it.stats.len().div_ceil(3) as f32;
-            let chart_bottom = (h - stats_h - 24.0).max(140.0);
-            let area = rect(l, 74.0, r, chart_bottom);
-            chart(dc, &brush, gfx, &it.series, it.scale, area, (it.color)(pal), pal, true)?;
-            set(pal.text_secondary);
-            utf16(mui(33839), &mut text);
-            dc.DrawText(&text, &f_small, &rect(l, chart_bottom + 2.0, r, chart_bottom + 18.0), &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
-            utf16("0", &mut text);
-            dc.DrawText(&text, &f_small_r, &rect(l, chart_bottom + 2.0, r, chart_bottom + 18.0), &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
-            let col_w = ((r - l) / 3.0).max(120.0);
-            for (k, (label, value)) in it.stats.iter().enumerate() {
-                let x = l + (k % 3) as f32 * col_w;
-                let y = chart_bottom + 30.0 + (k / 3) as f32 * 48.0;
-                set(pal.text_secondary);
-                utf16(label, &mut text);
-                dc.DrawText(&text, &f_small, &rect(x, y, x + col_w - 8.0, y + 16.0), &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
-                set(pal.text);
-                utf16(value, &mut text);
-                dc.DrawText(&text, &f_stat, &rect(x, y + 16.0, x + col_w - 8.0, y + 44.0), &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+            for (r, b) in &drawn {
+                dc.DrawBitmap(b, Some(r), 1.0, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None, None);
+            }
+            for t in &texts {
+                brush.SetColor(&t.color.d2d());
+                utf16(&t.s, &mut buf);
+                let f = &formats[&(t.size.to_bits(), t.right_aligned)];
+                dc.DrawText(&buf, f, &rect(t.x, t.y + TEXT_DY, t.r, t.y + TEXT_DY + t.size * 2.0), &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_GDI_CLASSIC);
             }
             Ok(())
         });
-        self.text = text;
+        self.text = buf;
         r.map(|_| ())
     }
-}
 
-/// Line-and-fill chart of the last 60 samples, newest at the right edge.
-#[allow(clippy::too_many_arguments)]
-unsafe fn chart(dc: &ID2D1DeviceContext, brush: &ID2D1SolidColorBrush, gfx: &Gfx, s: &Series, scale: f64, area: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F, color: Rgba, pal: &Palette, grid: bool) -> Result<()> {
-    unsafe {
-        let (w, h) = (area.right - area.left, area.bottom - area.top);
-        if w <= 2.0 || h <= 2.0 {
-            return Ok(());
+    /// Text width with GDI-compatible (hinted, whole-pixel) advances, as DirectUI measures it.
+    fn measure(&mut self, gfx: &Gfx, s: &str, size: f32) -> f32 {
+        let f = self.format(gfx, size, DWRITE_TEXT_ALIGNMENT_LEADING);
+        let mut b = Vec::new();
+        utf16(s, &mut b);
+        let scale = self.surface.scale.max(1.0);
+        unsafe {
+            match gfx.dwrite.CreateGdiCompatibleTextLayout(&b, &f, 10000.0, 100.0, scale, None, false) {
+                Ok(l) => {
+                    let mut m = DWRITE_TEXT_METRICS::default();
+                    if l.GetMetrics(&mut m).is_ok() {
+                        m.widthIncludingTrailingWhitespace
+                    } else {
+                        0.0
+                    }
+                }
+                Err(_) => 0.0,
+            }
         }
-        if grid {
-            brush.SetColor(&pal.chart_grid.d2d());
-            for i in 1..10 {
-                let y = (area.top + h * i as f32 / 10.0).floor() + 0.5;
-                dc.DrawLine(Vector2 { X: area.left, Y: y }, Vector2 { X: area.right, Y: y }, brush, 1.0, None);
+    }
+
+    /// Title, resource name, dynamic rows (label, value) and static rows of the view.
+    fn details(&self, e: &Entry, d: &UiData) -> (String, String, Vec<Vec<(String, String)>>, Vec<(String, String)>) {
+        let s = &d.snap;
+        match e.kind {
+            Kind::Cpu => {
+                let c = &s.cpu;
+                let st = self.cpu.clone().unwrap_or_default();
+                let cache = |b: u64| if b >= 1048576 { format!("{:.1} MB", b as f64 / 1048576.0) } else { format!("{} KB", b / 1024) };
+                let dynamic = vec![
+                    vec![(mui(34270).into(), pct(c.utilization)), (mui(34271).into(), format!("{:.2} GHz", c.speed_ghz))],
+                    vec![(mui(34273).into(), c.process_count.to_string()), (mui(34274).into(), c.thread_count.to_string()), (mui(34275).into(), c.handle_count.to_string())],
+                    vec![(mui(34272).into(), duration(c.uptime_100ns))],
+                ];
+                let mut statics = vec![
+                    (mui(34250).to_string(), format!("{:.2} GHz", st.max_mhz as f64 / 1000.0)),
+                    (mui(34251).to_string(), st.sockets.to_string()),
+                    (mui(34264).to_string(), st.cores.to_string()),
+                    (mui(34252).to_string(), st.logical.to_string()),
+                ];
+                if st.is_vm {
+                    statics.push((mui(34256).to_string(), mui(34261).to_string()));
+                } else {
+                    statics.push((mui(34255).to_string(), mui(st.virtualization.string_id()).to_string()));
+                    statics.push((mui(34257).to_string(), cache(st.l1)));
+                    statics.push((mui(34258).to_string(), cache(st.l2)));
+                    statics.push((mui(34259).to_string(), cache(st.l3)));
+                }
+                (mui(33845).into(), st.name, dynamic, statics)
             }
-            for i in 1..20 {
-                let x = (area.left + w * i as f32 / 20.0).floor() + 0.5;
-                dc.DrawLine(Vector2 { X: x, Y: area.top }, Vector2 { X: x, Y: area.bottom }, brush, 1.0, None);
+            Kind::Memory => {
+                let m = &s.memory;
+                let in_use = if m.compression_enabled { format!("{} ({})", bytes_text(m.in_use), bytes_text(m.compressed_in_use)) } else { bytes_text(m.in_use) };
+                let dynamic = vec![
+                    vec![(mui(34399).into(), in_use), (mui(34352).into(), bytes_text(m.available))],
+                    vec![(mui(34354).into(), pair_text(m.committed, m.commit_limit)), (mui(34353).into(), bytes_text(m.cached))],
+                    vec![(mui(34356).into(), bytes_text(m.paged_pool)), (mui(34358).into(), bytes_text(m.nonpaged_pool))],
+                ];
+                let statics = vec![
+                    (mui(34349).to_string(), fmt(mui(48192), &[&m.ram_speed.to_string()]).replace("%u", &m.ram_speed.to_string())),
+                    (mui(34350).to_string(), format!("{} of {}", m.slots_used, m.total_slots)),
+                    (mui(34380).to_string(), form_factor_name(m.form_factor).to_string()),
+                    (mui(34381).to_string(), bytes_text(m.hardware_reserved)),
+                ];
+                (mui(33855).into(), format!("{} {}", bytes_text(m.installed.max(m.total)), memory_type_name(m.memory_type)), dynamic, statics)
+            }
+            _ => (e.name.clone(), String::new(), vec![e.lines.iter().map(|l| (String::new(), l.iter().map(|r| r.0.as_str()).collect::<String>())).collect()], Vec::new()),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn layout_charts(
+        &mut self,
+        e: &Entry,
+        d: &UiData,
+        left: f32,
+        right: f32,
+        bottom: f32,
+        pal: &Palette,
+        secondary: Rgba,
+        texts: &mut Vec<Text>,
+        jobs: &mut Vec<ChartJob>,
+        fills: &mut Vec<(D2D_RECT_F, Rgba)>,
+    ) {
+        let (rate_label, over_title) = match self.rate {
+            RefreshRate::High => (mui(33840), mui(34277)),
+            RefreshRate::Low => (mui(33838), mui(34276)),
+            RefreshRate::Paused => (mui(33837), mui(34282)),
+            RefreshRate::Normal => (mui(33839), mui(34279)),
+        };
+        let h = &d.history;
+        // The chart hosts (overallCpuHost, logicalCpuHost, the memory chart) start 2 px in.
+        let left = left + 2.0;
+        match e.kind {
+            Kind::Cpu if self.cpu_mode == CpuMode::Logical && !h.per_cpu.is_empty() => {
+                // logicalCpuHost: 2 px in (cpu_theader rect(2rp,0,2rp,1rp)); cells 4 px apart;
+                // a 13 px empty label row (cpuBottom) 2 px under the grid.
+                let (l, r) = (left + 2.0, right - 2.0);
+                texts.push(Text::new(over_title, 11.0, l, CHART_Y, r, secondary));
+                texts.push(Text::right(mui(33836), 11.0, l, CHART_Y, r, secondary));
+                let n = h.per_cpu.len();
+                let (rows, cols) = dimension(n);
+                let top = CHART_Y + LABEL_H + 3.0;
+                let gb_ = bottom - LABEL_H - 2.0;
+                let (gw, gh) = (r - l, gb_ - top);
+                for k in 0..n {
+                    let (row, col) = (k / cols, k % cols);
+                    let x0 = l + ((col as f32 * (gw + 4.0)) / cols as f32).floor();
+                    let x1 = l + (((col + 1) as f32 * (gw + 4.0)) / cols as f32).floor() - 4.0;
+                    let y0 = top + ((row as f32 * (gh + 4.0)) / rows as f32).floor();
+                    let y1 = top + (((row + 1) as f32 * (gh + 4.0)) / rows as f32).floor() - 4.0;
+                    let kernel = self.kernel_times.then(|| h.per_cpu_kernel[k].points());
+                    jobs.push(ChartJob { key: format!("cpu{k}"), r: rect(x0, y0, x1, y1), kind: Kind::Cpu, sidebar: false, data: h.per_cpu[k].points(), kernel, max: 100.0 });
+                }
+            }
+            Kind::Cpu => {
+                texts.push(Text::new(mui(34280), 11.0, left, CHART_Y, right, secondary));
+                texts.push(Text::right(mui(33836), 11.0, left, CHART_Y, right, secondary));
+                let cb = bottom - LABEL_H - 2.0;
+                let kernel = self.kernel_times.then(|| h.cpu_kernel.points());
+                jobs.push(ChartJob { key: "cpu".into(), r: rect(left, CHART_Y + LABEL_H + 3.0, right, cb), kind: Kind::Cpu, sidebar: false, data: e.series, kernel, max: 100.0 });
+                texts.push(Text::new(rate_label, 11.0, left, cb + 2.0, right, secondary));
+                texts.push(Text::right(mui(33824), 11.0, left, cb + 2.0, right, secondary));
+            }
+            Kind::Memory => {
+                let m = &d.snap.memory;
+                texts.push(Text::new(mui(34360), 11.0, left, CHART_Y, right, secondary));
+                texts.push(Text::right(&bytes_text(m.total), 11.0, left, CHART_Y, right, secondary));
+                // memAvailabilityBar: 84 px at the bottom of chartInfo, 6 px under the rate
+                // label: an 18 px title row, then the 52 px bar box (rect(1rp,1rp,1rp,1rp)).
+                let bar_top = bottom - 84.0;
+                let rate_y = bar_top - 6.0 - LABEL_H;
+                let cb = rate_y - 2.0;
+                jobs.push(ChartJob { key: "mem".into(), r: rect(left, CHART_Y + LABEL_H + 3.0, right, cb), kind: Kind::Memory, sidebar: false, data: e.series, kernel: None, max: 100.0 });
+                texts.push(Text::new(rate_label, 11.0, left, rate_y, right, secondary));
+                texts.push(Text::right(mui(33818), 11.0, left, rate_y, right, secondary));
+                texts.push(Text::new(mui(34361), 11.0, left, bar_top, right, secondary));
+                // BarchartMemoryHolder: a 1 px box (TASKMANAGER part 23) below the 18 px title;
+                // inside it In use, Modified, Standby and Free (`SetBarWidths`: each
+                // round(width x share), Free the rest), In use and Modified filled with parts 21
+                // and 22, the others with part 20; each segment's last column is a separator.
+                let (bx0, by0, bx1, by1) = (left, bar_top + 18.0, right, bar_top + 18.0 + 52.0);
+                let [bg, use_fill, mod_fill, border] = memory_bar_colors(pal.mode);
+                let cx = (bx1 - bx0 - 2.0) as f64;
+                let total = m.total.max(1) as f64;
+                let used = m.total.saturating_sub(m.modified + m.standby + m.free) as f64;
+                let round = |v: f64| (v + 0.5).floor() as f32;
+                let w_use = round(cx * used / total);
+                let w_mod = round(cx * m.modified as f64 / total);
+                let w_sb = round(cx * m.standby as f64 / total);
+                let w_free = cx as f32 - w_use - w_mod - w_sb;
+                fills.push((rect(bx0, by0, bx1, by1), border));
+                let mut x = bx0 + 1.0;
+                for (k, (wseg, fill)) in [(w_use, use_fill), (w_mod, mod_fill), (w_sb, bg), (w_free, bg)].into_iter().enumerate() {
+                    if wseg <= 0.0 {
+                        continue;
+                    }
+                    let inner_r = if k < 3 { x + wseg - 1.0 } else { x + wseg };
+                    fills.push((rect(x, by0 + 1.0, inner_r, by1 - 1.0), pal.background));
+                    fills.push((rect(x, by0 + 1.0, inner_r, by1 - 1.0), fill));
+                    x += wseg;
+                }
+            }
+            _ => {
+                texts.push(Text::new(over_title, 11.0, left, CHART_Y, right, secondary));
+                let cb = bottom - LABEL_H - 2.0;
+                jobs.push(ChartJob { key: format!("{:?}", e.kind), r: rect(left, CHART_Y + LABEL_H + 3.0, right, cb), kind: e.kind, sidebar: false, data: e.series, kernel: None, max: e.max });
+                texts.push(Text::new(rate_label, 11.0, left, cb + 2.0, right, secondary));
             }
         }
-        let n = s.0.len();
-        if n >= 2 && scale > 0.0 {
-            let step = w / (HISTORY - 1) as f32;
-            let pt = |i: usize, v: f64| pt2(area.right - (n - 1 - i) as f32 * step, area.bottom - (v / scale).clamp(0.0, 1.0) as f32 * h);
-            let factory = dc.GetFactory()?;
-            let fill = factory.CreatePathGeometry()?;
-            let sink = fill.Open()?;
-            sink.BeginFigure(pt2(pt(0, 0.0).X, area.bottom), D2D1_FIGURE_BEGIN_FILLED);
-            for (i, v) in s.0.iter().enumerate() {
-                sink.AddLine(pt(i, *v));
-            }
-            sink.AddLine(pt2(area.right, area.bottom));
-            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-            sink.Close()?;
-            brush.SetColor(&color.with_alpha(0.12).d2d());
-            dc.FillGeometry(&fill, brush, None);
-            let line = factory.CreatePathGeometry()?;
-            let sink = line.Open()?;
-            sink.BeginFigure(pt(0, s.0[0]), windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_BEGIN_HOLLOW);
-            for (i, v) in s.0.iter().enumerate().skip(1) {
-                sink.AddLine(pt(i, *v));
-            }
-            sink.EndFigure(D2D1_FIGURE_END_OPEN);
-            sink.Close()?;
-            brush.SetColor(&color.d2d());
-            dc.DrawGeometry(&line, brush, 1.0, None);
-        }
-        brush.SetColor(&color.d2d());
-        dc.DrawRectangle(&rect(area.left + 0.5, area.top + 0.5, area.right - 0.5, area.bottom - 0.5), brush, 1.0, None);
-        let _ = gfx;
-        Ok(())
     }
 }
 
-fn build_items(d: &UiData) -> Vec<Item> {
+/// `AtmCpuView::GetDimension`: (rows, columns) for `n` charts; 32, 40 and 60 are fixed.
+fn dimension(n: usize) -> (usize, usize) {
+    match n {
+        32 => (4, 8),
+        40 => (5, 8),
+        60 => (6, 10),
+        _ => {
+            let a = ((n as f32).sqrt().floor() as usize).max(1);
+            let mut b = n / a;
+            let mut a2 = a;
+            if n % a != 0 {
+                if (a + 1) * b < (b + 1) * a {
+                    a2 = a + 1;
+                } else {
+                    b += 1;
+                }
+            }
+            (a2.min(b), a2.max(b))
+        }
+    }
+}
+
+fn chart_h(e: &Entry) -> f32 {
+    // Two text lines: 40 px; three: 46 (the text block, 5 px lower than the chart's top).
+    if e.lines.len() >= 2 {
+        46.0
+    } else {
+        40.0
+    }
+}
+
+struct Text {
+    s: String,
+    size: f32,
+    x: f32,
+    y: f32,
+    r: f32,
+    color: Rgba,
+    right_aligned: bool,
+}
+
+impl Text {
+    fn new(s: &str, size: f32, x: f32, y: f32, r: f32, color: Rgba) -> Self {
+        Text { s: s.to_string(), size, x, y, r, color, right_aligned: false }
+    }
+
+    fn right(s: &str, size: f32, x: f32, y: f32, r: f32, color: Rgba) -> Self {
+        Text { s: s.to_string(), size, x, y, r, color, right_aligned: true }
+    }
+}
+
+/// Reads a chart type's colours from the CHARTVIEW theme class (DARKMODE::CHARTVIEW in dark
+/// mode), as `WdcMonitor::RefreshThemeData` opens it and `WdcChart` reads it. Sidebar charts
+/// in dark mode take the palette's colour 2 as background (#292929, measured).
+fn theme_chart_colors(chart_type: usize, sidebar: bool, mode: Mode) -> ChartColors {
+    let parts = CHART_PARTS[chart_type];
+    let dark = mode == Mode::Dark;
+    let hc = mode == Mode::HighContrast;
+    unsafe {
+        let theme = OpenThemeData(None, if dark { w!("DARKMODE::CHARTVIEW") } else { w!("CHARTVIEW") });
+        let color = |p: i32, prop: u32, dflt: u32| GetThemeColor(theme, p, 0, THEME_PROPERTY_SYMBOL_ID(prop)).map(|c| c.0).unwrap_or(dflt);
+        // GetThemeGDIAlphaValue gives 255 - alpha level (0 in high contrast); the surfaces
+        // draw with 255 minus that, i.e. the alpha level itself.
+        let alpha = |p: i32| if hc { 255 } else { GetThemeInt(theme, p, 0, THEME_PROPERTY_SYMBOL_ID(2402)).map(|v| v.clamp(0, 255) as u8).unwrap_or(255) };
+        let fill_alpha = |p: i32| if hc { 0 } else { alpha(p) };
+        let c = ChartColors {
+            background: if dark && sidebar { 0x292929 } else { color(parts[0], 3802, 0xFEF5D9) },
+            background_alpha: if dark && sidebar { 255 } else { alpha(parts[0]) },
+            border: color(parts[1], 3802, 0xF8EABD),
+            grid: color(parts[2], 3802, 0xFEF5D9),
+            line: color(parts[3], 3802, 0xCF5B26),
+            fill: color(parts[4], 3802, 0xC39705),
+            fill_alpha: fill_alpha(parts[4]),
+            line2: color(parts[5], 3802, 0xCF5B26),
+            fill2: color(parts[6], 3802, 0xC39705),
+            fill2_alpha: fill_alpha(parts[6]),
+        };
+        if !theme.is_invalid() {
+            let _ = CloseThemeData(theme);
+        }
+        c
+    }
+}
+
+/// Memory composition colours: TASKMANAGER (DARKMODE::TASKMANAGER in dark mode) parts 20
+/// (background), 21 (In use), 22 (Modified) and 23 (outline and separators), with their
+/// alpha levels.
+fn memory_bar_colors(mode: Mode) -> [Rgba; 4] {
+    unsafe {
+        let theme = OpenThemeData(None, if mode == Mode::Dark { w!("DARKMODE::TASKMANAGER") } else { w!("TASKMANAGER") });
+        let get = |p: i32, dflt: u32| {
+            let c = GetThemeColor(theme, p, 0, THEME_PROPERTY_SYMBOL_ID(3802)).map(|c| c.0).unwrap_or(dflt);
+            let a = if mode == Mode::HighContrast { 255 } else { GetThemeInt(theme, p, 0, THEME_PROPERTY_SYMBOL_ID(2402)).unwrap_or(255).clamp(0, 255) };
+            Rgba::from_colorref(c).with_alpha(a as f32 / 255.0)
+        };
+        let r = [get(20, 0xFFFFFF), get(21, 0xFF9A4C), get(22, 0xFF9A4C), get(23, 0xDE5B09)];
+        if !theme.is_invalid() {
+            let _ = CloseThemeData(theme);
+        }
+        r
+    }
+}
+
+fn build_entries(d: &UiData) -> Vec<Entry> {
     let s = &d.snap;
-    let pct = |v: f64| format!("{}%", v.round() as i64);
     let mut items = Vec::new();
-
     let c = &s.cpu;
-    items.push(Item {
-        title: mui(32007).to_string(),
-        subtitle: String::new(),
-        value: format!("{}  {:.2} GHz", pct(c.utilization), c.speed_ghz),
-        series: d.history.cpu.clone(),
-        scale: 100.0,
-        color: |p| p.chart_cpu,
-        stats: vec![
-            (mui(34270).into(), pct(c.utilization)),
-            (mui(34271).into(), format!("{:.2} GHz", c.speed_ghz)),
-            (mui(34272).into(), duration(c.uptime_100ns)),
-            (mui(34273).into(), c.process_count.to_string()),
-            (mui(34274).into(), c.thread_count.to_string()),
-            (mui(34275).into(), c.handle_count.to_string()),
-        ],
-        chart_label: mui(34279).to_string(),
+    items.push(Entry {
+        kind: Kind::Cpu,
+        name: mui(33845).to_string(),
+        lines: vec![vec![(pct(c.utilization), 0.0), (format!("{:.2} GHz", c.speed_ghz), 5.0)]],
+        series: d.history.cpu.points(),
+        max: 100.0,
     });
-
     let m = &s.memory;
-    let used = gb(m.in_use);
-    let total = gb(m.total);
     let load = if m.total > 0 { m.in_use as f64 * 100.0 / m.total as f64 } else { 0.0 };
-    items.push(Item {
-        title: mui(37009).to_string(),
-        subtitle: format!("{:.1} GB", gb(m.installed.max(m.total))),
-        value: format!("{used:.1}/{total:.1} GB ({})", pct(load)),
-        series: d.history.memory.clone(),
-        scale: 100.0,
-        color: |p| p.chart_memory,
-        stats: vec![
-            (mui(34355).into(), format!("{used:.1} GB")),
-            (mui(34352).into(), format!("{:.1} GB", gb(m.available))),
-            (mui(34354).into(), format!("{:.1}/{:.1} GB", gb(m.committed), gb(m.commit_limit))),
-            (mui(34353).into(), format!("{:.1} GB", gb(m.cached))),
-            (mui(34356).into(), format!("{:.0} MB", m.paged_pool as f64 / 1048576.0)),
-            (mui(34358).into(), format!("{:.0} MB", m.nonpaged_pool as f64 / 1048576.0)),
-        ],
-        chart_label: mui(34360).to_string(),
+    items.push(Entry {
+        kind: Kind::Memory,
+        name: mui(33855).to_string(),
+        lines: vec![vec![(format!("{} ({})", pair_text(m.in_use, m.total), pct(load)), 0.0)]],
+        series: d.history.memory.points(),
+        max: 100.0,
     });
-
     for (i, disk) in s.disks.iter().enumerate() {
-        let series = d.history.disks.get(i).cloned().unwrap_or_default();
-        items.push(Item {
-            title: format!("Disk {}", disk.index),
-            subtitle: String::new(),
-            value: pct(disk.active_time),
-            series,
-            scale: 100.0,
-            color: |p| p.chart_disk,
-            stats: vec![
-                (mui(34461).into(), pct(disk.active_time)),
-                (mui(34459).into(), format!("{:.1} ms", disk.avg_response_ms)),
-                (mui(34457).into(), format!("{:.1} MB/s", disk.read_bps / 1048576.0)),
-                (mui(34458).into(), format!("{:.1} MB/s", disk.write_bps / 1048576.0)),
-            ],
-            chart_label: mui(34461).to_string(),
+        items.push(Entry {
+            kind: Kind::Disk,
+            name: format!("{} {}", mui(33847), disk.index),
+            lines: vec![vec![(String::new(), 0.0)], vec![(pct(disk.active_time), 0.0)]],
+            series: d.history.disks.get(i).map(Series::points).unwrap_or([0.0; POINTS]),
+            max: 100.0,
         });
     }
-
     let adapters: Vec<_> = s.network.adapters.iter().filter(|a| a.connected).collect();
     for (i, a) in adapters.iter().enumerate() {
-        let series = d.history.adapters.get(i).cloned().unwrap_or_default();
-        let peak = series.0.iter().cloned().fold(0.0f64, f64::max);
-        let scale = nice_scale(peak);
+        let series = d.history.adapters.get(i).map(Series::points).unwrap_or([0.0; POINTS]);
+        let peak = series.iter().cloned().fold(0.0f64, f64::max);
         let kind = if a.if_type == 71 { mui(34694) } else { mui(34693) };
-        items.push(Item {
-            title: kind.to_string(),
-            subtitle: a.alias.clone(),
-            value: format!("S: {} R: {}", bits(a.send_bps * 8.0), bits(a.receive_bps * 8.0)),
+        items.push(Entry {
+            kind: Kind::Network,
+            name: kind.to_string(),
+            lines: vec![vec![(a.alias.clone(), 0.0)], vec![(format!("S: {} R: {}", kbps(a.send_bps * 8.0), kbps(a.receive_bps * 8.0)), 0.0)]],
             series,
-            scale,
-            color: |p| p.chart_network,
-            stats: vec![
-                (mui(34562).into(), bits(a.send_bps * 8.0)),
-                (mui(34561).into(), bits(a.receive_bps * 8.0)),
-                (mui(34669).into(), bits(a.link_speed_bps as f64)),
-            ],
-            chart_label: mui(34560).to_string(),
+            max: nice_scale(peak),
         });
     }
-
     for (i, g) in s.gpu.adapters.iter().enumerate() {
-        let series = d.history.gpus.get(i).cloned().unwrap_or_default();
-        items.push(Item {
-            title: format!("{} {}", mui(33860), g.index),
-            subtitle: g.max_engine.clone(),
-            value: pct(g.utilization),
-            series,
-            scale: 100.0,
-            color: |p| p.chart_gpu,
-            stats: vec![(fmt("%1", &[mui(34270)]), pct(g.utilization))],
-            chart_label: mui(34655).to_string(),
+        items.push(Entry {
+            kind: Kind::Gpu,
+            name: format!("{} {}", mui(33860), g.index),
+            lines: vec![vec![(g.max_engine.clone(), 0.0)], vec![(pct(g.utilization), 0.0)]],
+            series: d.history.gpus.get(i).map(Series::points).unwrap_or([0.0; POINTS]),
+            max: 100.0,
         });
     }
     items
+}
+
+fn kbps(bps: f64) -> String {
+    let (v, u) = if bps >= 1e9 { (bps / 1e9, "Gbps") } else if bps >= 1e6 { (bps / 1e6, "Mbps") } else { (bps / 1e3, "Kbps") };
+    format!("{v:.1} {u}")
 }
 
 /// Chart scale for throughput: the next 1-2-5 step above the peak, at least 100 Kbps.
@@ -347,4 +857,29 @@ fn nice_scale(peak: f64) -> f64 {
         }
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dimensions() {
+        assert_eq!(dimension(20), (4, 5));
+        assert_eq!(dimension(16), (4, 4));
+        assert_eq!(dimension(12), (3, 4));
+        assert_eq!(dimension(32), (4, 8));
+    }
+
+    #[test]
+    fn values() {
+        let gib = |v: f64| (v * 1073741824.0) as u64;
+        assert_eq!(bytes_text(gib(25.0)), "25.0 GB");
+        assert_eq!(bytes_text(216 * 1048576), "216 MB");
+        assert_eq!(bytes_text(gib(150.0)), "150 GB");
+        assert_eq!(pair_text(gib(37.8), gib(67.8)), "37.8/67.8 GB");
+        assert_eq!(pair_text(gib(0.5), gib(2.0)), "0.5/2.0 GB");
+        assert_eq!(memory_type_name(0x22), "DDR5");
+        assert_eq!(form_factor_name(9), "DIMM");
+    }
 }

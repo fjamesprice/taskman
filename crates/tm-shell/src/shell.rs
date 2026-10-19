@@ -1034,11 +1034,26 @@ impl Shell {
                     }
                     Ok(())
                 }))?;
+                let h3 = host_el.clone();
+                host_el.PointerMoved(&PointerEventHandler::new(move |_: Ref<IInspectable>, a: Ref<PointerRoutedEventArgs>| {
+                    if let Some(p) = a.as_ref().and_then(|a| a.GetCurrentPoint(&h3).ok()).and_then(|p| p.Position().ok()) {
+                        post(Ev::Pointer(PageId::Performance, PtrKind::Moved, p.X, p.Y));
+                    }
+                    Ok(())
+                }))?;
+                host_el.PointerExited(&PointerEventHandler::new(move |_: Ref<IInspectable>, _: Ref<PointerRoutedEventArgs>| {
+                    post(Ev::Pointer(PageId::Performance, PtrKind::Exited, 0.0, 0.0));
+                    Ok(())
+                }))?;
                 host.SizeChanged(&SizeChangedEventHandler::new(|_, _| {
                     post(Ev::Resize(PageId::Performance));
                     Ok(())
                 }))?;
-                Content::Perf(PerfPage::new(&self.gfx, &host)?)
+                let cpu_mode = crate::perf::CpuMode::from_setting(self.settings.get_u64("CpuMode"));
+                let kernel = self.settings.get_bool("DashboardKernelTimeOn").unwrap_or(false);
+                let mut pp = PerfPage::new(&self.gfx, &host, cpu_mode, kernel)?;
+                pp.set_rate(self.rate);
+                Content::Perf(pp)
             }
             _ => {
                 if let Ok(b) = find::<ButtonBase>(&root, "ResetFilter") {
@@ -1745,8 +1760,11 @@ impl Shell {
             Ev::Pointer(p, kind, x, y) => {
                 if p == PageId::Performance {
                     if let Some(Page { content: Content::Perf(pp), .. }) = self.pages.get_mut(&p) {
-                        if let PtrKind::Pressed = kind {
-                            pp.pointer_pressed(x, y);
+                        match kind {
+                            PtrKind::Pressed => pp.pointer_pressed(x, y),
+                            PtrKind::Moved => pp.pointer_moved(x, y),
+                            PtrKind::Exited => pp.pointer_exited(),
+                            _ => {}
                         }
                     }
                     return;

@@ -95,7 +95,7 @@ impl Rgba {
     pub fn d2d(self) -> D2D1_COLOR_F {
         D2D1_COLOR_F { r: self.0, g: self.1, b: self.2, a: self.3 }
     }
-    fn from_colorref(c: u32) -> Self {
+    pub fn from_colorref(c: u32) -> Self {
         Rgba((c & 0xff) as f32 / 255.0, ((c >> 8) & 0xff) as f32 / 255.0, ((c >> 16) & 0xff) as f32 / 255.0, 1.0)
     }
     fn from_ui(c: windows::UI::Color) -> Self {

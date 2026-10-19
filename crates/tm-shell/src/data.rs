@@ -23,6 +23,17 @@ pub const HISTORY: usize = 60;
 pub struct Series(pub VecDeque<f64>);
 
 impl Series {
+    /// The last 60 samples, oldest first, zero before the first sample (the original fills
+    /// every chart's 60 points with 0.0 when it creates it).
+    pub fn points(&self) -> [f64; HISTORY] {
+        let mut p = [0.0; HISTORY];
+        let n = self.0.len();
+        for (i, v) in self.0.iter().enumerate() {
+            p[HISTORY - n + i] = *v;
+        }
+        p
+    }
+
     fn push(&mut self, v: f64) {
         if self.0.len() == HISTORY {
             self.0.pop_front();
@@ -34,6 +45,11 @@ impl Series {
 #[derive(Clone, Default)]
 pub struct History {
     pub cpu: Series,
+    /// Kernel share of the total CPU, for "Show kernel times".
+    pub cpu_kernel: Series,
+    /// Per logical processor in PCW instance order: busy % and kernel %.
+    pub per_cpu: Vec<Series>,
+    pub per_cpu_kernel: Vec<Series>,
     pub memory: Series,
     /// Per physical disk (index order of the snapshot), active time %.
     pub disks: Vec<Series>,
@@ -113,6 +129,13 @@ impl DataPump {
 
 fn record(h: &mut History, s: &Snapshot) {
     h.cpu.push(s.cpu.utilization);
+    h.cpu_kernel.push(s.cpu.kernel);
+    h.per_cpu.resize(s.cpu.per_cpu.len(), Series::default());
+    h.per_cpu_kernel.resize(s.cpu.per_cpu.len(), Series::default());
+    for (i, (_, busy, kernel, _)) in s.cpu.per_cpu.iter().enumerate() {
+        h.per_cpu[i].push(*busy);
+        h.per_cpu_kernel[i].push(*kernel);
+    }
     let m = &s.memory;
     h.memory.push(if m.total > 0 { m.in_use as f64 * 100.0 / m.total as f64 } else { 0.0 });
     h.disks.resize(s.disks.len(), Series::default());
