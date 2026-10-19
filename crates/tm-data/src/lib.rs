@@ -10,6 +10,7 @@ pub mod diskinfo;
 pub mod features;
 pub mod gpu;
 pub mod memory;
+pub mod netadapter;
 pub mod network;
 pub mod procinfo;
 pub mod sampler;

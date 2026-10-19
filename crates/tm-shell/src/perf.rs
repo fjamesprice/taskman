@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tm_data::cpuinfo::CpuStatic;
 use tm_data::diskinfo::DiskStatic;
+use tm_data::netadapter::{Text as NetText, FLAG_DOMAIN, KIND_WIFI};
 use tm_model::NumberFormat;
 use tm_res::{fmt, mui};
 use tm_settings::RefreshRate;
@@ -103,9 +104,17 @@ struct Entry {
     kind: Kind,
     /// Position of the resource in its snapshot list (disks, adapters, GPUs).
     slot: usize,
+    /// What keeps the selection on the same resource when the list changes: the disk number,
+    /// the adapter's LUID.
+    key: u64,
     name: String,
     lines: Vec<Vec<Run>>,
     series: [f64; POINTS],
+    /// The sidebar chart's second series (network sends, dotted) and its scale reference line.
+    second: Option<[f64; POINTS]>,
+    reference: Option<(u16, String)>,
+    /// The first line is the adapter name, which `UpdateSideBarWidth` sizes (network, GPU).
+    adapter_line: bool,
     max: f64,
 }
 
@@ -175,6 +184,20 @@ pub struct PerfPage {
     disks: Vec<DiskStatic>,
     /// Transfer-rate chart scale per disk number, from the first time its view was shown.
     disk_scales: HashMap<u32, AutoScale>,
+    /// Throughput chart scales per adapter LUID: the view's chart (from the first time it was
+    /// shown) and the sidebar's (from when the entry was added).
+    net_scales: HashMap<u64, AutoScale>,
+    net_sb_scales: HashMap<u64, AutoScale>,
+    /// Widest dynamic block each view has had (`AtmDashboard::OnListenedPropertyChanged` sets
+    /// the block's minimum size to every extent it takes, so it never shrinks).
+    dyn_min: HashMap<Kind, f32>,
+    /// `AtmDashboard::OnWindowResize` has run since the sidebar had adapter entries: their
+    /// adapter names then have the width `GetAvailableSideBarTextWidth` gives.
+    names_sized: bool,
+    last_size: (f32, f32),
+    /// Signal strength icons (Taskmgr.exe 30658-30663) drawn over the page background, per bar
+    /// count, scale and background.
+    icons: HashMap<(u8, u32, u32), ID2D1Bitmap1>,
     /// Refreshes seen: the original's history position (the slot order of its rings).
     samples: u64,
     nf: NumberFormat,
@@ -293,6 +316,12 @@ impl PerfPage {
             chart_info: rect(0.0, 0.0, 0.0, 0.0),
             disks: Vec::new(),
             disk_scales: HashMap::new(),
+            net_scales: HashMap::new(),
+            net_sb_scales: HashMap::new(),
+            dyn_min: HashMap::new(),
+            names_sized: false,
+            last_size: (0.0, 0.0),
+            icons: HashMap::new(),
             samples: 0,
             nf: NumberFormat::from_user_locale(),
             bar_host,
@@ -353,11 +382,40 @@ impl PerfPage {
                 }
                 sc.decrement();
             }
+            // The network charts: the sidebar's of every connected adapter (created with the
+            // entry and rendered at once) and the view's created so far; a disconnected
+            // adapter's charts are not rendered (`EnableNetworkChart` turns auto-render off).
+            for a in &d.snap.network.adapters {
+                if a.connected && !self.net_sb_scales.contains_key(&a.luid) {
+                    self.net_sb_scales.insert(a.luid, AutoScale::default());
+                }
+            }
+            for (map, table) in [(&mut self.net_sb_scales, &scale::NET_RATE), (&mut self.net_scales, &scale::NET_RATE)] {
+                for (luid, sc) in map.iter_mut() {
+                    match d.snap.network.adapters.iter().position(|a| a.luid == *luid) {
+                        Some(i) if d.snap.network.adapters[i].connected => {
+                            let (recv, send) = net_rings(&d, i, self.samples);
+                            sc.render(table, 0, &recv, Some(&send), jump);
+                        }
+                        _ => sc.non_render(table.len()),
+                    }
+                    sc.decrement();
+                }
+            }
         }
-        self.entries = build_entries(&d, &self.disks);
-        if self.selected >= self.entries.len() {
-            self.selected = 0;
-        }
+        let was = self.entries.get(self.selected).map(|e| (e.kind, e.key));
+        self.entries = build_entries(&d, &self.disks, &self.net_sb_scales, &self.nf);
+        // The selection stays on its resource; a network view whose adapter went away shows the
+        // first connected adapter (`ShowActiveNetwork`), else the CPU (`AutoSwitchToCpuView`).
+        self.selected = match was {
+            Some((k, key)) => self
+                .entries
+                .iter()
+                .position(|e| e.kind == k && e.key == key)
+                .or_else(|| (k == Kind::Network).then(|| self.entries.iter().position(|e| e.kind == Kind::Network)).flatten())
+                .unwrap_or(0),
+            None => 0,
+        };
         self.data = Some(d);
         self.dirty = true;
     }
@@ -532,6 +590,21 @@ impl PerfPage {
             .clone()
     }
 
+    /// A leading-aligned format cut with an ellipsis at the layout box's right edge.
+    fn trimmed_format(&mut self, gfx: &Gfx, size: f32) -> IDWriteTextFormat {
+        self.formats
+            .entry((size.to_bits(), -1))
+            .or_insert_with(|| unsafe {
+                let f = gfx.dwrite.CreateTextFormat(w!("Segoe UI"), None, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("en-us")).expect("CreateTextFormat");
+                let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+                let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                let sign = gfx.dwrite.CreateEllipsisTrimmingSign(&f).ok();
+                let _ = f.SetTrimming(&DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 }, sign.as_ref());
+                f
+            })
+            .clone()
+    }
+
     fn chart_colors(&mut self, kind: Kind, sidebar: bool, pal: &Palette) -> ChartColors {
         let key = (kind.chart_type(), sidebar, pal.mode as u8);
         if let Some(c) = self.colors.get(&key) {
@@ -587,6 +660,7 @@ impl PerfPage {
                 41029 if !has(Kind::Gpu) => State::DISABLED,
                 48448 => State::DISABLED,
                 c if view_ids.contains(&c) => radio(c == current_view),
+                30551 if kind == Kind::Network => State::SHOW,
                 30551 => State::HIDE,
                 // Sidebar menu: Show graphs is removed while the graphs show.
                 30553 => State::HIDE,
@@ -629,6 +703,15 @@ impl PerfPage {
         let (w, h) = self.surface.size();
         let h_full = h;
         let scale = self.surface.scale.max(1.0);
+        // A resize after the adapter entries exist sizes their adapter names (OnWindowResize ->
+        // UpdateSideBarWidth); until then they are as wide as their text.
+        if (w, h) != self.last_size {
+            if self.last_size != (0.0, 0.0) && self.entries.iter().any(|e| e.adapter_line) {
+                self.names_sized = true;
+            }
+            self.last_size = (w, h);
+        }
+        let name_w = self.names_sized.then(|| sidebar_text_width(scale));
         let dpi = (96.0 * scale).round() as u32;
         // Overflow: the sidebar scrolls when its entries are taller than the viewer (7 px
         // down to the page bottom), and its entries then leave room for the bar; each entry is
@@ -644,8 +727,11 @@ impl PerfPage {
             .iter()
             .map(|e| {
                 let mut col = self.measure(gfx, &e.name, 16.0);
-                for l in &e.lines {
-                    let lw: f32 = l.iter().map(|(s, pad)| pad + self.measure(gfx, s, 12.0)).sum();
+                for (k, l) in e.lines.iter().enumerate() {
+                    let lw: f32 = match name_w {
+                        Some(nw) if k == 0 && e.adapter_line => nw,
+                        _ => l.iter().map(|(s, pad)| pad + self.measure(gfx, s, 12.0)).sum(),
+                    };
                     col = col.max(lw);
                 }
                 avail.max((SB_TEXT_X + col.ceil() + 9.0).ceil())
@@ -661,6 +747,7 @@ impl PerfPage {
         let mut texts: Vec<Text> = Vec::new();
         let mut jobs: Vec<ChartJob> = Vec::new();
         let mut fills: Vec<(D2D_RECT_F, Rgba)> = Vec::new();
+        let mut images: Vec<(D2D_RECT_F, ID2D1Bitmap1)> = Vec::new();
         // Measured: dark #FFFFFF / #CDCDCD text and a #272727 hover/selection fill, light
         // #000000 / #646464 and #F6F6F6.
         let (primary, secondary, sel_fill) = match pal.mode {
@@ -680,16 +767,30 @@ impl PerfPage {
                 fills.push((rect(r.left, r.top, r.right.min(SB_VIEW_R), r.bottom), sel_fill));
             }
             let ch = chart_h(e);
-            jobs.push(ChartJob { key: format!("sb{i}"), r: rect(r.left + 10.0, r.top + 10.0, r.left + 70.0, r.top + 10.0 + ch), kind: e.kind, sidebar: true, data: e.series, second: None, max: e.max, reference: None });
+            jobs.push(ChartJob {
+                key: format!("sb{i}"),
+                r: rect(r.left + 10.0, r.top + 10.0, r.left + 70.0, r.top + 10.0 + ch),
+                kind: e.kind,
+                sidebar: true,
+                data: e.series,
+                second: e.second.map(|s| (s, false)),
+                max: e.max,
+                reference: e.reference.clone(),
+            });
             let tx = r.left + SB_TEXT_X;
             // The value lines are drawn 1 px right of their elements (measured).
             texts.push(Text::new(&e.name, 16.0, tx, r.top + 5.0, SB_VIEW_R, primary));
             let mut y = r.top + 5.0 + 21.0;
-            for line in &e.lines {
+            for (k, line) in e.lines.iter().enumerate() {
                 let mut x = tx + 1.0;
                 for (s, pad) in line {
                     x += pad;
-                    let t = Text::new(s, 12.0, x, y, SB_VIEW_R, secondary);
+                    let mut t = Text::new(s, 12.0, x, y, SB_VIEW_R, secondary);
+                    if let (Some(nw), 0, true) = (name_w, k, e.adapter_line) {
+                        // A sized adapter name ends in an ellipsis at its element's edge.
+                        t.r = tx + nw;
+                        t.trim = true;
+                    }
                     x += self.measure(gfx, s, 12.0);
                     texts.push(t);
                 }
@@ -705,15 +806,16 @@ impl PerfPage {
         let right = if self.tb_over.is_some() { left + MIN_CONTENT_W - PAD_R } else { (w - PAD_R).max(left + 100.0) };
         let h = tb_h;
         if let (Some(e), Some(d)) = (self.entries.get(self.selected).cloned(), self.data.clone()) {
-            let (title, name, dynamic, statics) = self.details(&e, &d);
+            let (title, name, dynamic, statics, signal) = self.details(&e, &d);
             texts.push(Text::new(&title, TITLE_FONT, left, TITLE_Y, right, primary));
             let title_w = self.measure(gfx, &title, TITLE_FONT);
             texts.push(Text::right(&name, 16.0, left + title_w + 15.0, TITLE_Y + 14.0, right, primary));
             // Info blocks: as tall as the taller of the two.
-            let stat_h = statics.len() as f32 * STAT_ROW;
+            // The signal strength row is the icon element's 19 px.
+            let stat_h = statics.len() as f32 * STAT_ROW + if signal.is_some() { STAT_ROW + 1.0 } else { 0.0 };
             let dyn_h = dynamic.len() as f32 * DYN_ROW - 8.0;
-            let line = Rgba::from_colorref(self.chart_colors(e.kind, false, pal).line);
-            let legend = legend_color(pal.mode, line);
+            let cc = self.chart_colors(e.kind, false, pal);
+            let legend = |dashed: bool| legend_color(pal.mode, e.kind, Rgba::from_colorref(if dashed { cc.line2 } else { cc.line }));
             let info_h = dyn_h.max(stat_h).ceil();
             let info_top = (h - PAD_B - info_h).floor();
             let chart_bottom = info_top - INFO_GAP;
@@ -730,10 +832,10 @@ impl PerfPage {
                         if *dashed {
                             for k in 0..7 {
                                 let t = y + 3.0 + 6.0 * k as f32;
-                                fills.push((rect(x, t, x + 2.0, t + 3.0), legend));
+                                fills.push((rect(x, t, x + 2.0, t + 3.0), legend(true)));
                             }
                         } else {
-                            fills.push((rect(x, y + 3.0, x + 2.0, y + 43.0), legend));
+                            fills.push((rect(x, y + 3.0, x + 2.0, y + 43.0), legend(false)));
                         }
                         x += 8.0;
                     }
@@ -745,12 +847,34 @@ impl PerfPage {
                 }
                 y += DYN_ROW;
             }
+            // The dynamic block keeps the widest extent its view has had.
+            let min = self.dyn_min.entry(e.kind).or_insert(0.0);
+            *min = min.max(dyn_right - inner);
+            let dyn_right = inner + *min;
             // Static labels and values are drawn 2 px into elements 4 px wider than their text.
-            let label_w = statics.iter().map(|(l, _)| self.measure(gfx, l, 12.0).ceil()).fold(0.0, f32::max) + 4.0;
+            let signal_label = mui(34564);
+            let label_w = statics.iter().map(|(l, _)| l.as_str()).chain(signal.map(|_| signal_label)).map(|l| self.measure(gfx, l, 12.0).ceil()).fold(0.0, f32::max) + 4.0;
             for (k, (l, v)) in statics.iter().enumerate() {
                 let y = info_top + k as f32 * STAT_ROW;
                 texts.push(Text::new(l, 12.0, dyn_right + 10.0 + 2.0, y, right, secondary));
                 texts.push(Text::new(v, 12.0, dyn_right + 10.0 + label_w + 10.0 + 2.0, y, right, primary));
+            }
+            // "Signal strength:" and its icon, at the value element's top left.
+            if let Some(bars) = signal {
+                let y = info_top + statics.len() as f32 * STAT_ROW;
+                texts.push(Text::new(signal_label, 12.0, dyn_right + 10.0 + 2.0, y, right, secondary));
+                let key = (bars, dpi, pal.background.d2d().r.to_bits() ^ pal.background.d2d().g.to_bits().rotate_left(8) ^ pal.background.d2d().b.to_bits().rotate_left(16));
+                if !self.icons.contains_key(&key) {
+                    if let Some((b, _)) = signal_icon(gfx, bars, dpi, pal.background) {
+                        self.icons.insert(key, b);
+                    }
+                }
+                if let Some(b) = self.icons.get(&key) {
+                    let px = unsafe { b.GetPixelSize() };
+                    let x = ((dyn_right + 10.0 + label_w + 10.0) * scale).round() / scale;
+                    let yy = (y * scale).round() / scale;
+                    images.push((rect(x, yy, x + px.width as f32 / scale, yy + px.height as f32 / scale), b.clone()));
+                }
             }
             self.layout_charts(&e, &d, left, right, chart_bottom, pal, secondary, &mut texts, &mut jobs, &mut fills);
         }
@@ -778,11 +902,11 @@ impl PerfPage {
         let mut canvas = self.canvas.take().unwrap_or_else(Canvas::new);
         let mut bitmaps = std::mem::take(&mut self.bitmaps);
 
-        let mut formats: HashMap<(u32, bool), IDWriteTextFormat> = HashMap::new();
+        let mut formats: HashMap<(u32, bool, bool), IDWriteTextFormat> = HashMap::new();
         for t in &texts {
-            let k = (t.size.to_bits(), t.right_aligned);
+            let k = (t.size.to_bits(), t.right_aligned, t.trim);
             if !formats.contains_key(&k) {
-                let f = self.format(gfx, t.size, if t.right_aligned { DWRITE_TEXT_ALIGNMENT_TRAILING } else { DWRITE_TEXT_ALIGNMENT_LEADING });
+                let f = if t.trim { self.trimmed_format(gfx, t.size) } else { self.format(gfx, t.size, if t.right_aligned { DWRITE_TEXT_ALIGNMENT_TRAILING } else { DWRITE_TEXT_ALIGNMENT_LEADING }) };
                 formats.insert(k, f);
             }
         }
@@ -829,11 +953,16 @@ impl PerfPage {
                 dc.DrawBitmap(&bmp, Some(r), 1.0, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None, None);
                 dc.PopAxisAlignedClip();
             }
+            for (r, b) in &images {
+                dc.PushAxisAlignedClip(&clips[1], D2D1_ANTIALIAS_MODE_ALIASED);
+                dc.DrawBitmap(b, Some(r), 1.0, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None, None);
+                dc.PopAxisAlignedClip();
+            }
             for (k, t) in texts.iter().enumerate() {
                 dc.PushAxisAlignedClip(&clips[group(k, sidebar_items.0)], D2D1_ANTIALIAS_MODE_ALIASED);
                 brush.SetColor(&t.color.d2d());
                 utf16(&t.s, &mut buf);
-                let f = &formats[&(t.size.to_bits(), t.right_aligned)];
+                let f = &formats[&(t.size.to_bits(), t.right_aligned, t.trim)];
                 dc.DrawText(&buf, f, &rect(t.x, t.y + TEXT_DY, t.r, t.y + TEXT_DY + t.size * 2.0), &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_GDI_CLASSIC);
                 dc.PopAxisAlignedClip();
             }
@@ -867,8 +996,9 @@ impl PerfPage {
         }
     }
 
-    /// Title, resource name, dynamic rows (label, value) and static rows of the view.
-    fn details(&self, e: &Entry, d: &UiData) -> (String, String, Vec<Vec<Dyn>>, Vec<(String, String)>) {
+    /// Title, resource name, dynamic rows (label, value), static rows of the view, and the
+    /// signal strength icon's bars.
+    fn details(&self, e: &Entry, d: &UiData) -> (String, String, Vec<Vec<Dyn>>, Vec<(String, String)>, Option<u8>) {
         let s = &d.snap;
         match e.kind {
             Kind::Cpu => {
@@ -894,7 +1024,7 @@ impl PerfPage {
                     statics.push((mui(34258).to_string(), cache(st.l2)));
                     statics.push((mui(34259).to_string(), cache(st.l3)));
                 }
-                (mui(33845).into(), st.name, dynamic, statics)
+                (mui(33845).into(), st.name, dynamic, statics, None)
             }
             Kind::Memory => {
                 let m = &s.memory;
@@ -910,7 +1040,7 @@ impl PerfPage {
                     (mui(34380).to_string(), form_factor_name(m.form_factor).to_string()),
                     (mui(34381).to_string(), bytes_text(m.hardware_reserved)),
                 ];
-                (mui(33855).into(), format!("{} {}", bytes_text(m.installed.max(m.total)), memory_type_name(m.memory_type)), dynamic, statics)
+                (mui(33855).into(), format!("{} {}", bytes_text(m.installed.max(m.total)), memory_type_name(m.memory_type)), dynamic, statics, None)
             }
             Kind::Disk => {
                 // AtmDiskView::Update (dynamic) and ResetStaticContent (static).
@@ -928,9 +1058,38 @@ impl PerfPage {
                 statics.push((mui(34455).to_string(), mui(if st.system { 32280 } else { 32281 }).to_string()));
                 statics.push((mui(34456).to_string(), mui(if st.page_file { 32280 } else { 32281 }).to_string()));
                 statics.push((mui(34451).to_string(), disk_type_text(&st)));
-                (e.name.clone(), st.name.clone(), dynamic, statics)
+                (e.name.clone(), st.name.clone(), dynamic, statics, None)
             }
-            _ => (e.name.clone(), String::new(), vec![e.lines.iter().map(|l| dy("", l.iter().map(|r| r.0.as_str()).collect::<String>())).collect()], Vec::new()),
+            Kind::Network => {
+                // AtmNetworkView::Update (dynamic), Reset (title and resource name) and
+                // ShowAdapterDetails (static): rows without a value are left out; the IP
+                // addresses show "-" when unknown.
+                let a = s.network.adapters.get(e.slot).cloned().unwrap_or_default();
+                let dynamic = vec![vec![(mui(34562).to_string(), net_speed_text(&self.nf, a.send_bps), Some(true))], vec![(mui(34561).to_string(), net_speed_text(&self.nf, a.receive_bps), Some(false))]];
+                let text = |t: &NetText| match t {
+                    NetText::Id(id) => mui(*id).to_string(),
+                    NetText::Str(s) => s.clone(),
+                };
+                let mut statics = Vec::new();
+                if !a.alias.is_empty() {
+                    statics.push((mui(34549).to_string(), a.alias.clone()));
+                }
+                if let Some(ssid) = a.ssid.as_ref().filter(|_| a.flags & KIND_WIFI == KIND_WIFI) {
+                    statics.push((mui(34558).to_string(), ssid.clone()));
+                }
+                if !a.dns_name.is_empty() {
+                    let label = if a.flags & 8 != 0 { 34557 } else if a.flags & FLAG_DOMAIN != 0 { 34555 } else { 34554 };
+                    statics.push((mui(label).to_string(), text(&a.dns_name)));
+                }
+                if let Some(t) = &a.conn_type {
+                    statics.push((mui(34551).to_string(), text(t)));
+                }
+                let or_dash = |v: &str| if v.is_empty() { "-".to_string() } else { v.to_string() };
+                statics.push((mui(34552).to_string(), or_dash(&a.ipv4)));
+                statics.push((mui(34553).to_string(), or_dash(&a.ipv6)));
+                (e.name.clone(), a.description.clone(), dynamic, statics, a.signal_bars)
+            }
+            _ => (e.name.clone(), String::new(), vec![e.lines.iter().map(|l| dy("", l.iter().map(|r| r.0.as_str()).collect::<String>())).collect()], Vec::new(), None),
         }
     }
 
@@ -1069,6 +1228,40 @@ impl PerfPage {
                 texts.push(Text::new(rate_label, 11.0, left, rate_label_y, right, secondary));
                 texts.push(Text::right(mui(34478), 11.0, left, rate_label_y, right, secondary));
             }
+            Kind::Network => {
+                // net_chart: "Throughput" and the scale's label over the chart, the rate label
+                // and "0" under it; receive filled, send a dashed line (SetPlotTypes(receive,
+                // send)), both times the scale's factor, with the scale reference line.
+                let luid = e.key;
+                if !self.net_scales.contains_key(&luid) {
+                    // AddNetworkChart: created when the adapter's view is first shown.
+                    let mut sc = AutoScale::default();
+                    let (r, s) = net_rings(d, e.slot, self.samples);
+                    sc.render(&scale::NET_RATE, 0, &r, Some(&s), self.jump_scale());
+                    self.net_scales.insert(luid, sc);
+                }
+                let sc = scale::NET_RATE[self.net_scales[&luid].current.unwrap_or(0)];
+                texts.push(Text::new(mui(34560), 11.0, left, CHART_Y, right, secondary));
+                texts.push(Text::right(mui(sc.label), 11.0, left, CHART_Y, right, secondary));
+                let cb = bottom - LABEL_H - 2.0;
+                let f = sc.factor();
+                let nh = h.net.iter().find(|x| x.luid == luid);
+                let recv = nh.map(|x| x.recv.points()).unwrap_or([0.0; POINTS]).map(|v| v * f);
+                let send = nh.map(|x| x.send.points()).unwrap_or([0.0; POINTS]).map(|v| v * f);
+                let text = if sc.reference != 0 { mui(sc.reference).to_string() } else { String::new() };
+                jobs.push(ChartJob {
+                    key: format!("net{luid}"),
+                    r: rect(left, CHART_Y + LABEL_H + 3.0, right, cb),
+                    kind: Kind::Network,
+                    sidebar: false,
+                    data: recv,
+                    second: Some((send, false)),
+                    max: 100.0,
+                    reference: Some((sc.pos, text)),
+                });
+                texts.push(Text::new(rate_label, 11.0, left, cb + 2.0, right, secondary));
+                texts.push(Text::right(mui(33819), 11.0, left, cb + 2.0, right, secondary));
+            }
             _ => {
                 texts.push(Text::new(over_title, 11.0, left, CHART_Y, right, secondary));
                 let cb = bottom - LABEL_H - 2.0;
@@ -1123,15 +1316,17 @@ struct Text {
     r: f32,
     color: Rgba,
     right_aligned: bool,
+    /// Cut at `r` with an ellipsis (DirectUI's endellipsis).
+    trim: bool,
 }
 
 impl Text {
     fn new(s: &str, size: f32, x: f32, y: f32, r: f32, color: Rgba) -> Self {
-        Text { s: s.to_string(), size, x, y, r, color, right_aligned: false }
+        Text { s: s.to_string(), size, x, y, r, color, right_aligned: false, trim: false }
     }
 
     fn right(s: &str, size: f32, x: f32, y: f32, r: f32, color: Rgba) -> Self {
-        Text { s: s.to_string(), size, x, y, r, color, right_aligned: true }
+        Text { s: s.to_string(), size, x, y, r, color, right_aligned: true, trim: false }
     }
 }
 
@@ -1259,26 +1454,32 @@ fn disk_type_text(st: &DiskStatic) -> String {
     fmt(mui(48304), &[kind, mui(bus)])
 }
 
-/// Legend bars of the disk and network speeds (`TmLegendElement::LoadColors`): dark mode
-/// takes entry 2 of the table at 0x1402e9f10 (#218B8B), otherwise the chart type's line part
-/// (observed: #4A7500, CHARTVIEW part 18, on the light Disk view).
-fn legend_color(mode: Mode, line: Rgba) -> Rgba {
+/// Legend bars of the disk and network speeds (`TmLegendElement::LoadColors`): dark mode takes
+/// the chart type's entry of the table at 0x1402e9f10 (disk #218B8B, network #EF8CCB),
+/// otherwise the series' line part (TMT_FILLCOLOR of CHARTVIEW parts 18 and 20 for the disk,
+/// 25 and 27 for the network; observed: #4A7500 on the light Disk view).
+fn legend_color(mode: Mode, kind: Kind, line: Rgba) -> Rgba {
+    const DARK: [u32; 5] = [0xCDB031, 0xF18D76, 0x8B8B21, 0xCB8CEF, 0xC983A0];
     match mode {
-        Mode::Dark => Rgba::from_colorref(0x8B8B21),
+        Mode::Dark => Rgba::from_colorref(DARK[kind.chart_type()]),
         _ => line,
     }
 }
 
-fn build_entries(d: &UiData, disks: &[DiskStatic]) -> Vec<Entry> {
+fn build_entries(d: &UiData, disks: &[DiskStatic], net_scales: &HashMap<u64, AutoScale>, nf: &NumberFormat) -> Vec<Entry> {
     let s = &d.snap;
     let mut items = Vec::new();
     let c = &s.cpu;
     items.push(Entry {
         kind: Kind::Cpu,
         slot: 0,
+        key: 0,
         name: mui(33845).to_string(),
         lines: vec![vec![(pct(c.utilization), 0.0), (format!("{:.2} GHz", c.speed_ghz), 5.0)]],
         series: d.history.cpu.points(),
+        second: None,
+        reference: None,
+        adapter_line: false,
         max: 100.0,
     });
     let m = &s.memory;
@@ -1286,9 +1487,13 @@ fn build_entries(d: &UiData, disks: &[DiskStatic]) -> Vec<Entry> {
     items.push(Entry {
         kind: Kind::Memory,
         slot: 0,
+        key: 0,
         name: mui(33855).to_string(),
         lines: vec![vec![(format!("{} ({})", pair_text(m.in_use, m.total), pct(load)), 0.0)]],
         series: d.history.memory.points(),
+        second: None,
+        reference: None,
+        adapter_line: false,
         max: 100.0,
     });
     for (i, disk) in s.disks.iter().enumerate() {
@@ -1297,57 +1502,160 @@ fn build_entries(d: &UiData, disks: &[DiskStatic]) -> Vec<Entry> {
         items.push(Entry {
             kind: Kind::Disk,
             slot: i,
+            key: disk.index as u64,
             name: disk_name(disk.index, st),
             lines: vec![vec![(st.map(disk_type_text).unwrap_or_default(), 0.0)], vec![(format!("{:.0}%", disk.active_time), 0.0)]],
             series: d.history.disks.get(i).map(Series::points).unwrap_or([0.0; POINTS]),
+            second: None,
+            reference: None,
+            adapter_line: false,
             max: 100.0,
         });
     }
-    let adapters: Vec<_> = s.network.adapters.iter().filter(|a| a.connected).collect();
-    for (i, a) in adapters.iter().enumerate() {
-        let series = d.history.adapters.get(i).map(Series::points).unwrap_or([0.0; POINTS]);
-        let peak = series.iter().cloned().fold(0.0f64, f64::max);
-        let kind = if a.if_type == 71 { mui(34694) } else { mui(34693) };
+    // AddSidebarEntry and SidebarRender: entries in table order, shown while connected
+    // (`UpdateSidebarChart` hides a disconnected adapter's entry while the graphs show): the
+    // title, the connection name, and "S: " send "R: " receive in the larger value's unit.
+    for (i, a) in s.network.adapters.iter().enumerate() {
+        if !a.connected {
+            continue;
+        }
+        let sc = scale::NET_RATE[net_scales.get(&a.luid).and_then(|x| x.current).unwrap_or(0)];
+        let f = sc.factor();
+        let h = d.history.net.iter().find(|x| x.luid == a.luid);
+        let recv = h.map(|x| x.recv.points()).unwrap_or([0.0; POINTS]).map(|v| v * f);
+        let send = h.map(|x| x.send.points()).unwrap_or([0.0; POINTS]).map(|v| v * f);
+        let (st, rt) = net_pair_text(nf, a.send_bps, a.receive_bps);
         items.push(Entry {
             kind: Kind::Network,
             slot: i,
-            name: kind.to_string(),
-            lines: vec![vec![(a.alias.clone(), 0.0)], vec![(format!("S: {} R: {}", kbps(a.send_bps * 8.0), kbps(a.receive_bps * 8.0)), 0.0)]],
-            series,
-            max: nice_scale(peak),
+            key: a.luid,
+            name: mui(a.title).to_string(),
+            lines: vec![vec![(a.alias.clone(), 0.0)], vec![(mui(34569).to_string(), 0.0), (st, 0.0), (mui(34570).to_string(), 0.0), (rt, 0.0)]],
+            series: recv,
+            second: Some(send),
+            // A sidebar chart gets its reference line without the text (`UpdateChartData`
+            // sends "" while flag 2 of +0x1d4 is set).
+            reference: Some((sc.pos, String::new())),
+            adapter_line: true,
+            max: 100.0,
         });
     }
     for (i, g) in s.gpu.adapters.iter().enumerate() {
         items.push(Entry {
             kind: Kind::Gpu,
             slot: i,
+            key: i as u64,
             name: format!("{} {}", mui(33860), g.index),
             lines: vec![vec![(g.max_engine.clone(), 0.0)], vec![(pct(g.utilization), 0.0)]],
             series: d.history.gpus.get(i).map(Series::points).unwrap_or([0.0; POINTS]),
+            second: None,
+            reference: None,
+            adapter_line: false,
             max: 100.0,
         });
     }
     items
 }
 
-fn kbps(bps: f64) -> String {
-    let (v, u) = if bps >= 1e9 { (bps / 1e9, "Gbps") } else if bps >= 1e6 { (bps / 1e6, "Mbps") } else { (bps / 1e3, "Kbps") };
-    format!("{v:.1} {u}")
+/// `ATM_INSTANT_VALUE_SCALE` of the network values (0x1402dc0d0): Kbps up to 999999 bits/s,
+/// then Mbps and Gbps, in powers of 1000.
+const NET_UNITS: [(f64, f64, u32); 3] = [(999999.0, 0.001, 32876), (999999999.0, 1e-6, 32877), (999999999999.0, 1e-9, 32878)];
+
+/// `ChooseScaleIndexForValue`: the first unit whose limit holds the value (0 for 0).
+fn unit_index(units: &[(f64, f64, u32)], v: f64) -> usize {
+    if v == 0.0 {
+        0
+    } else {
+        units.iter().position(|s| v <= s.0).unwrap_or(0)
+    }
 }
 
-/// Chart scale for throughput: the next 1-2-5 step above the peak, at least 100 Kbps.
-fn nice_scale(peak: f64) -> f64 {
-    let mut s = 100e3;
-    let steps = [1.0, 2.0, 5.0];
-    'outer: for exp in 5..12 {
-        for m in steps {
-            s = m * 10f64.powi(exp);
-            if s >= peak {
-                break 'outer;
+/// A value in a unit as `GetBestFitUnit` prints it: one decimal from 0.05 to below 100.
+fn unit_number(nf: &NumberFormat, v: f64) -> String {
+    tm_print(nf, v, (0.05..100.0).contains(&v) as u32)
+}
+
+/// The view's "Send" and "Receive" values: "%1!s! %2!s!" in each value's own unit.
+fn net_speed_text(nf: &NumberFormat, bps: f64) -> String {
+    let i = unit_index(&NET_UNITS, bps);
+    fmt(mui(34563), &[&unit_number(nf, bps * NET_UNITS[i].1), mui(NET_UNITS[i].2)])
+}
+
+/// The sidebar's send and receive (`SidebarRender`, client): both in the unit of the larger,
+/// the send as "%1!s! " without it and the receive as "%1!s! %2!s! ".
+fn net_pair_text(nf: &NumberFormat, send: f64, recv: f64) -> (String, String) {
+    let i = unit_index(&NET_UNITS, send.max(recv));
+    let (f, unit) = (NET_UNITS[i].1, mui(NET_UNITS[i].2));
+    (fmt(mui(34566), &[&unit_number(nf, send * f)]), fmt(mui(34567), &[&unit_number(nf, recv * f), unit]))
+}
+
+/// The adapter's receive and send histories in the original's ring slot order.
+fn net_rings(d: &UiData, slot: usize, samples: u64) -> ([f64; POINTS], [f64; POINTS]) {
+    let luid = d.snap.network.adapters[slot].luid;
+    let h = d.history.net.iter().find(|x| x.luid == luid);
+    let r = h.map(|x| x.recv.points()).unwrap_or([0.0; POINTS]);
+    let s = h.map(|x| x.send.points()).unwrap_or([0.0; POINTS]);
+    (scale::ring(&r, samples), scale::ring(&s, samples))
+}
+
+/// `AtmBaseView::GetAvailableSideBarTextWidth(chart width, -1)` in DIPs: the sidebar's 218 DIPs
+/// in pixels, less 96 / dpi x 10 (pixels, as written), the 60 DIP chart and 40, at least 40.
+fn sidebar_text_width(scale: f32) -> f32 {
+    let w = (scale * 218.0) as i32 - ((1.0 / scale) * 10.0) as i32 - (60.0 * scale).round() as i32 - 40;
+    w.max(40) as f32 / scale
+}
+
+/// The "Signal strength:" icon: Taskmgr.exe's icon 30658 + bars at the small icon size
+/// (`CAdapter::GetWirelessBarsIcon`), drawn with `DrawIconEx` over the page background as
+/// DirectUI paints an icon element. Returns the bitmap and its size in pixels.
+fn signal_icon(gfx: &Gfx, bars: u8, dpi: u32, bg: Rgba) -> Option<(ID2D1Bitmap1, i32)> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Graphics::Gdi::*;
+    use windows::Win32::Foundation::FreeLibrary;
+    use windows::Win32::System::LibraryLoader::{LoadLibraryExW, LOAD_LIBRARY_AS_DATAFILE, LOAD_LIBRARY_AS_IMAGE_RESOURCE};
+    use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
+    use windows::Win32::UI::HiDpi::GetSystemMetricsForDpi;
+    use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, DrawIconEx, LoadImageW, DI_NORMAL, HICON, IMAGE_ICON, LR_DEFAULTCOLOR, SM_CXSMICON};
+    unsafe {
+        let mut dir = [0u16; 260];
+        let n = GetSystemDirectoryW(Some(&mut dir)) as usize;
+        let mut path: Vec<u16> = dir[..n].to_vec();
+        path.extend("\\Taskmgr.exe\0".encode_utf16());
+        let m = LoadLibraryExW(PCWSTR(path.as_ptr()), None, LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE).ok()?;
+        let cx = GetSystemMetricsForDpi(SM_CXSMICON, dpi);
+        let icon = LoadImageW(Some(m.into()), PCWSTR((30658 + bars as usize) as *const u16), IMAGE_ICON, cx, cx, LR_DEFAULTCOLOR);
+        let _ = FreeLibrary(m);
+        let icon = HICON(icon.ok()?.0);
+        let dc = CreateCompatibleDC(None);
+        let bi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: cx, biHeight: -cx, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() },
+            ..Default::default()
+        };
+        let mut bits = std::ptr::null_mut();
+        let out = match CreateDIBSection(Some(dc), &bi, DIB_RGB_COLORS, &mut bits, None, 0) {
+            Ok(dib) => {
+                let old = SelectObject(dc, dib.into());
+                let px = std::slice::from_raw_parts_mut(bits as *mut u8, (cx * cx * 4) as usize);
+                let c = |v: f32| (v * 255.0).round() as u8;
+                for p in px.chunks_exact_mut(4) {
+                    p.copy_from_slice(&[c(bg.2), c(bg.1), c(bg.0), 255]);
+                }
+                let _ = DrawIconEx(dc, 0, 0, icon, cx, cx, 0, None, DI_NORMAL);
+                let _ = GdiFlush();
+                let mut copy = px.to_vec();
+                for p in copy.chunks_exact_mut(4) {
+                    p[3] = 255;
+                }
+                SelectObject(dc, old);
+                let _ = DeleteObject(dib.into());
+                gfx.bitmap_from_pbgra(cx as u32, cx as u32, &copy).map(|b| (b, cx))
             }
-        }
+            Err(_) => None,
+        };
+        let _ = DeleteDC(dc);
+        let _ = DestroyIcon(icon);
+        out
     }
-    s
 }
 
 #[cfg(test)]

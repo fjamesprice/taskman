@@ -56,9 +56,17 @@ pub struct History {
     /// Per physical disk, read and write bytes per second.
     pub disk_read: Vec<Series>,
     pub disk_write: Vec<Series>,
-    /// Per connected adapter (snapshot order), send + receive bits per second.
-    pub adapters: Vec<Series>,
+    /// Per adapter (snapshot order, kept by LUID, connected or not, as `CAdapter::Update`
+    /// records them): send and receive bits per second.
+    pub net: Vec<NetHistory>,
     pub gpus: Vec<Series>,
+}
+
+#[derive(Clone, Default)]
+pub struct NetHistory {
+    pub luid: u64,
+    pub send: Series,
+    pub recv: Series,
 }
 
 pub struct UiData {
@@ -174,11 +182,18 @@ fn record(h: &mut History, s: &Snapshot) {
         h.disk_read[i].push(d.read_bps);
         h.disk_write[i].push(d.write_bps);
     }
-    let adapters: Vec<_> = s.network.adapters.iter().filter(|a| a.connected).collect();
-    h.adapters.resize(adapters.len(), Series::default());
-    for (i, a) in adapters.iter().enumerate() {
-        h.adapters[i].push((a.send_bps + a.receive_bps) * 8.0);
-    }
+    let mut old = std::mem::take(&mut h.net);
+    h.net = s
+        .network
+        .adapters
+        .iter()
+        .map(|a| {
+            let mut n = old.iter().position(|x| x.luid == a.luid).map(|k| old.swap_remove(k)).unwrap_or(NetHistory { luid: a.luid, ..Default::default() });
+            n.send.push(a.send_bps);
+            n.recv.push(a.receive_bps);
+            n
+        })
+        .collect();
     h.gpus.resize(s.gpu.adapters.len(), Series::default());
     for (i, g) in s.gpu.adapters.iter().enumerate() {
         h.gpus[i].push(g.utilization);

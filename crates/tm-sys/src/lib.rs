@@ -8,6 +8,7 @@
 pub mod disk;
 pub mod feature;
 pub mod kuser;
+pub mod net;
 pub mod nt;
 pub mod pcw;
 pub mod spi;

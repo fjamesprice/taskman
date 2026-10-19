@@ -6,24 +6,30 @@
 use crate::chartv::POINTS;
 
 /// One entry of a scale table (`ScaleContext` entries, 0x20 bytes): label string id (the
-/// value at the top, "100 KB/s"), the reference line's string id, the value at the top, and the
-/// reference line position in percent. The data factor is 100 / max (exactly the stored one).
+/// value at the top, "100 KB/s"), the reference line's string id, the data factor, the value at
+/// the top, and the reference line position in percent.
 #[derive(Clone, Copy, Debug)]
 pub struct Scale {
     pub label: u32,
     pub reference: u32,
+    pub mult: f64,
     pub max: f64,
     pub pos: u16,
 }
 
 impl Scale {
     pub fn factor(&self) -> f64 {
-        100.0 / self.max
+        self.mult
     }
 }
 
+/// An entry whose stored factor is exactly 100 / max (all of the disk table's).
 const fn s(label: u32, reference: u32, max: f64, pos: u16) -> Scale {
-    Scale { label, reference, max, pos }
+    Scale { label, reference, mult: 100.0 / max, max, pos }
+}
+
+const fn m(label: u32, reference: u32, mult: f64, max: f64, pos: u16) -> Scale {
+    Scale { label, reference, mult, max, pos }
 }
 
 /// Disk transfer rate, bytes/s (table at 0x1402ff1a0, ten entries, default 0): 100 KB/s to
@@ -39,6 +45,25 @@ pub const DISK_RATE: [Scale; 10] = [
     s(32847, 32856, 1073741824.0, 30),
     s(32848, 32857, 10737418240.0, 20),
     s(32849, 32858, 107374182400.0, 10),
+];
+
+/// Network throughput, bits/s (`PTR_DAT_1402d1d80`, table at 0x1402ff7c0, 13 entries,
+/// default 0; the main and sidebar charts both use it): 100 Kbps to 100 Gbps. Several stored
+/// factors are not exactly 100 / max (1.9999999999999998e-05 for 5 Mbps).
+pub const NET_RATE: [Scale; 13] = [
+    m(32820, 0, 0.001, 100000.0, 100),
+    m(32821, 32830, 0.00019999999999999998, 500000.0, 90),
+    m(32822, 32831, 9.999999999999999e-05, 1000000.0, 80),
+    m(32884, 32887, 1.9999999999999998e-05, 5000000.0, 75),
+    m(32823, 32832, 9.090909090909091e-06, 11000000.0, 70),
+    m(32885, 32888, 3.846153846153846e-06, 26000000.0, 65),
+    m(32824, 32833, 1.8518518518518519e-06, 54000000.0, 60),
+    m(32825, 32834, 1e-06, 100000000.0, 50),
+    m(32886, 32889, 4.0000000000000003e-07, 250000000.0, 45),
+    m(32826, 32835, 2.0000000000000002e-07, 500000000.0, 40),
+    m(32827, 32836, 1.0000000000000001e-07, 1000000000.0, 30),
+    m(32828, 32837, 1e-08, 10000000000.0, 20),
+    m(32829, 32838, 9.999999999999999e-10, 100000000000.0, 10),
 ];
 
 /// `ScaleContext::FindBestFit`: for each non-zero value the first scale whose top holds it

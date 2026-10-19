@@ -1,6 +1,6 @@
 //! Per-process network bytes from SRUM real-time stats (`CRUMAPIHelper`, `SrumThread`,
-//! `SrumHelperCallbackImpl`; `taskmgr-exe.md` section 3) and adapter counters from
-//! `GetIfTable2` for the Performance page.
+//! `SrumHelperCallbackImpl`; `taskmgr-exe.md` section 3); the adapters of the Performance page
+//! are in `netadapter`.
 //!
 //! SRUM needs an STA with a message pump on the registering thread; callbacks arrive about
 //! once a second on that thread, independent of the refresh rate. Record sets passed to the
@@ -11,6 +11,8 @@ use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tm_sys::srum::{self, RecordSet, SrumApi};
+
+pub use crate::netadapter::{Adapter, AdapterCollector};
 
 #[derive(Default)]
 pub struct SrumShared {
@@ -159,21 +161,6 @@ unsafe fn srum_thread(shared: Arc<Mutex<SrumShared>>, admin: bool, stop: windows
     CoUninitialize();
 }
 
-/// Network adapter counters for the Performance page.
-#[derive(Clone, Debug, Default, Serialize, serde::Deserialize)]
-#[serde(default)]
-pub struct Adapter {
-    pub luid: u64,
-    pub index: u32,
-    pub alias: String,
-    pub description: String,
-    pub if_type: u32,
-    pub connected: bool,
-    pub link_speed_bps: u64,
-    pub send_bps: f64,
-    pub receive_bps: f64,
-}
-
 #[derive(Clone, Debug, Default, Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct NetworkSystem {
@@ -183,55 +170,4 @@ pub struct NetworkSystem {
     pub sys_bps: f64,
     pub srum_callbacks: u64,
     pub srum_error: Option<u32>,
-}
-
-pub struct AdapterCollector {
-    prev: HashMap<u64, (u64, u64, i64)>,
-}
-
-impl AdapterCollector {
-    pub fn new() -> Self {
-        AdapterCollector { prev: HashMap::new() }
-    }
-
-    pub fn sample(&mut self, now: i64) -> Vec<Adapter> {
-        use windows::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_TABLE2};
-        let mut out = Vec::new();
-        unsafe {
-            let mut t: *mut MIB_IF_TABLE2 = core::ptr::null_mut();
-            if GetIfTable2(&mut t).is_err() || t.is_null() {
-                return out;
-            }
-            let rows = core::slice::from_raw_parts((*t).Table.as_ptr(), (*t).NumEntries as usize);
-            for r in rows {
-                // Physical, hardware interfaces only (filter refined by the parity harness).
-                if r.InterfaceAndOperStatusFlags._bitfield & 1 == 0 {
-                    continue; // HardwareInterface
-                }
-                let luid = r.InterfaceLuid.Value;
-                let (ino, outo) = (r.InOctets, r.OutOctets);
-                let mut a = Adapter {
-                    luid,
-                    index: r.InterfaceIndex,
-                    alias: String::from_utf16_lossy(r.Alias.split(|c| *c == 0).next().unwrap_or(&[])),
-                    description: String::from_utf16_lossy(r.Description.split(|c| *c == 0).next().unwrap_or(&[])),
-                    if_type: r.Type,
-                    connected: r.MediaConnectState.0 == 1,
-                    link_speed_bps: r.ReceiveLinkSpeed.max(r.TransmitLinkSpeed),
-                    ..Default::default()
-                };
-                if let Some(&(pi, po, pt)) = self.prev.get(&luid) {
-                    let dt = (now - pt) as f64 / 1e7;
-                    if dt > 0.0 {
-                        a.receive_bps = ino.saturating_sub(pi) as f64 * 8.0 / dt;
-                        a.send_bps = outo.saturating_sub(po) as f64 * 8.0 / dt;
-                    }
-                }
-                self.prev.insert(luid, (ino, outo, now));
-                out.push(a);
-            }
-            FreeMibTable(t as *const _);
-        }
-        out
-    }
 }
