@@ -329,6 +329,51 @@ Sidebar with sparklines, CPU (overall / logical processors / NUMA nodes, kernel 
 
 Exit: graph shapes match recorded traces from the real app under a scripted load (CPU burner, disk writer, network download).
 
+Status (2026-10-19, first session): the page layout, the charts and the CPU and Memory views match the original; the other views, the summary view and the narrow-window behaviour are still to do (plan below). Findings are in `taskmgr-exe.md` section 15.
+
+How this was checked: the session ran elevated, so the real Task Manager (settings.json backed up first and restored at the end) and the clone ran side by side on the second monitor at 1029 x 1032, both on the Performance page. Element rectangles came from native UI Automation (`tm-parity uia Taskmgr --class TmWindow`), text positions from ink bounding boxes of both screenshots (`ink.py` in the session scratchpad: per-region ink box of each app and the delta), the rest from per-pixel diffs. New tools: `re\scripts\dump-symbols.py` (a module's PDB symbols from the Microsoft symbol server, in the format `ApplySymbols.java` reads; CHARTV.dll is now in the Ghidra project, `PROG=chartv.dll re\scripts\decompile.sh`), `re\scripts\peread.py` (bytes or ints at a virtual address of a PE), `theme-parts.ps1` now prints alpha levels, and `tm-parity perf` / `perf-clone` take `--page performance`.
+
+1. Charts: CHARTV.dll reverse-engineered (window messages, styles, layout, the GDI+ surface Taskmgr selects) and reproduced in `crates\tm-shell\src\chartv.rs`, which makes the same GDI and GDI+ calls into a memory bitmap: plot and border rectangles, GDI grid lines, the animated category grid (one sample per new sample, 3/4/10 samples per line by width), filled series polygons with their outline, the dashed kernel series, values over the top, the colours from the CHARTVIEW theme parts with their alpha levels. A test (`chartv::tests::same_pixels_as_chartv_dll`) drives the system's CHARTV.dll with Taskmgr's messages and the same data and compares pixels: identical at the logical-processor, overall, memory and sidebar sizes, with and without the kernel series, including values at and past the top.
+2. Layout: sidebar (entry sizes, chart and text positions, selection and hover fills), title and resource name, chart titles and min/max/rate labels by update speed, chartInfo, the logical-processor grid (`AtmCpuView::GetDimension`, 4 px gaps), the dynamic and static blocks. Text is drawn with DirectWrite's GDI-classic measuring, which gives DirectUI's GDI widths exactly: every measured text box of the CPU (overall and logical) and Memory views is on the original's pixels in dark and light, and the logical grid's chart edges and horizontal grid lines are identical. The title and value text measure as 28 and 20 px glyphs although the theme gives 29 and 21 (the element heights are those of 29 and 21).
+3. CPU view: overall and logical-processor modes, kernel times, static facts from a new `tm-data` module `cpuinfo` (name, base speed, sockets, cores, logical processors, L1/L2/L3 summed per level, virtualization as `CheckVirtualStatus` decides it: "Enabled" here under Hyper-V, where the clone first said "Not capable" from CPUID alone). Per-processor and kernel histories are recorded.
+4. Memory view: dynamic and static blocks with the original's unit picker (`DashboardResourceValuePicker`, `MatchResourceUnit`), memory type and form factor from the original's SMBIOS name tables, the composition bar (box, fills, separators from TASKMANAGER parts 20-23); bar structure identical, widths follow the data.
+5. Context menus (`WdcMonitor::DashboardContextMenu`): chart menu with Change graph to, Show kernel times, View and Copy items shown, checked and grayed as in the original, and the sidebar menu; CpuMode and DashboardKernelTimeOn are saved. Copy, Graph summary view and the sidebar commands are not wired yet.
+6. Performance: the original on its own Performance page costs 120 ms CPU per refresh but only 51.4 MB (93 MB on Processes). The clone first used 59-60 MB there. Fixed: the process tree and list rows are built only while Processes or Details is shown (a list page shown afterwards gets them from the latest snapshot immediately), and the charts share one bitmap per size.
+
+Measurements (`tm-parity perf-clone --rate normal --seconds 60`, same method as the phase 3 table; unelevated runs launched through Explorer at medium integrity, `.level.txt` records it; the real Task Manager closed):
+
+| Metric | Task Manager, Processes (phase 1 baseline) | Task Manager, Performance page (`perf-perfpage`) | Clone, Processes, unelevated (`clone-perf-17`) | Clone, Performance, unelevated (`clone-perf-18`) | Clone, Performance, elevated (`clone-perf-16`) |
+|---|---|---|---|---|---|
+| Window visible after launch | 431-722 ms | 484-545 ms | 365-374 ms | 356-397 ms | 355-396 ms |
+| CPU per refresh | 57.2 / 80.3 / 103.8 ms | 120.3 ms, 406 Mcycles | 22.5 ms, 78.7 Mcycles | 14.7 ms, 48.5 Mcycles | 13.4 ms, 48.2 Mcycles |
+| Private working set | 93-96 MB | 51.4 MB | 49.7 MB, 52.3 MB peak | 45.4 MB, 45.9 MB peak | 45.0 MB, 45.7 MB peak |
+| Handles | 1,268-1,277 | 1,280 | 1,132 | 1,104 | 1,240 |
+| Threads | 47 | 47 | 47 | 46 | 45 |
+
+Still differs:
+- Sidebar text of disks (drive letters, "SSD (SATA)"), network adapters (the S/R line's shared unit) and GPUs (adapter names, temperature, the duplicate "GPU 0" entry): data the Disk, Network and GPU views need (plan items 2-4).
+- The grid's animation phase depends on how many samples each app has drawn, so the vertical lines of two separately started apps are at different offsets.
+- Memory composition: the original's Free segment is about 0.7 GB smaller and In use larger than the clone's (6 px of 522); a numbers question for the memory data source.
+- Keyboard: sidebar entries aren't focusable yet; the original draws a 1 px white rectangle on the focused entry after keyboard use and makes it 2 px taller, moving the entries below.
+- Menus: the original draws immersive menu text with `DrawThemeTextEx` into a 32-bit DIB and alpha-blends it (grayscale antialiasing); the clone draws ClearType text directly. Visible in light mode on every immersive menu, so it belongs to the menu code, not this page.
+- Narrow windows: the original's sidebar gets a vertical scroll bar and its tables page a minimum width with a horizontal scroll bar (observed at 860 x 700); the clone shrinks instead.
+- UI Automation: the page exposes none of the original's elements yet (`performancetab_graphs`/`_tables`, the sidebar buttons, chart panes with help text such as "CPU 3 - Parked", text and edit elements).
+- High contrast: not compared.
+
+The clone beats the original on start-up, CPU and memory on both pages. Against the phase 3 follow-up the Processes page reads about 4 Mcycles, 34 handles and 2 threads higher, but an A/B run on the same machine today (previous session's build `0565dd1` against this one, elevated, twice each: `parity-out\ab-old`, `ab-new`, `ab-old2`, `ab-new2`) gives the same numbers for both (76.8-77.8 Mcycles, 48.9-49.3 MB, 1,278-1,282 handles), so the difference is the machine's state, not this session's changes.
+
+Plan for the rest of phase 4, in order:
+1. Narrow-window layout: the sidebar's vertical `CCVScrollBar` (scrolling, entries shrinking to 187-197 px with ellipsized text) and the tables page's minimum width with a horizontal `CCHScrollBar`; `AtmDashboard::AdjustDashboardLayout` and the UIFILE's `402rp` minimum. Check at 860 x 700 and at the 516 px minimum width.
+2. Disk view and sidebar: per physical disk the drive letters, media type and bus ("SSD (NVMe)"), capacity, formatted size, system disk and page file, read/write speed and the transfer-rate chart with its auto scale (`WdcChart::DataAutoScale`, `ScaleContext::FindBestFit`, the scale reference line, element 7), active time and response time; `AtmDiskView`.
+3. Network view and sidebar: Ethernet/Wi-Fi naming, adapter name, SSID and signal for Wi-Fi, IPv4/IPv6, the send/receive chart (two series, auto scale, the dashed reference line) and the S/R sidebar format; disconnected adapters ("Not connected" glyph). `AtmNetworkView`.
+4. GPU view and sidebar: adapter enumeration as the original does it (one entry per physical adapter: the clone lists GPU 0 twice), engine selectors with the single/multiple engine modes, dedicated and shared memory charts, driver version/date, DirectX version, location, temperature. `AtmGpuView`.
+5. NPU view (no NPU on this machine: design from the decompile, check what can be checked without one).
+6. CPU: NUMA nodes mode, the heat map for more than 64 processors (`CpuHeatMap`), parked processors in tooltips, the logical-processor tooltips, Hyper-V guest values ("Virtual machine: Yes", host logical processors).
+7. Copy (`AtmDashboard::OnCopy`, the text report per view) and Open Resource Monitor; the summary view (`TmSmallView`, Graph summary view, Summary view on the sidebar, double-click) and Hide/Show graphs.
+8. Keyboard and accessibility: sidebar focus, Up/Down, Tab order, the focus rectangle, the UI Automation tree matched element for element with `tm-parity uia`, Narrator.
+9. High contrast and 150/200 % scaling of the page.
+10. Exit criterion: a scripted load (CPU burner, disk writer, network download) with both apps running; record each app's chart values over time (the original's through its chart windows: `CvGetData` on its data sources is not reachable from outside, so read the charts' pixels with WM_PRINTCLIENT-style captures or decode the line from screenshots) and compare the shapes sample by sample, allowing for the different sampling instants.
+
 ### Phase 5: App history, Startup apps, Users, Services (4-5 weeks)
 
 Including enable/disable startup items through `StartupApproved`, impact ratings, user disconnect/logoff/message, service start/stop/restart and "Open services".
