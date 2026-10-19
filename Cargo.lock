@@ -212,6 +212,7 @@ dependencies = [
  "tm-model",
  "tm-res",
  "tm-settings",
+ "tm-sys",
  "tm-xaml",
  "windows",
  "windows-core",

@@ -1045,6 +1045,13 @@ impl Shell {
                     post(Ev::Pointer(PageId::Performance, PtrKind::Exited, 0.0, 0.0));
                     Ok(())
                 }))?;
+                let h4 = host_el.clone();
+                host_el.RightTapped(&RightTappedEventHandler::new(move |_: Ref<IInspectable>, a: Ref<RightTappedRoutedEventArgs>| {
+                    if let Some(p) = a.as_ref().and_then(|a| a.GetPosition(&h4).ok()) {
+                        post(Ev::Pointer(PageId::Performance, PtrKind::RightTap, p.X, p.Y));
+                    }
+                    Ok(())
+                }))?;
                 host.SizeChanged(&SizeChangedEventHandler::new(|_, _| {
                     post(Ev::Resize(PageId::Performance));
                     Ok(())
@@ -1759,13 +1766,27 @@ impl Shell {
             },
             Ev::Pointer(p, kind, x, y) => {
                 if p == PageId::Performance {
+                    let hwnd = self.hwnd;
+                    let mut change = None;
                     if let Some(Page { content: Content::Perf(pp), .. }) = self.pages.get_mut(&p) {
                         match kind {
                             PtrKind::Pressed => pp.pointer_pressed(x, y),
                             PtrKind::Moved => pp.pointer_moved(x, y),
                             PtrKind::Exited => pp.pointer_exited(),
+                            PtrKind::RightTap => change = pp.context_menu(hwnd, x, y),
                             _ => {}
                         }
+                    }
+                    match change {
+                        Some(crate::perf::PerfChange::CpuMode(m)) => {
+                            self.settings.set_u64("CpuMode", m as u64);
+                            self.save_settings();
+                        }
+                        Some(crate::perf::PerfChange::KernelTimes(on)) => {
+                            self.settings.set_bool("DashboardKernelTimeOn", on);
+                            self.save_settings();
+                        }
+                        None => {}
                     }
                     return;
                 }

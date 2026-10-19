@@ -11,3 +11,4 @@ re/chartv/*.c
 re/chartv/*.json
 re/chartv/*.log
 re/chartv/split.py
+re/chartv/xr-*.txt

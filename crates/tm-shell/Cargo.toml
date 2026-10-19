@@ -9,6 +9,7 @@ description = "XAML Islands shell: window, title bar, navigation, command bars, 
 tm-xaml = { path = "../tm-xaml" }
 tm-res = { path = "../tm-res" }
 tm-data = { path = "../tm-data" }
+tm-sys = { path = "../tm-sys" }
 tm-model = { path = "../tm-model" }
 tm-settings = { path = "../tm-settings" }
 windows-core.workspace = true

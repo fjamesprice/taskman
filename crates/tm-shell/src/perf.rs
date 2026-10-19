@@ -154,7 +154,15 @@ pub struct PerfPage {
     colors: HashMap<(usize, bool, u8), ChartColors>,
     formats: HashMap<(u32, i32), IDWriteTextFormat>,
     text: Vec<u16>,
+    /// chartInfo of the last frame, where a right click offers "Show kernel times".
+    chart_info: D2D_RECT_F,
     dirty: bool,
+}
+
+/// A setting changed from the page's context menus, for the shell to save.
+pub enum PerfChange {
+    CpuMode(CpuMode),
+    KernelTimes(bool),
 }
 
 fn duration(t100ns: i64) -> String {
@@ -245,6 +253,7 @@ impl PerfPage {
             colors: HashMap::new(),
             formats: HashMap::new(),
             text: Vec::new(),
+            chart_info: rect(0.0, 0.0, 0.0, 0.0),
             dirty: true,
         })
     }
@@ -350,6 +359,85 @@ impl PerfPage {
         c
     }
 
+    /// `WdcMonitor::DashboardContextMenu`: menu 30207 over the sidebar, else the dashboard
+    /// menu (48449 with feature 57481746, else 30206) set up for the selected view. Returns a
+    /// setting the shell should save.
+    pub fn context_menu(&mut self, hwnd: windows::Win32::Foundation::HWND, x: f32, y: f32) -> Option<PerfChange> {
+        use crate::menus::{self, State};
+        let sidebar = x >= SB_X && x < TB_X;
+        let id = if sidebar {
+            30207
+        } else if tm_sys::feature::configured_state(57481746) == tm_sys::feature::ConfiguredState::Enabled {
+            48449
+        } else {
+            30206
+        };
+        let menu = tm_res::menu(id)?;
+        let kind = self.entries.get(self.selected).map(|e| e.kind).unwrap_or(Kind::Cpu);
+        let d = self.data.clone();
+        let has = |k: Kind| self.entries.iter().any(|e| e.kind == k);
+        let logical = d.as_ref().map(|d| d.snap.cpu.per_cpu.len()).unwrap_or(0);
+        let ci = self.chart_info;
+        let in_chart = x > ci.left && x < ci.right && y > ci.top && y < ci.bottom;
+        let (mode, kernel) = (self.cpu_mode, self.kernel_times);
+        let view_ids = [30446u32, 30447, 30448, 30449, 41029, 48448];
+        let current_view = match kind {
+            Kind::Cpu => 30446,
+            Kind::Memory => 30447,
+            Kind::Disk => 30448,
+            Kind::Network => 30449,
+            Kind::Gpu => 41029,
+        };
+        let state = |c: u32| -> State {
+            let radio = |on: bool| State { checked: on, radio: true, ..State::SHOW };
+            match c {
+                // Change graph to: NUMA needs two nodes; logical needs 2-63 processors.
+                30442 => radio(mode == CpuMode::Overall),
+                30443 if !(2..=63).contains(&logical) => State::DISABLED,
+                30443 => radio(mode == CpuMode::Logical),
+                30444 => State::DISABLED,
+                41030 | 41031 => State::HIDE,
+                30550 if kind == Kind::Cpu && in_chart => State { checked: kernel, ..State::SHOW },
+                30550 => State::HIDE,
+                30557 => State::SHOW,
+                30449 if !has(Kind::Network) => State::DISABLED,
+                41029 if !has(Kind::Gpu) => State::DISABLED,
+                48448 => State::DISABLED,
+                c if view_ids.contains(&c) => radio(c == current_view),
+                30551 => State::HIDE,
+                // Sidebar menu: Show graphs is removed while the graphs show.
+                30553 => State::HIDE,
+                _ => State::SHOW,
+            }
+        };
+        let submenu = |c: u32| c != 30558 || kind == Kind::Cpu;
+        let m = menus::build(&menu, &state, &submenu, &[]);
+        let cmd = menus::track(hwnd, m);
+        let change = match cmd {
+            30442 => Some(CpuMode::Overall),
+            30443 => Some(CpuMode::Logical),
+            30444 => Some(CpuMode::Numa),
+            _ => None,
+        };
+        if let Some(m) = change {
+            self.cpu_mode = m;
+            self.dirty = true;
+            return Some(PerfChange::CpuMode(m));
+        }
+        if cmd == 30550 {
+            self.kernel_times = !self.kernel_times;
+            self.dirty = true;
+            return Some(PerfChange::KernelTimes(self.kernel_times));
+        }
+        if let Some(k) = [(30446, Kind::Cpu), (30447, Kind::Memory), (30448, Kind::Disk), (30449, Kind::Network), (41029, Kind::Gpu)].iter().find(|(c, _)| *c == cmd).map(|(_, k)| *k) {
+            if let Some(i) = self.entries.iter().position(|e| e.kind == k) {
+                self.selected = i;
+                self.dirty = true;
+            }
+        }
+        None
+    }
+
     pub fn render(&mut self, gfx: &Gfx, pal: &Palette) -> Result<()> {
         self.dirty = false;
         if self.cpu.is_none() {
@@ -361,9 +449,13 @@ impl PerfPage {
         let mut texts: Vec<Text> = Vec::new();
         let mut jobs: Vec<ChartJob> = Vec::new();
         let mut fills: Vec<(D2D_RECT_F, Rgba)> = Vec::new();
-        let secondary = if pal.mode == Mode::Dark { Rgba::hex(0xCDCDCD) } else { Rgba::hex(0x5D5D5D) };
-        let primary = pal.text;
-        let sel_fill = if pal.mode == Mode::Dark { Rgba::hex(0x272727) } else { Rgba::hex(0xF0F0F0) };
+        // Measured: dark #FFFFFF / #CDCDCD text and a #272727 hover/selection fill, light
+        // #000000 / #646464 and #F6F6F6.
+        let (primary, secondary, sel_fill) = match pal.mode {
+            Mode::Dark => (Rgba::hex(0xFFFFFF), Rgba::hex(0xCDCDCD), Rgba::hex(0x272727)),
+            Mode::Light => (Rgba::hex(0x000000), Rgba::hex(0x646464), Rgba::hex(0xF6F6F6)),
+            Mode::HighContrast => (pal.text, pal.text, pal.row_selected),
+        };
 
         // Sidebar.
         let rects = self.entry_rects();
@@ -375,10 +467,9 @@ impl PerfPage {
             let ch = chart_h(e);
             jobs.push(ChartJob { key: format!("sb{i}"), r: rect(r.left + 10.0, r.top + 10.0, r.left + 70.0, r.top + 10.0 + ch), kind: e.kind, sidebar: true, data: e.series, kernel: None, max: e.max });
             let tx = r.left + SB_TEXT_X;
-            // DirectUI draws the sidebar text 2 px lower in its boxes than the tables page's
-            // (measured), and the value lines 1 px further right.
-            texts.push(Text::new(&e.name, 16.0, tx, r.top + 5.0 + 2.0, SB_VIEW_R, primary));
-            let mut y = r.top + 5.0 + 21.0 + 2.0;
+            // The value lines are drawn 1 px right of their elements (measured).
+            texts.push(Text::new(&e.name, 16.0, tx, r.top + 5.0, SB_VIEW_R, primary));
+            let mut y = r.top + 5.0 + 21.0;
             for line in &e.lines {
                 let mut x = tx + 1.0;
                 for (s, pad) in line {
@@ -406,6 +497,7 @@ impl PerfPage {
             let info_h = dyn_h.max(stat_h).ceil();
             let info_top = (h - PAD_B - info_h).floor();
             let chart_bottom = info_top - INFO_GAP;
+            self.chart_info = rect(left, CHART_Y, right, chart_bottom);
             let inner = left + 2.0;
             let mut dyn_right = inner;
             let mut y = info_top;
