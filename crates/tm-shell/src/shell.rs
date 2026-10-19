@@ -161,6 +161,8 @@ enum Ev {
     Pointer(PageId, PtrKind, f32, f32),
     /// Mouse wheel over a list: delta, horizontal.
     Wheel(PageId, i16, bool),
+    /// Mouse wheel over the Performance page: delta and position.
+    PerfWheel(i16, f32, f32),
     Header(PageId, PtrKind, f32, f32),
     GridFocus(PageId, bool),
     /// Tab from the XAML content reached the page's list (true: forward, onto its header).
@@ -1052,13 +1054,24 @@ impl Shell {
                     }
                     Ok(())
                 }))?;
+                let h5 = host_el.clone();
+                host_el.PointerWheelChanged(&PointerEventHandler::new(move |_: Ref<IInspectable>, a: Ref<PointerRoutedEventArgs>| {
+                    if let Some(p) = a.as_ref().and_then(|a| a.GetCurrentPoint(&h5).ok()) {
+                        if let (Ok(pos), Ok(props)) = (p.Position(), p.Properties()) {
+                            if !props.IsHorizontalMouseWheel().unwrap_or(false) {
+                                post(Ev::PerfWheel(props.MouseWheelDelta().unwrap_or(0) as i16, pos.X, pos.Y));
+                            }
+                        }
+                    }
+                    Ok(())
+                }))?;
                 host.SizeChanged(&SizeChangedEventHandler::new(|_, _| {
                     post(Ev::Resize(PageId::Performance));
                     Ok(())
                 }))?;
                 let cpu_mode = crate::perf::CpuMode::from_setting(self.settings.get_u64("CpuMode"));
                 let kernel = self.settings.get_bool("DashboardKernelTimeOn").unwrap_or(false);
-                let mut pp = PerfPage::new(&self.gfx, &host, cpu_mode, kernel)?;
+                let mut pp = PerfPage::new(&self.gfx, &host, self.hwnd, self.mode == Mode::Dark, cpu_mode, kernel)?;
                 pp.set_rate(self.rate);
                 Content::Perf(pp)
             }
@@ -1087,6 +1100,7 @@ impl Shell {
             match &mut page.content {
                 Content::Grid(g) => g.set_visible(*id == p),
                 Content::Details(l) => l.set_visible(*id == p),
+                Content::Perf(pp) => pp.set_visible(*id == p),
                 _ => {}
             }
         }
@@ -1301,6 +1315,7 @@ impl Shell {
             match &mut page.content {
                 Content::Grid(g) => g.set_theme(mode == Mode::Dark),
                 Content::Details(l) => l.set_theme(mode == Mode::Dark),
+                Content::Perf(pp) => pp.set_theme(mode == Mode::Dark),
                 _ => {}
             }
         }
@@ -1815,6 +1830,11 @@ impl Shell {
                 }
                 self.update_commands();
                 self.grid_outcome(p, out);
+            }
+            Ev::PerfWheel(delta, x, _y) => {
+                if let Some(Page { content: Content::Perf(pp), .. }) = self.pages.get_mut(&PageId::Performance) {
+                    pp.wheel(delta, x);
+                }
             }
             Ev::Wheel(p, delta, horizontal) => {
                 if let Some(g) = self.grid_mut(p) {
@@ -2544,10 +2564,13 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 let code = (wp.0 & 0xffff) as u32;
                 with_shell(|sh| {
                     for page in sh.pages.values_mut() {
-                        if let Content::Grid(g) = &mut page.content {
-                            if g.on_scrollbar(bar, code) {
-                                break;
-                            }
+                        let done = match &mut page.content {
+                            Content::Grid(g) => g.on_scrollbar(bar, code),
+                            Content::Perf(pp) => pp.on_scrollbar(bar, code),
+                            _ => false,
+                        };
+                        if done {
+                            break;
                         }
                     }
                 });

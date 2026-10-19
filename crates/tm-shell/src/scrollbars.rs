@@ -122,6 +122,36 @@ impl ScrollBars {
         self.shown
     }
 
+    /// Places each bar at its own rectangle (parent client pixels) with (pos, page, max), or
+    /// hides it; for pages whose bars are not at the edges of one area.
+    pub fn place(&mut self, v: Option<(RECT, (i32, i32, i32))>, h: Option<(RECT, (i32, i32, i32))>, visible: bool) {
+        self.rects.clear();
+        let mut show = (false, false);
+        unsafe {
+            for (k, bar) in [v, h].into_iter().enumerate() {
+                let Some((r, (pos, page, max))) = bar else { continue };
+                let (sink, ctl) = if k == 0 { (self.sinks.0, self.vbar) } else { (self.sinks.1, self.hbar) };
+                let _ = SetWindowPos(sink, Some(HWND_TOP), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE);
+                set_info(ctl, pos, page, max);
+                if visible {
+                    self.rects.push(r);
+                    if k == 0 {
+                        show.0 = true;
+                    } else {
+                        show.1 = true;
+                    }
+                }
+            }
+            if self.shown.0 != show.0 {
+                let _ = ShowWindow(self.sinks.0, if show.0 { SW_SHOWNOACTIVATE } else { SW_HIDE });
+            }
+            if self.shown.1 != show.1 {
+                let _ = ShowWindow(self.sinks.1, if show.1 { SW_SHOWNOACTIVATE } else { SW_HIDE });
+            }
+        }
+        self.shown = show;
+    }
+
     pub fn hide(&mut self) {
         unsafe {
             let _ = ShowWindow(self.sinks.0, SW_HIDE);
@@ -144,6 +174,74 @@ fn set_info(h: HWND, pos: i32, page: i32, max: i32) {
     };
     unsafe {
         SetScrollInfo(h, SB_CTL, &si, true);
+    }
+}
+
+/// A host for scroll bars over a XAML page, as DirectUI hosts its `CCVScrollBar` and
+/// `CCHScrollBar`: a layered `NativeHWNDHost` over the page whose window region is limited to
+/// the bars, and a `DirectUIHWND` in it that passes the bars' messages to the top-level window.
+pub struct BarHost {
+    host: HWND,
+    pub hwnd: HWND,
+    region: Vec<RECT>,
+    placed: Option<(RECT, bool)>,
+}
+
+impl BarHost {
+    pub fn new(main: HWND) -> windows::core::Result<Self> {
+        use crate::duihost;
+        unsafe {
+            let host = duihost::create(duihost::NATIVE_HWND_HOST, WS_EX_LAYERED | WS_EX_NOACTIVATE, WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN, w!("TaskManagerMain"), main, duihost::host_proc)?;
+            let _ = SetLayeredWindowAttributes(host, windows::Win32::Foundation::COLORREF(0), 255, LWA_ALPHA);
+            let _ = windows::Win32::Graphics::Gdi::SetWindowRgn(host, Some(windows::Win32::Graphics::Gdi::CreateRectRgn(0, 0, 0, 0)), false);
+            let hwnd = duihost::create(duihost::DIRECT_UI_HWND, WS_EX_NOACTIVATE, WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN, windows::core::PCWSTR::null(), host, bar_host_proc)?;
+            Ok(BarHost { host, hwnd, region: Vec::new(), placed: None })
+        }
+    }
+
+    /// Places the host over `r` (main-window client pixels), limited to `shown` (host-relative
+    /// pixels).
+    pub fn place(&mut self, r: RECT, visible: bool, shown: &[RECT]) {
+        unsafe {
+            if self.placed != Some((r, visible)) {
+                let flags = SWP_NOACTIVATE | if visible { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW };
+                let _ = SetWindowPos(self.host, Some(HWND_TOP), r.left, r.top, r.right - r.left, r.bottom - r.top, flags);
+                let _ = SetWindowPos(self.hwnd, Some(HWND_TOP), 0, 0, r.right - r.left, r.bottom - r.top, flags);
+                self.placed = Some((r, visible));
+            }
+            if self.region != shown {
+                use windows::Win32::Graphics::Gdi::{CombineRgn, CreateRectRgn, DeleteObject, SetWindowRgn, RGN_OR};
+                let rgn = CreateRectRgn(0, 0, 0, 0);
+                for b in shown {
+                    let p = CreateRectRgn(b.left, b.top, b.right, b.bottom);
+                    CombineRgn(Some(rgn), Some(rgn), Some(p), RGN_OR);
+                    let _ = DeleteObject(p.into());
+                }
+                let _ = SetWindowRgn(self.host, Some(rgn), true);
+                self.region = shown.to_vec();
+            }
+        }
+    }
+}
+
+impl Drop for BarHost {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DestroyWindow(self.host);
+        }
+    }
+}
+
+unsafe extern "system" fn bar_host_proc(hwnd: HWND, msg: u32, wp: windows::Win32::Foundation::WPARAM, lp: windows::Win32::Foundation::LPARAM) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::Foundation::LRESULT;
+    unsafe {
+        match msg {
+            WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
+            WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+            WM_ERASEBKGND => LRESULT(1),
+            WM_VSCROLL | WM_HSCROLL | WM_CTLCOLORSCROLLBAR => SendMessageW(GetAncestor(hwnd, GA_ROOT), msg, Some(wp), Some(lp)),
+            _ => DefWindowProcW(hwnd, msg, wp, lp),
+        }
     }
 }
 

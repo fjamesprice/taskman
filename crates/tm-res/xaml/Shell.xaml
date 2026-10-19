@@ -35,7 +35,7 @@
       <Thickness x:Key="NavigationViewPaneContentGridMargin">0,4,0,4</Thickness>
       <!-- Minimal mode: the view spans the title bar (shell.rs) so its toggle button lands
            there, and the content starts below it with the usual border and corner. -->
-      <Thickness x:Key="NavigationViewMinimalContentMargin">1,52,0,0</Thickness>
+      <Thickness x:Key="NavigationViewMinimalContentMargin">0,52,0,0</Thickness>
       <Thickness x:Key="NavigationViewMinimalContentGridBorderThickness">1,1,0,0</Thickness>
       <CornerRadius x:Key="NavigationViewMinimalContentGridCornerRadius">8,0,0,0</CornerRadius>
     </muxc:NavigationView.Resources>

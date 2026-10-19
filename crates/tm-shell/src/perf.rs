@@ -52,6 +52,11 @@ const DYN_VALUE_H: f32 = 28.0;
 const DYN_ROW: f32 = DYN_LABEL_H + DYN_VALUE_H + 8.0;
 const DYN_GAP: f32 = 20.0;
 const STAT_ROW: f32 = 18.0;
+/// detailInfo's width in the UIFILE (402rp): narrower tables pages keep it and scroll
+/// horizontally (`AtmDashboard::AdjustDashboardLayout`).
+const MIN_CONTENT_W: f32 = 402.0;
+/// Scroll steps: an arrow click 10 px, a wheel line 10 px (the system's 3 lines a notch).
+const SCROLL_LINE: f32 = 10.0;
 /// Chart titles and min/max labels: 13 px rows, the chart 3 px under the title.
 const LABEL_H: f32 = 13.0;
 /// The title and the dynamic values: the theme's parts 14 and 19 give 29 and 21 px fonts
@@ -173,6 +178,18 @@ pub struct PerfPage {
     /// Refreshes seen: the original's history position (the slot order of its rings).
     samples: u64,
     nf: NumberFormat,
+    /// The sidebar's vertical and the tables page's horizontal `CCVScrollBar`/`CCHScrollBar`.
+    bar_host: Option<crate::scrollbars::BarHost>,
+    bars: Option<crate::scrollbars::ScrollBars>,
+    visible: bool,
+    /// Sidebar scroll offset (down) and tables scroll offset (right), DIPs.
+    sb_scroll: f32,
+    tb_scroll: f32,
+    /// Last layout: sidebar entry widths, (viewport, content) of the sidebar and of the tables
+    /// page when they overflow.
+    entry_w: Vec<f32>,
+    sb_over: Option<(f32, f32)>,
+    tb_over: Option<(f32, f32)>,
     dirty: bool,
 }
 
@@ -251,7 +268,9 @@ fn pct(v: f64) -> String {
 }
 
 impl PerfPage {
-    pub fn new(gfx: &Gfx, host: &FrameworkElement, cpu_mode: CpuMode, kernel_times: bool) -> Result<Self> {
+    pub fn new(gfx: &Gfx, host: &FrameworkElement, main: windows::Win32::Foundation::HWND, dark: bool, cpu_mode: CpuMode, kernel_times: bool) -> Result<Self> {
+        let bar_host = crate::scrollbars::BarHost::new(main).ok();
+        let bars = bar_host.as_ref().map(|h| crate::scrollbars::ScrollBars::new(h.hwnd, dark));
         Ok(PerfPage {
             surface: Surface::new_opaque(gfx, host)?,
             data: None,
@@ -274,6 +293,14 @@ impl PerfPage {
             disk_scales: HashMap::new(),
             samples: 0,
             nf: NumberFormat::from_user_locale(),
+            bar_host,
+            bars,
+            visible: true,
+            sb_scroll: 0.0,
+            tb_scroll: 0.0,
+            entry_w: Vec::new(),
+            sb_over: None,
+            tb_over: None,
             dirty: true,
         })
     }
@@ -332,13 +359,35 @@ impl PerfPage {
         self.dirty = true;
     }
 
+    pub fn set_visible(&mut self, on: bool) {
+        if self.visible != on {
+            self.visible = on;
+            self.dirty = true;
+            if !on {
+                if let (Some(h), Some(b)) = (self.bar_host.as_mut(), self.bars.as_mut()) {
+                    b.hide();
+                    h.place(windows::Win32::Foundation::RECT::default(), false, &[]);
+                }
+            }
+        }
+    }
+
+    pub fn set_theme(&mut self, dark: bool) {
+        if let Some(b) = &self.bars {
+            b.set_theme(dark);
+        }
+        self.invalidate();
+    }
+
+    /// Sidebar entries (scrolled), each as wide as the last layout made it.
     fn entry_rects(&self) -> Vec<D2D_RECT_F> {
-        let mut y = BTN_Y;
+        let mut y = BTN_Y - self.sb_scroll;
         self.entries
             .iter()
-            .map(|e| {
-                let h = 5.0 + chart_h(e) + 5.0 + 10.0;
-                let r = rect(BTN_X, y, BTN_X + BTN_W, y + h);
+            .enumerate()
+            .map(|(i, e)| {
+                let h = entry_h(e);
+                let r = rect(BTN_X, y, BTN_X + self.entry_w.get(i).copied().unwrap_or(BTN_W), y + h);
                 y += h;
                 r
             })
@@ -346,7 +395,8 @@ impl PerfPage {
     }
 
     fn hit(&self, x: f32, y: f32) -> Option<usize> {
-        if x < SB_X || x >= SB_VIEW_R {
+        let bar = if self.sb_over.is_some() { self.bar_dip() } else { 0.0 };
+        if x < SB_X || x >= SB_VIEW_R - bar || y < BTN_Y {
             return None;
         }
         self.entry_rects().iter().position(|r| x >= r.left && x < r.right && y >= r.top && y < r.bottom)
@@ -368,6 +418,84 @@ impl PerfPage {
             self.hover = h;
             self.dirty = true;
         }
+    }
+
+    /// Bar thickness in DIPs.
+    fn bar_dip(&self) -> f32 {
+        let px = self.bar_host.as_ref().map(|h| crate::scrollbars::ScrollBars::thickness(h.hwnd)).unwrap_or(17);
+        px as f32 / self.surface.scale.max(0.5)
+    }
+
+    /// A wheel turn over the page: the sidebar scrolls 10 px per wheel line (a page with the
+    /// "one screen" setting); the tables page does not scroll with the wheel.
+    pub fn wheel(&mut self, delta: i16, x: f32) {
+        use windows::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETWHEELSCROLLLINES, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS};
+        let Some((view, content)) = self.sb_over else { return };
+        if x >= TB_X {
+            return;
+        }
+        let mut n = 3u32;
+        unsafe {
+            let _ = SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, Some(&mut n as *mut u32 as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
+        }
+        let step = if n == u32::MAX { view } else { n as f32 * SCROLL_LINE };
+        let t = (self.sb_scroll - delta as f32 / 120.0 * step).clamp(0.0, (content - view).max(0.0));
+        if t != self.sb_scroll {
+            self.sb_scroll = t;
+            self.hover = None;
+            self.dirty = true;
+        }
+    }
+
+    /// WM_VSCROLL / WM_HSCROLL from one of the page's bars; false if `bar` isn't one of them.
+    pub fn on_scrollbar(&mut self, bar: windows::Win32::Foundation::HWND, code: u32) -> bool {
+        use windows::Win32::UI::WindowsAndMessaging::{GetScrollInfo, SB_CTL, SCROLLINFO, SIF_ALL};
+        let Some(vertical) = self.bars.as_ref().and_then(|b| b.owns(bar)) else { return false };
+        let mut si = SCROLLINFO { cbSize: std::mem::size_of::<SCROLLINFO>() as u32, fMask: SIF_ALL, ..Default::default() };
+        unsafe {
+            let _ = GetScrollInfo(bar, SB_CTL, &mut si);
+        }
+        let s = self.surface.scale.max(0.5);
+        let over = if vertical { self.sb_over } else { self.tb_over };
+        let Some((view, content)) = over else { return true };
+        let pos = if vertical { self.sb_scroll } else { self.tb_scroll };
+        let t = crate::scrollbars::target(code, pos * s, SCROLL_LINE * s, view * s, (content - view).max(0.0) * s, si.nTrackPos) / s;
+        if vertical {
+            self.sb_scroll = t;
+        } else {
+            self.tb_scroll = t;
+        }
+        self.dirty = true;
+        true
+    }
+
+    /// Places the bars over the page (main-window client pixels) after a layout.
+    fn update_bars(&mut self, w: f32, h: f32) {
+        let (Some(host), Some(bars)) = (self.bar_host.as_mut(), self.bars.as_mut()) else { return };
+        let Some(origin) = windows::core::Interface::cast::<tm_xaml::Windows::UI::Xaml::UIElement>(self.surface.host())
+            .ok()
+            .and_then(|e| e.TransformToVisual(None).ok())
+            .and_then(|tr| tr.TransformPoint(windows::Foundation::Point { X: 0.0, Y: 0.0 }).ok())
+        else {
+            return;
+        };
+        let s = self.surface.scale.max(0.5);
+        let px = |d: f32| (d * s).round() as i32;
+        let full = windows::Win32::Foundation::RECT { left: px(origin.X), top: px(origin.Y), right: px(origin.X + w), bottom: px(origin.Y + h) };
+        let t = crate::scrollbars::ScrollBars::thickness(host.hwnd);
+        let r = |l: f32, tp: f32, rt: f32, b: f32| windows::Win32::Foundation::RECT { left: px(l), top: px(tp), right: px(rt), bottom: px(b) };
+        // The sidebar's bar: the viewer's right 17 px, from its top to the page bottom.
+        let v = self.sb_over.map(|(view, content)| {
+            let rc = r(SB_VIEW_R - t as f32 / s, BTN_Y, SB_VIEW_R, h);
+            (rc, (px(self.sb_scroll), px(view).max(1), px(content) - 1))
+        });
+        // The tables page's bar: under its viewer (17 px in) along the page bottom.
+        let hb = self.tb_over.map(|(view, content)| {
+            let rc = r(TB_X + PAD_L, h - t as f32 / s, w, h);
+            (rc, (px(self.tb_scroll), px(view).max(1), px(content) - 1))
+        });
+        bars.place(v, hb, self.visible);
+        host.place(full, self.visible, bars.rects());
     }
 
     pub fn pointer_exited(&mut self) {
@@ -484,8 +612,37 @@ impl PerfPage {
             self.cpu = Some(tm_data::cpuinfo::cpu_static());
         }
         let (w, h) = self.surface.size();
+        let h_full = h;
         let scale = self.surface.scale.max(1.0);
         let dpi = (96.0 * scale).round() as u32;
+        // Overflow: the sidebar scrolls when its entries are taller than the viewer (7 px
+        // down to the page bottom), and its entries then leave room for the bar; each entry is
+        // as wide as the viewer allows or as its text needs (80 px in, 9 px padding).
+        let bar = self.bar_dip();
+        let sb_view = (h - BTN_Y).max(0.0);
+        let sb_content: f32 = self.entries.iter().map(entry_h).sum();
+        self.sb_over = (sb_content > sb_view).then_some((sb_view, sb_content));
+        self.sb_scroll = self.sb_scroll.clamp(0.0, (sb_content - sb_view).max(0.0));
+        let avail = BTN_W - if self.sb_over.is_some() { bar } else { 0.0 };
+        let entries = std::mem::take(&mut self.entries);
+        self.entry_w = entries
+            .iter()
+            .map(|e| {
+                let mut col = self.measure(gfx, &e.name, 16.0);
+                for l in &e.lines {
+                    let lw: f32 = l.iter().map(|(s, pad)| pad + self.measure(gfx, s, 12.0)).sum();
+                    col = col.max(lw);
+                }
+                avail.max((SB_TEXT_X + col.ceil() + 9.0).ceil())
+            })
+            .collect();
+        self.entries = entries;
+        // The tables page keeps detailInfo's 402 px and scrolls under its viewer (17 px in).
+        let tb_view = (w - TB_X - PAD_L).max(0.0);
+        self.tb_over = (tb_view < MIN_CONTENT_W).then_some((tb_view, MIN_CONTENT_W));
+        self.tb_scroll = self.tb_scroll.clamp(0.0, (MIN_CONTENT_W - tb_view).max(0.0));
+        let tb_h = h - if self.tb_over.is_some() { bar } else { 0.0 };
+        let sb_bar = self.sb_over.is_some();
         let mut texts: Vec<Text> = Vec::new();
         let mut jobs: Vec<ChartJob> = Vec::new();
         let mut fills: Vec<(D2D_RECT_F, Rgba)> = Vec::new();
@@ -501,6 +658,9 @@ impl PerfPage {
         let rects = self.entry_rects();
         let entries = std::mem::take(&mut self.entries);
         for (i, (e, r)) in entries.iter().zip(&rects).enumerate() {
+            if r.bottom <= BTN_Y || r.top >= h {
+                continue;
+            }
             if i == self.selected || self.hover == Some(i) {
                 fills.push((rect(r.left, r.top, r.right.min(SB_VIEW_R), r.bottom), sel_fill));
             }
@@ -523,9 +683,12 @@ impl PerfPage {
         }
         self.entries = entries;
 
+        let sidebar_items = (texts.len(), jobs.len(), fills.len());
+
         // Selected resource.
-        let left = TB_X + PAD_L;
-        let right = (w - PAD_R).max(left + 100.0);
+        let left = TB_X + PAD_L - self.tb_scroll;
+        let right = if self.tb_over.is_some() { left + MIN_CONTENT_W - PAD_R } else { (w - PAD_R).max(left + 100.0) };
+        let h = tb_h;
         if let (Some(e), Some(d)) = (self.entries.get(self.selected).cloned(), self.data.clone()) {
             let (title, name, dynamic, statics) = self.details(&e, &d);
             texts.push(Text::new(&title, TITLE_FONT, left, TITLE_Y, right, primary));
@@ -611,12 +774,19 @@ impl PerfPage {
         let r = self.surface.draw(gfx, |dc, _w, _h| unsafe {
             dc.Clear(Some(&pal.background.d2d()));
             let brush = dc.CreateSolidColorBrush(&pal.text.d2d(), None)?;
-            for (r, c) in &fills {
+            // The sidebar draws inside its viewer (7 px down, to the bar), the tables page
+            // inside its own (17 px in, above its bar).
+            let clips = [rect(SB_X, BTN_Y, SB_VIEW_R - if sb_bar { bar } else { 0.0 }, h_full), rect(TB_X + PAD_L, 0.0, w, h)];
+            let group = |k: usize, split: usize| (k >= split) as usize;
+            for (k, (r, c)) in fills.iter().enumerate() {
+                dc.PushAxisAlignedClip(&clips[group(k, sidebar_items.2)], D2D1_ANTIALIAS_MODE_ALIASED);
                 brush.SetColor(&c.d2d());
                 dc.FillRectangle(r, &brush);
+                dc.PopAxisAlignedClip();
             }
             for (r, pw, ph, colors, grid, k) in &charts {
                 let j = &jobs[*k];
+                dc.PushAxisAlignedClip(&clips[group(*k, sidebar_items.1)], D2D1_ANTIALIAS_MODE_ALIASED);
                 let chart = Chart {
                     w: *pw,
                     h: *ph,
@@ -641,18 +811,22 @@ impl PerfPage {
                     }
                 };
                 dc.DrawBitmap(&bmp, Some(r), 1.0, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None, None);
+                dc.PopAxisAlignedClip();
             }
-            for t in &texts {
+            for (k, t) in texts.iter().enumerate() {
+                dc.PushAxisAlignedClip(&clips[group(k, sidebar_items.0)], D2D1_ANTIALIAS_MODE_ALIASED);
                 brush.SetColor(&t.color.d2d());
                 utf16(&t.s, &mut buf);
                 let f = &formats[&(t.size.to_bits(), t.right_aligned)];
                 dc.DrawText(&buf, f, &rect(t.x, t.y + TEXT_DY, t.r, t.y + TEXT_DY + t.size * 2.0), &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_GDI_CLASSIC);
+                dc.PopAxisAlignedClip();
             }
             Ok(())
         });
         self.text = buf;
         self.canvas = Some(canvas);
         self.bitmaps = bitmaps;
+        self.update_bars(w, h_full);
         r.map(|_| ())
     }
 
@@ -909,6 +1083,11 @@ fn dimension(n: usize) -> (usize, usize) {
             (a2.min(b), a2.max(b))
         }
     }
+}
+
+/// Sidebar entry height: 5 px padding, the chart, 5 px, and 10 px (60 or 66 px).
+fn entry_h(e: &Entry) -> f32 {
+    5.0 + chart_h(e) + 5.0 + 10.0
 }
 
 fn chart_h(e: &Entry) -> f32 {
