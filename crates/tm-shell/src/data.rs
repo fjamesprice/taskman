@@ -4,7 +4,7 @@
 //! blocks input or painting.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tm_data::{Features, Options, Sampler, Snapshot};
 use tm_model::views::{self, ProcessesView, Row};
@@ -63,6 +63,9 @@ pub struct UiData {
     pub processes: ProcessesView,
     pub details: Vec<Row>,
     pub history: History,
+    /// False when the sample was taken while no list page was shown: `processes` and
+    /// `details` are then empty (see `DataPump::set_lists_wanted`).
+    pub has_views: bool,
     /// Time the model thread spent building views, microseconds.
     pub build_us: u64,
 }
@@ -71,6 +74,8 @@ pub struct DataPump {
     sampler: Sampler,
     latest: Arc<Mutex<Option<Arc<UiData>>>>,
     hwnd: Arc<AtomicIsize>,
+    lists: Arc<AtomicBool>,
+    self_pid: u32,
 }
 
 impl DataPump {
@@ -78,7 +83,8 @@ impl DataPump {
         let opts = Options { defer_gpu: true, ..Options::default() };
         let latest: Arc<Mutex<Option<Arc<UiData>>>> = Arc::new(Mutex::new(None));
         let hwnd = Arc::new(AtomicIsize::new(0));
-        let (l2, h2) = (latest.clone(), hwnd.clone());
+        let lists = Arc::new(AtomicBool::new(true));
+        let (l2, h2, w2) = (latest.clone(), hwnd.clone(), lists.clone());
         let mut nf: Option<NumberFormat> = None;
         let mut history = History::default();
         // Views are built on the sampler thread right after each sample (one thread fewer than a
@@ -86,11 +92,12 @@ impl DataPump {
         let sampler = Sampler::start_with(Features::read(), opts, rate, move |snap| {
             let t0 = std::time::Instant::now();
             let nf = nf.get_or_insert_with(NumberFormat::from_user_locale);
-            let tree = views::build_tree(&snap, self_pid);
-            let processes = views::processes_view(&snap, &tree, nf);
-            let details = views::details_rows(&snap, nf);
+            // The process tree and the list rows are only built while a list page is shown (on
+            // the Performance page they were most of the memory and a third of the CPU time).
+            let has_views = w2.load(Ordering::Acquire);
+            let (processes, details) = if has_views { build_views(&snap, self_pid, nf) } else { (ProcessesView::default(), Vec::new()) };
             record(&mut history, &snap);
-            let data = UiData { snap: snap.clone(), processes, details, history: history.clone(), build_us: t0.elapsed().as_micros() as u64 };
+            let data = UiData { snap: snap.clone(), processes, details, history: history.clone(), has_views, build_us: t0.elapsed().as_micros() as u64 };
             *l2.lock().unwrap() = Some(Arc::new(data));
             let h = h2.load(Ordering::Acquire);
             if h != 0 {
@@ -99,7 +106,20 @@ impl DataPump {
                 }
             }
         });
-        DataPump { sampler, latest, hwnd }
+        DataPump { sampler, latest, hwnd, lists, self_pid }
+    }
+
+    /// Whether samples should carry the Processes and Details rows.
+    pub fn set_lists_wanted(&self, on: bool) {
+        self.lists.store(on, Ordering::Release);
+    }
+
+    /// `d` with its list rows built from its own snapshot, for a list page shown after
+    /// samples without them.
+    pub fn with_views(&self, d: &UiData) -> Arc<UiData> {
+        let t0 = std::time::Instant::now();
+        let (processes, details) = build_views(&d.snap, self.self_pid, &NumberFormat::from_user_locale());
+        Arc::new(UiData { snap: d.snap.clone(), processes, details, history: d.history.clone(), has_views: true, build_us: t0.elapsed().as_micros() as u64 })
     }
 
     /// Where to post `WM_APP_DATA`. Data that arrived earlier is picked up by `take`.
@@ -125,6 +145,11 @@ impl DataPump {
     pub fn refresh_now(&self) {
         self.sampler.sample_now();
     }
+}
+
+fn build_views(snap: &Snapshot, self_pid: u32, nf: &NumberFormat) -> (ProcessesView, Vec<Row>) {
+    let tree = views::build_tree(snap, self_pid);
+    (views::processes_view(snap, &tree, nf), views::details_rows(snap, nf))
 }
 
 fn record(h: &mut History, s: &Snapshot) {

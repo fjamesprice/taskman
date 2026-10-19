@@ -138,20 +138,13 @@ impl Canvas {
         }
     }
 
-    /// Draws `c` over `previous` (the chart's last frame, same size) and returns its pixels:
-    /// top-down BGRA, opaque, `c.w * 4` bytes per row. The original keeps one bitmap per chart
-    /// window and draws each frame over the last one; the antialiased plot corners blend with
-    /// what is underneath, so they settle only from the second frame on.
-    pub fn draw(&mut self, c: &Chart, previous: Option<&[u8]>) -> Option<&[u8]> {
+    /// Draws `c` and returns its pixels: top-down BGRA, opaque, `c.w * 4` bytes per row.
+    pub fn draw(&mut self, c: &Chart) -> Option<&[u8]> {
         if c.w < 2 || c.h < 2 || !self.ensure(c.w, c.h) {
             return None;
         }
         unsafe {
-            let n = (c.w * c.h) as usize * 4;
-            match previous {
-                Some(p) if p.len() == n => std::ptr::copy_nonoverlapping(p.as_ptr(), self.bits, n),
-                _ => std::ptr::write_bytes(self.bits, 0, n),
-            }
+            std::ptr::write_bytes(self.bits, 0, (c.w * c.h) as usize * 4);
             let mut g = std::ptr::null_mut();
             if gp::GdipCreateFromHDC(self.dc, &mut g) != gp::Status(0) {
                 return None;
@@ -161,10 +154,15 @@ impl Canvas {
             // CvChart::LayoutPlot: the plot is the client rectangle less one pixel at the right
             // and bottom; with every decoration hidden the background element has the same one.
             let (l, t, r, b) = (0, 0, w - 1, h - 1);
-            // Element 1 (whole chart): white fill and white outline, pen width 0.
-            self.rect(g, l, t, r, b, 0xFFFFFF, 255, 0xFFFFFF, 0.0);
-            // Element 3 (plot): background fill and border.
-            self.rect(g, l, t, r, b, c.colors.background, c.colors.background_alpha, c.colors.border, 0.0);
+            // Element 1 (whole chart): white fill and white outline, pen width 0; element 3
+            // (plot): background fill and border. The original keeps one bitmap per chart window
+            // and draws each frame over the last, and the antialiased top corners blend with
+            // what is underneath; drawing the two rectangles twice gives the settled corners
+            // (#828282 in dark) without keeping the last frame.
+            for _ in 0..2 {
+                self.rect(g, l, t, r, b, 0xFFFFFF, 255, 0xFFFFFF, 0.0);
+                self.rect(g, l, t, r, b, c.colors.background, c.colors.background_alpha, c.colors.border, 0.0);
+            }
             let pts = points(c.data, c.max, (l, t, r, b));
             let pts2 = c.secondary.map(|s| points(s.data, c.max, (l, t, r, b)));
             if let Some(grid) = c.grid {
@@ -392,7 +390,7 @@ mod tests {
         d[59] = 50.0;
         let colors = ChartColors { background: 0x191919, background_alpha: 255, border: 0x757575, grid: 0x2C2C2C, line: 0xE3B839, fill: 0x6E5600, fill_alpha: 102, line2: 0xE3B839, fill2: 0x6E5600, fill2_alpha: 102 };
         let c = Chart { w: 100, h: 164, colors, grid: Some(Grid::default()), data: &d, secondary: None, max: 100.0, dpi: 96 };
-        let px = cv.draw(&c, None).unwrap();
+        let px = cv.draw(&c).unwrap();
         let at = |x: usize, y: usize| {
             let i = (y * 100 + x) * 4;
             (px[i + 2], px[i + 1], px[i])
@@ -523,10 +521,9 @@ mod tests {
             theirs.copy_from_slice(std::slice::from_raw_parts(cv.bits, (w * h * 4) as usize));
             let _ = DestroyWindow(hwnd);
             let chart = Chart { w, h, colors: *c, grid: (!sidebar).then_some(Grid { counter: 0 }), data, secondary: kernel.map(|k| Secondary { data: k, dotted: sidebar, filled: true }), max: 100.0, dpi: 96 };
-            let first = cv.draw(&chart, None)?.to_vec();
             // Each layout advances the grid animation, so the second frame has counter 1.
             let chart = Chart { grid: (!sidebar).then_some(Grid { counter: 1 }), ..chart };
-            let ours = cv.draw(&chart, Some(&first))?.to_vec();
+            let ours = cv.draw(&chart)?.to_vec();
             let mut n = 0;
             for i in 0..(w * h) as usize {
                 if (0..3).any(|k| ours[i * 4 + k] != theirs[i * 4 + k]) {

@@ -3,9 +3,9 @@ tm-parity: compare the Task Manager clone with the real Task Manager (run elevat
   tm-parity all     [--out DIR]
       UIA dump, numbers at 4 s and 1 s, 1 s and 500 ms with a 32 MB/s disk load, then perf.
   tm-parity numbers [--rate low|normal|high] [--ticks N] [--tabs processes,details] [--attach] [--disk-load MBPS] [--out DIR]
-  tm-parity perf    [--rate normal] [--seconds 60] [--out DIR]
+  tm-parity perf    [--rate normal] [--seconds 60] [--page processes|performance] [--out DIR]
   tm-parity dump    [--out DIR]
-  tm-parity perf-clone [--rate normal] [--seconds 60] [--out DIR]
+  tm-parity perf-clone [--rate normal] [--seconds 60] [--page processes|performance] [--out DIR]
       the clone (taskman.exe next to tm-parity.exe): 5 startups, then steady state maximized; no elevation needed
   tm-parity compare DIR      re-run the comparison on saved capture-*.json files (no elevation needed)
 

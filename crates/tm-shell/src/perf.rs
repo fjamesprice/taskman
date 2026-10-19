@@ -117,12 +117,6 @@ impl CpuMode {
     }
 }
 
-struct ChartBitmap {
-    bmp: ID2D1Bitmap1,
-    w: i32,
-    h: i32,
-}
-
 /// A chart to draw this frame: key, rectangle in DIPs, what to draw.
 struct ChartJob {
     key: String,
@@ -144,10 +138,9 @@ pub struct PerfPage {
     cpu_mode: CpuMode,
     kernel_times: bool,
     rate: RefreshRate,
-    canvas: Canvas,
-    bitmaps: HashMap<String, ChartBitmap>,
-    /// Each chart's last frame, drawn over by the next one (see `Canvas::draw`).
-    frames: HashMap<String, Vec<u8>>,
+    canvas: Option<Canvas>,
+    /// One bitmap per chart size, reused by every chart of that size.
+    bitmaps: HashMap<(i32, i32), ID2D1Bitmap1>,
     /// Grid animation counters per main chart: (counter, interval it was counted for).
     grids: HashMap<String, (u32, u32)>,
     last_seq: u64,
@@ -245,9 +238,8 @@ impl PerfPage {
             cpu_mode,
             kernel_times,
             rate: RefreshRate::Normal,
-            canvas: Canvas::new(),
+            canvas: None,
             bitmaps: HashMap::new(),
-            frames: HashMap::new(),
             grids: HashMap::new(),
             last_seq: 0,
             colors: HashMap::new(),
@@ -522,9 +514,11 @@ impl PerfPage {
             self.layout_charts(&e, &d, left, right, chart_bottom, pal, secondary, &mut texts, &mut jobs, &mut fills);
         }
 
-        // Chart bitmaps: drawn with GDI/GDI+ at device pixels.
-        let mut drawn: Vec<(D2D_RECT_F, ID2D1Bitmap1)> = Vec::new();
-        for j in &jobs {
+        // Charts: drawn with GDI/GDI+ at device pixels while the frame is drawn, each copied into
+        // a bitmap shared by every chart of its size (Direct2D flushes before a bitmap that a
+        // pending DrawBitmap uses is overwritten).
+        let mut charts: Vec<(D2D_RECT_F, i32, i32, ChartColors, Option<Grid>, usize)> = Vec::new();
+        for (k, j) in jobs.iter().enumerate() {
             let pw = ((j.r.right - j.r.left) * scale).round() as i32;
             let ph = ((j.r.bottom - j.r.top) * scale).round() as i32;
             let colors = self.chart_colors(j.kind, j.sidebar, pal);
@@ -538,37 +532,10 @@ impl PerfPage {
                 }
                 Some(Grid { counter: g.0 % interval })
             };
-            let kernel = j.kernel;
-            let chart = Chart {
-                w: pw,
-                h: ph,
-                colors,
-                grid,
-                data: &j.data,
-                secondary: kernel.as_ref().map(|k| Secondary { data: k, dotted: j.sidebar, filled: true }),
-                max: j.max,
-                dpi,
-            };
-            let prev = self.frames.get(&j.key).map(|v| v.as_slice());
-            let Some(px) = self.canvas.draw(&chart, prev) else { continue };
-            let frame = self.frames.entry(j.key.clone()).or_default();
-            frame.clear();
-            frame.extend_from_slice(px);
-            let bmp = match self.bitmaps.get(&j.key) {
-                Some(b) if b.w == pw && b.h == ph => {
-                    unsafe {
-                        let _ = b.bmp.CopyFromMemory(None, px.as_ptr() as *const _, (pw * 4) as u32);
-                    }
-                    b.bmp.clone()
-                }
-                _ => {
-                    let Some(b) = gfx.bitmap_from_pbgra(pw as u32, ph as u32, px) else { continue };
-                    self.bitmaps.insert(j.key.clone(), ChartBitmap { bmp: b.clone(), w: pw, h: ph });
-                    b
-                }
-            };
-            drawn.push((rect(j.r.left, j.r.top, j.r.left + pw as f32 / scale, j.r.top + ph as f32 / scale), bmp));
+            charts.push((rect(j.r.left, j.r.top, j.r.left + pw as f32 / scale, j.r.top + ph as f32 / scale), pw, ph, colors, grid, k));
         }
+        let mut canvas = self.canvas.take().unwrap_or_else(Canvas::new);
+        let mut bitmaps = std::mem::take(&mut self.bitmaps);
 
         let mut formats: HashMap<(u32, bool), IDWriteTextFormat> = HashMap::new();
         for t in &texts {
@@ -586,8 +553,31 @@ impl PerfPage {
                 brush.SetColor(&c.d2d());
                 dc.FillRectangle(r, &brush);
             }
-            for (r, b) in &drawn {
-                dc.DrawBitmap(b, Some(r), 1.0, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None, None);
+            for (r, pw, ph, colors, grid, k) in &charts {
+                let j = &jobs[*k];
+                let chart = Chart {
+                    w: *pw,
+                    h: *ph,
+                    colors: *colors,
+                    grid: *grid,
+                    data: &j.data,
+                    secondary: j.kernel.as_ref().map(|d| Secondary { data: d, dotted: j.sidebar, filled: true }),
+                    max: j.max,
+                    dpi,
+                };
+                let Some(px) = canvas.draw(&chart) else { continue };
+                let bmp = match bitmaps.get(&(*pw, *ph)) {
+                    Some(b) => {
+                        let _ = b.CopyFromMemory(None, px.as_ptr() as *const _, (*pw * 4) as u32);
+                        b.clone()
+                    }
+                    None => {
+                        let Some(b) = gfx.bitmap_from_pbgra(*pw as u32, *ph as u32, px) else { continue };
+                        bitmaps.insert((*pw, *ph), b.clone());
+                        b
+                    }
+                };
+                dc.DrawBitmap(&bmp, Some(r), 1.0, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None, None);
             }
             for t in &texts {
                 brush.SetColor(&t.color.d2d());
@@ -598,6 +588,8 @@ impl PerfPage {
             Ok(())
         });
         self.text = buf;
+        self.canvas = Some(canvas);
+        self.bitmaps = bitmaps;
         r.map(|_| ())
     }
 

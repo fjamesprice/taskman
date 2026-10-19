@@ -1115,6 +1115,14 @@ impl Shell {
             Some(Content::Details(l)) => l.focus(),
             _ => {}
         }
+        // Only the list pages need the process rows (see DataPump::set_lists_wanted).
+        let lists = matches!(p, PageId::Processes | PageId::Details);
+        self.pump.set_lists_wanted(lists);
+        if lists {
+            if let Some(d) = self.data.clone().filter(|d| !d.has_views) {
+                self.data = Some(self.pump.with_views(&d));
+            }
+        }
         if let Some(d) = self.data.clone() {
             self.feed(p, d);
         }
@@ -1160,6 +1168,8 @@ impl Shell {
         if self.data_count <= 2 {
             log!("data #{} (sample {} ms wall, views {} us)", self.data_count, d.snap.collect_wall_us / 1000, d.build_us);
         }
+        // A sample taken just before a list page was shown has no rows yet.
+        let d = if !d.has_views && matches!(self.current, Some(PageId::Processes | PageId::Details)) { self.pump.with_views(&d) } else { d };
         self.data = Some(d.clone());
         if let Some(p) = self.current {
             self.feed(p, d);

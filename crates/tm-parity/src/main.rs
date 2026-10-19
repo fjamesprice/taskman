@@ -37,6 +37,9 @@ struct Args {
     threshold: u64,
     disk_load_mbps: u32,
     dir: Option<PathBuf>,
+    /// perf / perf-clone: the page measured in the steady state ("processes" or
+    /// "performance").
+    page: String,
 }
 
 fn parse() -> Args {
@@ -51,6 +54,7 @@ fn parse() -> Args {
         threshold: 1_500_000,
         disk_load_mbps: 0,
         dir: None,
+        page: "processes".into(),
     };
     let mut it = std::env::args().skip(1);
     a.cmd = it.next().unwrap_or_else(|| "help".into());
@@ -64,6 +68,7 @@ fn parse() -> Args {
             "--seconds" => a.seconds = it.next().and_then(|v| v.parse().ok()).unwrap_or(60),
             "--threshold" => a.threshold = it.next().and_then(|v| v.parse().ok()).unwrap_or(a.threshold),
             "--disk-load" => a.disk_load_mbps = it.next().and_then(|v| v.parse().ok()).unwrap_or(32),
+            "--page" => a.page = it.next().unwrap_or_else(|| "processes".into()),
             other if !other.starts_with('-') && a.dir.is_none() => a.dir = Some(PathBuf::from(other)),
             other => {
                 eprintln!("tm-parity: unknown argument {other}");
@@ -633,7 +638,8 @@ fn cmd_perf(a: &Args, log: &mut Log) -> Result<Value, String> {
         startups.push(json!({ "run": run, "window_ms": t_launch_to_window, "populated_grid_ms": to_grid, "rows": rows }));
         log.line(format!("perf: Task Manager run {run}: window {t_launch_to_window:.0} ms, populated grid {to_grid:.0} ms"));
         if run == 2 {
-            navigate(&u, s.hwnd, "processes");
+            navigate(&u, s.hwnd, &a.page);
+            std::thread::sleep(Duration::from_millis(500));
             log.line(format!("perf: measuring Task Manager for {} s at {rate_ms} ms", a.seconds));
             tm_steady = measure(&s.tm, Duration::from_secs(10), window, rate_ms);
             log.line(format!("perf: Task Manager {tm_steady}"));
@@ -667,7 +673,7 @@ fn cmd_perf(a: &Args, log: &mut Log) -> Result<Value, String> {
     log.line(format!("perf: tmcli {cli_steady}"));
     Ok(json!({
         "rate_ms": rate_ms,
-        "taskmgr": { "startup": startups, "steady": tm_steady, "note": "full app on the Processes page, window maximized" },
+        "taskmgr": { "startup": startups, "steady": tm_steady, "page": a.page, "note": "full app, window maximized" },
         "tmcli": { "startup": cli_startups, "steady": cli_steady, "note": "data collection plus Processes/Details view building every tick, no UI" },
     }))
 }
@@ -682,7 +688,9 @@ fn cmd_perf_clone(a: &Args, log: &mut Log) -> Result<Value, String> {
     let dir = a.out.join("clone");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let settings = dir.join("settings.json");
-    let rate_json = serde_json::json!({ "RefreshRate": rate_ms });
+    // DefaultStartPage: index in the navigation order (0 Processes, 1 Performance).
+    let start_page = if a.page == "performance" { 1 } else { 0 };
+    let rate_json = serde_json::json!({ "RefreshRate": rate_ms, "DefaultStartPage": start_page });
     std::fs::write(&settings, serde_json::to_vec(&rate_json).unwrap()).map_err(|e| e.to_string())?;
     let launch = |logf: &Path| -> Result<(taskmgr::Proc, Instant), String> {
         let mut cmd: Vec<u16> = format!("\"{}\" --settings \"{}\" --log \"{}\"", exe.display(), settings.display(), logf.display()).encode_utf16().chain(Some(0)).collect();
@@ -747,7 +755,7 @@ fn cmd_perf_clone(a: &Args, log: &mut Log) -> Result<Value, String> {
     Ok(json!({
         "rate_ms": rate_ms,
         "elevated": tm_data::collector::is_elevated(),
-        "taskman": { "startup": startups, "steady": steady, "exit_code": exit, "note": "clone on the Processes page, window maximized for the steady-state window" },
+        "taskman": { "startup": startups, "steady": steady, "exit_code": exit, "page": a.page, "note": "clone, window maximized for the steady-state window" },
     }))
 }
 
@@ -770,6 +778,7 @@ fn clone_args(a: &Args) -> Args {
         threshold: a.threshold,
         disk_load_mbps: a.disk_load_mbps,
         dir: a.dir.clone(),
+        page: a.page.clone(),
     }
 }
 
