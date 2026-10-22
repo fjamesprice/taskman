@@ -16,6 +16,12 @@ const MUTEX: &str = r"Local\Taskman.5b1e7c2a-93d4-4f0e-b8a6-2c71d9e04f53";
 
 fn main() {
     let exe = std::env::current_exe().unwrap_or_default();
+    // The GPU view's DirectX versions, asked of a child process (tm_data::gpuinfo).
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    if raw.first().map(String::as_str) == Some("--dx-versions") {
+        std::process::exit(tm_data::gpuinfo::dx_versions_main(&raw[1..]));
+    }
+    tm_data::gpuinfo::set_dx_probe_exe(exe.clone());
     let a = match args::parse(std::env::args().skip(1)) {
         Ok(a) => a,
         Err(msg) => {

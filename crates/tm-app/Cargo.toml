@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 tm-shell = { path = "../tm-shell" }
+tm-data = { path = "../tm-data" }
 tm-settings = { path = "../tm-settings" }
 tm-res = { path = "../tm-res" }
 

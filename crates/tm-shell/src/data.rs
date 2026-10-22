@@ -59,7 +59,9 @@ pub struct History {
     /// Per adapter (snapshot order, kept by LUID, connected or not, as `CAdapter::Update`
     /// records them): send and receive bits per second.
     pub net: Vec<NetHistory>,
-    pub gpus: Vec<Series>,
+    /// Per GPU adapter (kept by `GpuAdapter::key`, as `WdcGpuMonitor::UpdateHistory` keeps
+    /// them).
+    pub gpu: Vec<GpuHistory>,
 }
 
 #[derive(Clone, Default)]
@@ -67,6 +69,23 @@ pub struct NetHistory {
     pub luid: u64,
     pub send: Series,
     pub recv: Series,
+}
+
+/// `ATM_GPU_HISTORY`: utilization (the busiest engine), dedicated and shared memory in percent
+/// of their caps, and each engine's utilization by DXCore engine index.
+#[derive(Clone, Default)]
+pub struct GpuHistory {
+    pub key: u64,
+    pub utilization: Series,
+    pub dedicated: Series,
+    pub shared: Series,
+    pub engines: Vec<(u32, Series)>,
+}
+
+impl GpuHistory {
+    pub fn engine(&self, id: u32) -> Option<&Series> {
+        self.engines.iter().find(|(e, _)| *e == id).map(|(_, s)| s)
+    }
 }
 
 pub struct UiData {
@@ -194,8 +213,29 @@ fn record(h: &mut History, s: &Snapshot) {
             n
         })
         .collect();
-    h.gpus.resize(s.gpu.adapters.len(), Series::default());
-    for (i, g) in s.gpu.adapters.iter().enumerate() {
-        h.gpus[i].push(g.utilization);
-    }
+    // UpdateHistory: memory as a share of its cap (0 without one), each clamped to 0-100.
+    let mut old = std::mem::take(&mut h.gpu);
+    h.gpu = s
+        .gpu
+        .adapters
+        .iter()
+        .map(|a| {
+            let mut g = old.iter().position(|x| x.key == a.key()).map(|k| old.swap_remove(k)).unwrap_or(GpuHistory { key: a.key(), ..Default::default() });
+            let share = |used: u64, cap: u64| if cap > 0 { (used as f64 / cap as f64 * 100.0).clamp(0.0, 100.0) } else { 0.0 };
+            g.utilization.push(a.utilization);
+            g.dedicated.push(share(a.dedicated_used, a.dedicated_cap()));
+            g.shared.push(share(a.shared_used, a.shared_system));
+            for e in &a.engines {
+                match g.engines.iter_mut().find(|(id, _)| *id == e.id) {
+                    Some((_, series)) => series.push(e.utilization),
+                    None => {
+                        let mut series = Series::default();
+                        series.push(e.utilization);
+                        g.engines.push((e.id, series));
+                    }
+                }
+            }
+            g
+        })
+        .collect();
 }

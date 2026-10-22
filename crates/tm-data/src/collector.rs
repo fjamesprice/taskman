@@ -12,6 +12,7 @@ use crate::cpu::{self, CpuResourceUsage, ProcTimes, ProcessorPcw, PID_SYSTEM_INT
 use crate::disk::{self, DiskCollector};
 use crate::features::Features;
 use crate::gpu::{GpuCollector, GpuSystem};
+use crate::gpuinfo::GpuMonitor;
 use crate::memory::MemoryCollector;
 use crate::network::{AdapterCollector, NetworkSystem, SrumThread};
 use crate::procinfo::{self, DynamicInfo, OwnedHandle, StaticInfo};
@@ -89,6 +90,8 @@ pub struct Collector {
     adapters: AdapterCollector,
     srum: Option<SrumThread>,
     gpu: Option<GpuCollector>,
+    /// The adapters of Performance > GPU (DXCore), created with the PDH collector.
+    gpu_monitor: Option<GpuMonitor>,
     gpu_pending: bool,
     times_buf: Vec<ProcTimes>,
     /// (service name -> pid) at the previous sample; None before the first sample.
@@ -218,6 +221,9 @@ impl Collector {
         // The GPU collector (PDH "GPU Engine" query, ~140 ms to open) is created at the start of
         // the second sample, so the first snapshot, which the UI waits for, doesn't pay for it.
         let gpu = if opts.gpu && !opts.defer_gpu { GpuCollector::new() } else { None };
+        // The adapters themselves (DXCore, ~10 ms) are there from the first sample, as the
+        // original's sidebar has its GPU entries from the start.
+        let gpu_monitor = if opts.gpu { GpuMonitor::new() } else { None };
         Collector {
             features,
             opts,
@@ -242,6 +248,7 @@ impl Collector {
             adapters: AdapterCollector::new(),
             srum,
             gpu,
+            gpu_monitor,
             gpu_pending: opts.gpu && opts.defer_gpu,
             times_buf: Vec::new(),
             service_pids: None,
@@ -561,15 +568,19 @@ impl Collector {
             self.gpu = GpuCollector::new();
         }
         let gpu = if let Some(g) = self.gpu.as_mut() {
-            let (per_pid, sys) = g.sample();
+            let mon = self.gpu_monitor.as_ref();
+            let (per_pid, sums) = g.sample(&|luid, phys, eng| mon.and_then(|m| m.engine_label(luid, phys, eng)));
             for p in out.iter_mut() {
                 if let Some(u) = per_pid.get(&p.pid) {
                     p.gpu = Some(u.clone());
                 }
             }
-            sys
+            phase("gpu-pdh");
+            let adapters = self.gpu_monitor.as_mut().map(|m| m.sample(&sums)).unwrap_or_default();
+            GpuSystem { adapters, has_npu: false, available: true }
         } else {
-            GpuSystem::default()
+            let adapters = self.gpu_monitor.as_mut().map(|m| m.sample(&Default::default())).unwrap_or_default();
+            GpuSystem { adapters, ..Default::default() }
         };
 
         phase("gpu");
@@ -627,7 +638,8 @@ impl Collector {
             memory: (memory.memory_load as f64).min(100.0),
             disk: disk::overall_active_time(&disks),
             network: if net_link > 0 { (self.sys_net_bps_original * 100.0 / net_link as f64).min(100.0) } else { 0.0 },
-            gpu: gpu.adapters.iter().map(|a| a.utilization).fold(0.0, f64::max),
+            // WdcGpuMonitor::Query: the busiest adapter; NPUs count apart with feature 56966776.
+            gpu: gpu.adapters.iter().filter(|a| !(self.features.npu.enabled && a.hw_type == 1)).map(|a| a.utilization).fold(0.0, f64::max),
             npu: 0.0,
         };
 

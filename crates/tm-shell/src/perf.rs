@@ -177,6 +177,10 @@ pub struct PerfPage {
     last_seq: u64,
     colors: HashMap<(usize, bool, u8), ChartColors>,
     formats: HashMap<(u32, i32), IDWriteTextFormat>,
+    /// Texts cut with an ellipsis: (text, size, width) to what is drawn.
+    ellipsis: HashMap<(String, u32, u32), String>,
+    /// Measured text widths: (text, size, scale) to DIPs.
+    widths: HashMap<(String, u32, u32), f32>,
     text: Vec<u16>,
     /// chartInfo of the last frame, where a right click offers "Show kernel times".
     chart_info: D2D_RECT_F,
@@ -191,23 +195,50 @@ pub struct PerfPage {
     /// Widest dynamic block each view has had (`AtmDashboard::OnListenedPropertyChanged` sets
     /// the block's minimum size to every extent it takes, so it never shrinks).
     dyn_min: HashMap<Kind, f32>,
-    /// `AtmDashboard::OnWindowResize` has run since the sidebar had adapter entries: their
-    /// adapter names then have the width `GetAvailableSideBarTextWidth` gives.
-    names_sized: bool,
-    last_size: (f32, f32),
+    /// And its tallest (the minimum size covers both; the GPU view's block has two or three
+    /// rows by adapter).
+    dyn_min_h: HashMap<Kind, f32>,
+    /// The adapter entries that were there at a window resize or a navigation to the page
+    /// (`AtmDashboard::OnWindowResize`, also called by `OnNavigateTo`): their adapter names have
+    /// the width `GetAvailableSideBarTextWidth` gives; an entry added since keeps its text's
+    /// width until the next one.
+    sized: std::collections::HashSet<(Kind, u64)>,
     /// Signal strength icons (Taskmgr.exe 30658-30663) drawn over the page background, per bar
     /// count, scale and background.
     icons: HashMap<(u8, u32, u32), ID2D1Bitmap1>,
+    /// The engine selectors' expander (`gpuExpanderStyle`), per theme mode, scale and
+    /// background.
+    expanders: HashMap<(u8, u32, u32), ID2D1Bitmap1>,
+    /// GPU view: single engine (`ATM_GPU_ENGINE_VIEW` 1) or multiple engines (0, the start
+    /// mode; the original keeps it in a global, not in the settings).
+    gpu_single_view: bool,
+    /// Per adapter: the engines of the multi-engine charts (`ATM_GPU_DATA+0xa8c`, the first of
+    /// the engine list when the view first showed the adapter) and of the single-engine chart
+    /// (`+0xa88`, engine 0 at first).
+    gpu_engines: HashMap<u64, Vec<u32>>,
+    gpu_single: HashMap<u64, u32>,
+    /// The engine selectors of the last frame: their button, the adapter and the chart (None
+    /// for the single-engine chart).
+    gpu_selectors: Vec<(D2D_RECT_F, u64, Option<usize>)>,
+    pressed_selector: Option<usize>,
     /// Refreshes seen: the original's history position (the slot order of its rings).
     samples: u64,
     nf: NumberFormat,
     /// The sidebar's vertical and the tables page's horizontal `CCVScrollBar`/`CCHScrollBar`.
     bar_host: Option<crate::scrollbars::BarHost>,
     bars: Option<crate::scrollbars::ScrollBars>,
+    /// The tables page's vertical bar (a second set, made when a view first overflows; its
+    /// horizontal bar stays hidden).
+    tb_bars: Option<crate::scrollbars::ScrollBars>,
+    dark: bool,
     visible: bool,
     /// Sidebar scroll offset (down) and tables scroll offset (right), DIPs.
     sb_scroll: f32,
     tb_scroll: f32,
+    /// Tables page scroll offset down, and (viewport, content) when the view's content is taller
+    /// than the page (the GPU view's charts have a minimum height).
+    tb_vscroll: f32,
+    tb_vover: Option<(f32, f32)>,
     /// Last layout: sidebar entry widths, (viewport, content) of the sidebar and of the tables
     /// page when they overflow.
     entry_w: Vec<f32>,
@@ -222,6 +253,17 @@ pub struct PerfPage {
 pub enum PerfChange {
     CpuMode(CpuMode),
     KernelTimes(bool),
+}
+
+/// What `details` gives the view: title, resource name, the dynamic values (rows, or columns
+/// for the GPU view), the static rows and the signal strength icon's bars.
+struct Details {
+    title: String,
+    name: String,
+    dynamic: Vec<Vec<Dyn>>,
+    columns: bool,
+    statics: Vec<(String, String)>,
+    signal: Option<u8>,
 }
 
 fn duration(t100ns: i64) -> String {
@@ -312,6 +354,8 @@ impl PerfPage {
             last_seq: 0,
             colors: HashMap::new(),
             formats: HashMap::new(),
+            ellipsis: HashMap::new(),
+            widths: HashMap::new(),
             text: Vec::new(),
             chart_info: rect(0.0, 0.0, 0.0, 0.0),
             disks: Vec::new(),
@@ -319,16 +363,26 @@ impl PerfPage {
             net_scales: HashMap::new(),
             net_sb_scales: HashMap::new(),
             dyn_min: HashMap::new(),
-            names_sized: false,
-            last_size: (0.0, 0.0),
+            dyn_min_h: HashMap::new(),
+            sized: Default::default(),
             icons: HashMap::new(),
+            expanders: HashMap::new(),
+            gpu_single_view: false,
+            gpu_engines: HashMap::new(),
+            gpu_single: HashMap::new(),
+            gpu_selectors: Vec::new(),
+            pressed_selector: None,
             samples: 0,
             nf: NumberFormat::from_user_locale(),
             bar_host,
             bars,
+            tb_bars: None,
+            dark,
             visible: true,
             sb_scroll: 0.0,
             tb_scroll: 0.0,
+            tb_vscroll: 0.0,
+            tb_vover: None,
             entry_w: Vec::new(),
             sb_over: None,
             tb_over: None,
@@ -425,6 +479,9 @@ impl PerfPage {
             self.visible = on;
             self.dirty = true;
             if !on {
+                if let Some(b) = self.tb_bars.as_mut() {
+                    b.hide();
+                }
                 if let (Some(h), Some(b)) = (self.bar_host.as_mut(), self.bars.as_mut()) {
                     b.hide();
                     h.place(windows::Win32::Foundation::RECT::default(), false, &[]);
@@ -442,8 +499,16 @@ impl PerfPage {
         }
     }
 
+    /// `AtmDashboard::OnWindowResize` (the window resized while the page shows, or the page
+    /// navigated to): `UpdateSideBarWidth` sizes the adapter names of the entries there now.
+    pub fn window_resized(&mut self) {
+        self.sized.extend(self.entries.iter().filter(|e| e.adapter_line).map(|e| (e.kind, e.key)));
+        self.dirty = true;
+    }
+
     pub fn set_theme(&mut self, dark: bool) {
-        if let Some(b) = &self.bars {
+        self.dark = dark;
+        for b in [&self.bars, &self.tb_bars].into_iter().flatten() {
             b.set_theme(dark);
         }
         self.invalidate();
@@ -472,14 +537,68 @@ impl PerfPage {
         self.entry_rects().iter().position(|r| x >= r.left && x < r.right && y >= r.top && y < r.bottom)
     }
 
-    /// Pointer press in host coordinates: selects a sidebar entry.
+    /// Pointer press in host coordinates: selects a sidebar entry, or presses an engine
+    /// selector.
     pub fn pointer_pressed(&mut self, x: f32, y: f32) {
+        self.pressed_selector = None;
         if let Some(i) = self.hit(x, y) {
             if i != self.selected {
                 self.selected = i;
                 self.dirty = true;
             }
+            return;
         }
+        self.pressed_selector = self.selector_at(x, y);
+    }
+
+    /// Pointer release: a click on an engine selector (pressed and released over it) opens its
+    /// menu.
+    pub fn pointer_released(&mut self, hwnd: windows::Win32::Foundation::HWND, x: f32, y: f32) {
+        let Some(k) = self.pressed_selector.take() else { return };
+        if self.selector_at(x, y) == Some(k) {
+            let (r, key, chart) = self.gpu_selectors[k];
+            self.engine_menu(hwnd, r, key, chart);
+        }
+    }
+
+    fn selector_at(&self, x: f32, y: f32) -> Option<usize> {
+        self.gpu_selectors.iter().position(|(r, ..)| x >= r.left && x < r.right && y >= r.top && y < r.bottom)
+    }
+
+    /// `WdcMonitor::DashboardEngineMenu`: the adapter's engines (`GetEngineNames`) in a popup at
+    /// the selector's bottom left; the choice goes to that chart (`AtmGpuView::SwitchEngine`).
+    fn engine_menu(&mut self, hwnd: windows::Win32::Foundation::HWND, r: D2D_RECT_F, key: u64, chart: Option<usize>) {
+        use windows::Win32::UI::WindowsAndMessaging::{AppendMenuW, CreatePopupMenu, MF_STRING};
+        let Some(a) = self.data.as_ref().and_then(|d| d.snap.gpu.adapters.iter().find(|a| a.key() == key).cloned()) else { return };
+        let Some(origin) = windows::core::Interface::cast::<tm_xaml::Windows::UI::Xaml::UIElement>(self.surface.host())
+            .ok()
+            .and_then(|e| e.TransformToVisual(None).ok())
+            .and_then(|tr| tr.TransformPoint(windows::Foundation::Point { X: 0.0, Y: 0.0 }).ok())
+        else {
+            return;
+        };
+        let s = self.surface.scale.max(0.5);
+        let mut pt = windows::Win32::Foundation::POINT { x: ((origin.X + r.left) * s).round() as i32, y: ((origin.Y + r.bottom) * s).round() as i32 };
+        unsafe {
+            let _ = windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut pt);
+            let Ok(m) = CreatePopupMenu() else { return };
+            for (i, e) in a.engines.iter().enumerate() {
+                let _ = AppendMenuW(m, MF_STRING, i + 1, &windows::core::HSTRING::from(e.name.as_str()));
+            }
+            let cmd = crate::menus::track_at(hwnd, m, pt.x, pt.y) as usize;
+            let Some(e) = cmd.checked_sub(1).and_then(|i| a.engines.get(i)) else { return };
+            match chart {
+                Some(k) => {
+                    if let Some(v) = self.gpu_engines.get_mut(&key).and_then(|v| v.get_mut(k)) {
+                        *v = e.id;
+                    }
+                }
+                None => {
+                    self.gpu_single.insert(key, e.id);
+                }
+            }
+        }
+        self.dirty = true;
     }
 
     pub fn pointer_moved(&mut self, x: f32, y: f32) {
@@ -496,22 +615,22 @@ impl PerfPage {
         px as f32 / self.surface.scale.max(0.5)
     }
 
-    /// A wheel turn over the page: the sidebar scrolls 10 px per wheel line (a page with the
-    /// "one screen" setting); the tables page does not scroll with the wheel.
+    /// A wheel turn over the page: the sidebar, or the tables page when its content is taller
+    /// than the page, scrolls 10 px per wheel line (a page with the "one screen" setting); the
+    /// tables page does not scroll sideways with the wheel.
     pub fn wheel(&mut self, delta: i16, x: f32) {
         use windows::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETWHEELSCROLLLINES, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS};
-        let Some((view, content)) = self.sb_over else { return };
-        if x >= TB_X {
-            return;
-        }
+        let tables = x >= TB_X;
+        let Some((view, content)) = (if tables { self.tb_vover } else { self.sb_over }) else { return };
         let mut n = 3u32;
         unsafe {
             let _ = SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, Some(&mut n as *mut u32 as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
         }
         let step = if n == u32::MAX { view } else { n as f32 * SCROLL_LINE };
-        let t = (self.sb_scroll - delta as f32 / 120.0 * step).clamp(0.0, (content - view).max(0.0));
-        if t != self.sb_scroll {
-            self.sb_scroll = t;
+        let pos = if tables { &mut self.tb_vscroll } else { &mut self.sb_scroll };
+        let t = (*pos - delta as f32 / 120.0 * step).clamp(0.0, (content - view).max(0.0));
+        if t != *pos {
+            *pos = t;
             self.hover = None;
             self.dirty = true;
         }
@@ -520,21 +639,21 @@ impl PerfPage {
     /// WM_VSCROLL / WM_HSCROLL from one of the page's bars; false if `bar` isn't one of them.
     pub fn on_scrollbar(&mut self, bar: windows::Win32::Foundation::HWND, code: u32) -> bool {
         use windows::Win32::UI::WindowsAndMessaging::{GetScrollInfo, SB_CTL, SCROLLINFO, SIF_ALL};
-        let Some(vertical) = self.bars.as_ref().and_then(|b| b.owns(bar)) else { return false };
+        // 0 the sidebar's bar, 1 the tables page's horizontal bar, 2 its vertical bar.
+        let which = match self.bars.as_ref().and_then(|b| b.owns(bar)) {
+            Some(v) => if v { 0 } else { 1 },
+            None if self.tb_bars.as_ref().and_then(|b| b.owns(bar)) == Some(true) => 2,
+            None => return false,
+        };
         let mut si = SCROLLINFO { cbSize: std::mem::size_of::<SCROLLINFO>() as u32, fMask: SIF_ALL, ..Default::default() };
         unsafe {
             let _ = GetScrollInfo(bar, SB_CTL, &mut si);
         }
         let s = self.surface.scale.max(0.5);
-        let over = if vertical { self.sb_over } else { self.tb_over };
+        let over = [self.sb_over, self.tb_over, self.tb_vover][which];
         let Some((view, content)) = over else { return true };
-        let pos = if vertical { self.sb_scroll } else { self.tb_scroll };
-        let t = crate::scrollbars::target(code, pos * s, SCROLL_LINE * s, view * s, (content - view).max(0.0) * s, si.nTrackPos) / s;
-        if vertical {
-            self.sb_scroll = t;
-        } else {
-            self.tb_scroll = t;
-        }
+        let pos = [&mut self.sb_scroll, &mut self.tb_scroll, &mut self.tb_vscroll].into_iter().nth(which).unwrap();
+        *pos = crate::scrollbars::target(code, *pos * s, SCROLL_LINE * s, view * s, (content - view).max(0.0) * s, si.nTrackPos) / s;
         self.dirty = true;
         true
     }
@@ -565,9 +684,21 @@ impl PerfPage {
             (rc, (px(self.tb_scroll), px(view).max(1), px(content) - 1))
         });
         bars.place(v, hb, self.visible);
+        // Its vertical bar: the page's right 17 px, from the page top to its bottom (measured).
+        let vb = self.tb_vover.map(|(view, content)| {
+            let bottom = if self.tb_over.is_some() { h - t as f32 / s } else { h };
+            (r(w - t as f32 / s, 0.0, w, bottom), (px(self.tb_vscroll), px(view).max(1), px(content) - 1))
+        });
+        let mut all: Vec<windows::Win32::Foundation::RECT> = bars.rects().to_vec();
+        if vb.is_some() && self.tb_bars.is_none() {
+            self.tb_bars = Some(crate::scrollbars::ScrollBars::new(host.hwnd, self.dark));
+        }
+        if let Some(tb) = self.tb_bars.as_mut() {
+            tb.place(vb, None, self.visible);
+            all.extend_from_slice(tb.rects());
+        }
         let cut = self.overlay.map(|p| px(p - origin.X)).unwrap_or(i32::MIN);
-        let shown: Vec<windows::Win32::Foundation::RECT> =
-            bars.rects().iter().map(|r| windows::Win32::Foundation::RECT { left: r.left.max(cut), ..*r }).filter(|r| r.left < r.right).collect();
+        let shown: Vec<windows::Win32::Foundation::RECT> = all.iter().map(|r| windows::Win32::Foundation::RECT { left: r.left.max(cut), ..*r }).filter(|r| r.left < r.right).collect();
         host.place(full, self.visible, &shown);
     }
 
@@ -590,19 +721,30 @@ impl PerfPage {
             .clone()
     }
 
-    /// A leading-aligned format cut with an ellipsis at the layout box's right edge.
-    fn trimmed_format(&mut self, gfx: &Gfx, size: f32) -> IDWriteTextFormat {
-        self.formats
-            .entry((size.to_bits(), -1))
-            .or_insert_with(|| unsafe {
-                let f = gfx.dwrite.CreateTextFormat(w!("Segoe UI"), None, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("en-us")).expect("CreateTextFormat");
-                let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
-                let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-                let sign = gfx.dwrite.CreateEllipsisTrimmingSign(&f).ok();
-                let _ = f.SetTrimming(&DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 }, sign.as_ref());
-                f
-            })
-            .clone()
+    /// DirectUI's endellipsis (DrawTextW with DT_END_ELLIPSIS): a text wider than `avail` keeps
+    /// as many characters as fit in front of "..." (a space before it stays).
+    fn end_ellipsis(&mut self, gfx: &Gfx, s: &str, size: f32, avail: f32) -> String {
+        let key = (s.to_string(), size.to_bits(), avail.to_bits());
+        if let Some(v) = self.ellipsis.get(&key) {
+            return v.clone();
+        }
+        let mut out = s.to_string();
+        if self.measure(gfx, s, size) > avail {
+            let chars: Vec<char> = s.chars().collect();
+            let mut n = chars.len();
+            loop {
+                out = chars[..n].iter().collect::<String>() + "...";
+                if n == 0 || self.measure(gfx, &out, size) <= avail {
+                    break;
+                }
+                n -= 1;
+            }
+        }
+        if self.ellipsis.len() > 64 {
+            self.ellipsis.clear();
+        }
+        self.ellipsis.insert(key, out.clone());
+        out
     }
 
     fn chart_colors(&mut self, kind: Kind, sidebar: bool, pal: &Palette) -> ChartColors {
@@ -647,11 +789,15 @@ impl PerfPage {
         let state = |c: u32| -> State {
             let radio = |on: bool| State { checked: on, radio: true, ..State::SHOW };
             match c {
-                // Change graph to: NUMA needs two nodes; logical needs 2-63 processors.
+                // Change graph to: the engine modes on the GPU view, else the CPU modes (NUMA
+                // needs two nodes; logical needs 2-63 processors).
+                30442..=30444 if kind == Kind::Gpu => State::HIDE,
                 30442 => radio(mode == CpuMode::Overall),
                 30443 if !(2..=63).contains(&logical) => State::DISABLED,
                 30443 => radio(mode == CpuMode::Logical),
                 30444 => State::DISABLED,
+                41030 if kind == Kind::Gpu => radio(self.gpu_single_view),
+                41031 if kind == Kind::Gpu => radio(!self.gpu_single_view),
                 41030 | 41031 => State::HIDE,
                 30550 if kind == Kind::Cpu && in_chart => State { checked: kernel, ..State::SHOW },
                 30550 => State::HIDE,
@@ -667,7 +813,7 @@ impl PerfPage {
                 _ => State::SHOW,
             }
         };
-        let submenu = |c: u32| c != 30558 || kind == Kind::Cpu;
+        let submenu = |c: u32| c != 30558 || kind == Kind::Cpu || kind == Kind::Gpu;
         let m = menus::build(&menu, &state, &submenu, &[]);
         let cmd = menus::track(hwnd, m);
         let change = match cmd {
@@ -680,6 +826,12 @@ impl PerfPage {
             self.cpu_mode = m;
             self.dirty = true;
             return Some(PerfChange::CpuMode(m));
+        }
+        if cmd == 41030 || cmd == 41031 {
+            // AtmDashboard::SwitchEngineView.
+            self.gpu_single_view = cmd == 41030;
+            self.dirty = true;
+            return None;
         }
         if cmd == 30550 {
             self.kernel_times = !self.kernel_times;
@@ -703,15 +855,8 @@ impl PerfPage {
         let (w, h) = self.surface.size();
         let h_full = h;
         let scale = self.surface.scale.max(1.0);
-        // A resize after the adapter entries exist sizes their adapter names (OnWindowResize ->
-        // UpdateSideBarWidth); until then they are as wide as their text.
-        if (w, h) != self.last_size {
-            if self.last_size != (0.0, 0.0) && self.entries.iter().any(|e| e.adapter_line) {
-                self.names_sized = true;
-            }
-            self.last_size = (w, h);
-        }
-        let name_w = self.names_sized.then(|| sidebar_text_width(scale));
+        let sized = self.sized.clone();
+        let name_w = |e: &Entry| sized.contains(&(e.kind, e.key)).then(|| sidebar_text_width(scale));
         let dpi = (96.0 * scale).round() as u32;
         // Overflow: the sidebar scrolls when its entries are taller than the viewer (7 px
         // down to the page bottom), and its entries then leave room for the bar; each entry is
@@ -728,7 +873,7 @@ impl PerfPage {
             .map(|e| {
                 let mut col = self.measure(gfx, &e.name, 16.0);
                 for (k, l) in e.lines.iter().enumerate() {
-                    let lw: f32 = match name_w {
+                    let lw: f32 = match name_w(e) {
                         Some(nw) if k == 0 && e.adapter_line => nw,
                         _ => l.iter().map(|(s, pad)| pad + self.measure(gfx, s, 12.0)).sum(),
                     };
@@ -786,7 +931,7 @@ impl PerfPage {
                 for (s, pad) in line {
                     x += pad;
                     let mut t = Text::new(s, 12.0, x, y, SB_VIEW_R, secondary);
-                    if let (Some(nw), 0, true) = (name_w, k, e.adapter_line) {
+                    if let (Some(nw), 0, true) = (name_w(e), k, e.adapter_line) {
                         // A sized adapter name ends in an ellipsis at its element's edge.
                         t.r = tx + nw;
                         t.trim = true;
@@ -803,27 +948,58 @@ impl PerfPage {
 
         // Selected resource.
         let left = TB_X + PAD_L - self.tb_scroll;
-        let right = if self.tb_over.is_some() { left + MIN_CONTENT_W - PAD_R } else { (w - PAD_R).max(left + 100.0) };
+        let mut right = if self.tb_over.is_some() { left + MIN_CONTENT_W - PAD_R } else { (w - PAD_R).max(left + 100.0) };
         let h = tb_h;
+        self.tb_vover = None;
         if let (Some(e), Some(d)) = (self.entries.get(self.selected).cloned(), self.data.clone()) {
-            let (title, name, dynamic, statics, signal) = self.details(&e, &d);
-            texts.push(Text::new(&title, TITLE_FONT, left, TITLE_Y, right, primary));
-            let title_w = self.measure(gfx, &title, TITLE_FONT);
-            texts.push(Text::right(&name, 16.0, left + title_w + 15.0, TITLE_Y + 14.0, right, primary));
+            let Details { title, name, dynamic, columns, statics, signal } = self.details(&e, &d);
             // Info blocks: as tall as the taller of the two.
             // The signal strength row is the icon element's 19 px.
             let stat_h = statics.len() as f32 * STAT_ROW + if signal.is_some() { STAT_ROW + 1.0 } else { 0.0 };
-            let dyn_h = dynamic.len() as f32 * DYN_ROW - 8.0;
+            let rows = if columns { dynamic.iter().map(Vec::len).max().unwrap_or(0) } else { dynamic.len() };
+            let dyn_h = rows as f32 * DYN_ROW - 8.0;
+            let dyn_h = {
+                let m = self.dyn_min_h.entry(e.kind).or_insert(0.0);
+                *m = m.max(dyn_h);
+                *m
+            };
+            let info_h = dyn_h.max(stat_h).ceil();
+            // A view whose charts have a minimum height and don't fit: the page keeps the
+            // content's height and scrolls, its bar taking the right 17 px.
+            let min_chart = self.min_chart_height(&e, &d);
+            let content_h = CHART_Y + min_chart + INFO_GAP + info_h + PAD_B;
+            let lay_h = if min_chart > 0.0 && content_h > h {
+                self.tb_vover = Some((h, content_h));
+                right -= bar;
+                content_h
+            } else {
+                h
+            };
+            self.tb_vscroll = self.tb_vscroll.clamp(0.0, (lay_h - h).max(0.0));
+            texts.push(Text::new(&title, TITLE_FONT, left, TITLE_Y, right, primary));
+            let title_w = self.measure(gfx, &title, TITLE_FONT);
+            texts.push(Text::right(&name, 16.0, left + title_w + 15.0, TITLE_Y + 14.0, right, primary));
             let cc = self.chart_colors(e.kind, false, pal);
             let legend = |dashed: bool| legend_color(pal.mode, e.kind, Rgba::from_colorref(if dashed { cc.line2 } else { cc.line }));
-            let info_h = dyn_h.max(stat_h).ceil();
-            let info_top = (h - PAD_B - info_h).floor();
+            let info_top = (lay_h - PAD_B - info_h).floor();
             let chart_bottom = info_top - INFO_GAP;
             self.chart_info = rect(left, CHART_Y, right, chart_bottom);
             let inner = left + 2.0;
             let mut dyn_right = inner;
             let mut y = info_top;
-            for row in &dynamic {
+            // The GPU view's values stand in columns, each as wide as its widest label or value.
+            let mut col_x = inner;
+            for col in dynamic.iter().filter(|_| columns) {
+                let cw = col.iter().map(|(l, v, _)| self.measure(gfx, l, 12.0).max(self.measure(gfx, v, VALUE_FONT))).fold(0.0, f32::max).ceil();
+                for (k, (label, value, _)) in col.iter().enumerate() {
+                    let ty = info_top + k as f32 * DYN_ROW;
+                    texts.push(Text::new(label, 12.0, col_x, ty, col_x + cw + 1.0, secondary));
+                    texts.push(Text::new(value, VALUE_FONT, col_x, ty + DYN_LABEL_H, col_x + cw + 1.0, primary));
+                }
+                col_x += cw + DYN_GAP;
+                dyn_right = dyn_right.max(col_x - DYN_GAP);
+            }
+            for row in dynamic.iter().filter(|_| !columns) {
                 let mut x = inner;
                 for (label, value, dashed) in row {
                     // The legend bar: 2 px wide, from 3 px under the label's top to the end of
@@ -857,7 +1033,11 @@ impl PerfPage {
             for (k, (l, v)) in statics.iter().enumerate() {
                 let y = info_top + k as f32 * STAT_ROW;
                 texts.push(Text::new(l, 12.0, dyn_right + 10.0 + 2.0, y, right, secondary));
-                texts.push(Text::new(v, 12.0, dyn_right + 10.0 + label_w + 10.0 + 2.0, y, right, primary));
+                // A value too long for the page ends in an ellipsis 4 px inside its edge
+                // (measured on the narrow GPU view).
+                let mut t = Text::new(v, 12.0, dyn_right + 10.0 + label_w + 10.0 + 2.0, y, right - 4.0, primary);
+                t.trim = true;
+                texts.push(t);
             }
             // "Signal strength:" and its icon, at the value element's top left.
             if let Some(bars) = signal {
@@ -876,7 +1056,23 @@ impl PerfPage {
                     images.push((rect(x, yy, x + px.width as f32 / scale, yy + px.height as f32 / scale), b.clone()));
                 }
             }
-            self.layout_charts(&e, &d, left, right, chart_bottom, pal, secondary, &mut texts, &mut jobs, &mut fills);
+            self.gpu_selectors.clear();
+            self.layout_charts(gfx, &e, &d, left, right, chart_bottom, pal, secondary, &mut texts, &mut jobs, &mut fills, &mut images);
+        }
+
+        // The tables page scrolled down.
+        let dy = self.tb_vscroll;
+        if dy != 0.0 && self.tb_vover.is_some() {
+            let up = |r: &mut D2D_RECT_F| {
+                r.top -= dy;
+                r.bottom -= dy;
+            };
+            texts[sidebar_items.0..].iter_mut().for_each(|t| t.y -= dy);
+            jobs[sidebar_items.1..].iter_mut().for_each(|j| up(&mut j.r));
+            fills[sidebar_items.2..].iter_mut().for_each(|f| up(&mut f.0));
+            images.iter_mut().for_each(|i| up(&mut i.0));
+            self.gpu_selectors.iter_mut().for_each(|s| up(&mut s.0));
+            up(&mut self.chart_info);
         }
 
         // Charts: drawn with GDI/GDI+ at device pixels while the frame is drawn, each copied into
@@ -902,11 +1098,14 @@ impl PerfPage {
         let mut canvas = self.canvas.take().unwrap_or_else(Canvas::new);
         let mut bitmaps = std::mem::take(&mut self.bitmaps);
 
-        let mut formats: HashMap<(u32, bool, bool), IDWriteTextFormat> = HashMap::new();
+        for t in texts.iter_mut().filter(|t| t.trim) {
+            t.s = self.end_ellipsis(gfx, &t.s, t.size, t.r - t.x);
+        }
+        let mut formats: HashMap<(u32, bool), IDWriteTextFormat> = HashMap::new();
         for t in &texts {
-            let k = (t.size.to_bits(), t.right_aligned, t.trim);
+            let k = (t.size.to_bits(), t.right_aligned);
             if !formats.contains_key(&k) {
-                let f = if t.trim { self.trimmed_format(gfx, t.size) } else { self.format(gfx, t.size, if t.right_aligned { DWRITE_TEXT_ALIGNMENT_TRAILING } else { DWRITE_TEXT_ALIGNMENT_LEADING }) };
+                let f = self.format(gfx, t.size, if t.right_aligned { DWRITE_TEXT_ALIGNMENT_TRAILING } else { DWRITE_TEXT_ALIGNMENT_LEADING });
                 formats.insert(k, f);
             }
         }
@@ -962,7 +1161,7 @@ impl PerfPage {
                 dc.PushAxisAlignedClip(&clips[group(k, sidebar_items.0)], D2D1_ANTIALIAS_MODE_ALIASED);
                 brush.SetColor(&t.color.d2d());
                 utf16(&t.s, &mut buf);
-                let f = &formats[&(t.size.to_bits(), t.right_aligned, t.trim)];
+                let f = &formats[&(t.size.to_bits(), t.right_aligned)];
                 dc.DrawText(&buf, f, &rect(t.x, t.y + TEXT_DY, t.r, t.y + TEXT_DY + t.size * 2.0), &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_GDI_CLASSIC);
                 dc.PopAxisAlignedClip();
             }
@@ -976,12 +1175,17 @@ impl PerfPage {
     }
 
     /// Text width with GDI-compatible (hinted, whole-pixel) advances, as DirectUI measures it.
+    /// Remembered per text, size and scale: most of a frame's texts are the last frame's.
     fn measure(&mut self, gfx: &Gfx, s: &str, size: f32) -> f32 {
+        let scale = self.surface.scale.max(1.0);
+        let key = (s.to_string(), size.to_bits(), scale.to_bits());
+        if let Some(w) = self.widths.get(&key) {
+            return *w;
+        }
         let f = self.format(gfx, size, DWRITE_TEXT_ALIGNMENT_LEADING);
         let mut b = Vec::new();
         utf16(s, &mut b);
-        let scale = self.surface.scale.max(1.0);
-        unsafe {
+        let w = unsafe {
             match gfx.dwrite.CreateGdiCompatibleTextLayout(&b, &f, 10000.0, 100.0, scale, None, false) {
                 Ok(l) => {
                     let mut m = DWRITE_TEXT_METRICS::default();
@@ -993,12 +1197,18 @@ impl PerfPage {
                 }
                 Err(_) => 0.0,
             }
+        };
+        if self.widths.len() > 256 {
+            self.widths.clear();
         }
+        self.widths.insert(key, w);
+        w
     }
 
     /// Title, resource name, dynamic rows (label, value), static rows of the view, and the
     /// signal strength icon's bars.
-    fn details(&self, e: &Entry, d: &UiData) -> (String, String, Vec<Vec<Dyn>>, Vec<(String, String)>, Option<u8>) {
+    fn details(&self, e: &Entry, d: &UiData) -> Details {
+        let rows = |title: String, name: String, dynamic: Vec<Vec<Dyn>>, statics: Vec<(String, String)>, signal: Option<u8>| Details { title, name, dynamic, columns: false, statics, signal };
         let s = &d.snap;
         match e.kind {
             Kind::Cpu => {
@@ -1024,7 +1234,7 @@ impl PerfPage {
                     statics.push((mui(34258).to_string(), cache(st.l2)));
                     statics.push((mui(34259).to_string(), cache(st.l3)));
                 }
-                (mui(33845).into(), st.name, dynamic, statics, None)
+                rows(mui(33845).into(), st.name, dynamic, statics, None)
             }
             Kind::Memory => {
                 let m = &s.memory;
@@ -1040,7 +1250,7 @@ impl PerfPage {
                     (mui(34380).to_string(), form_factor_name(m.form_factor).to_string()),
                     (mui(34381).to_string(), bytes_text(m.hardware_reserved)),
                 ];
-                (mui(33855).into(), format!("{} {}", bytes_text(m.installed.max(m.total)), memory_type_name(m.memory_type)), dynamic, statics, None)
+                rows(mui(33855).into(), format!("{} {}", bytes_text(m.installed.max(m.total)), memory_type_name(m.memory_type)), dynamic, statics, None)
             }
             Kind::Disk => {
                 // AtmDiskView::Update (dynamic) and ResetStaticContent (static).
@@ -1058,7 +1268,7 @@ impl PerfPage {
                 statics.push((mui(34455).to_string(), mui(if st.system { 32280 } else { 32281 }).to_string()));
                 statics.push((mui(34456).to_string(), mui(if st.page_file { 32280 } else { 32281 }).to_string()));
                 statics.push((mui(34451).to_string(), disk_type_text(&st)));
-                (e.name.clone(), st.name.clone(), dynamic, statics, None)
+                rows(e.name.clone(), st.name.clone(), dynamic, statics, None)
             }
             Kind::Network => {
                 // AtmNetworkView::Update (dynamic), Reset (title and resource name) and
@@ -1087,15 +1297,61 @@ impl PerfPage {
                 let or_dash = |v: &str| if v.is_empty() { "-".to_string() } else { v.to_string() };
                 statics.push((mui(34552).to_string(), or_dash(&a.ipv4)));
                 statics.push((mui(34553).to_string(), or_dash(&a.ipv6)));
-                (e.name.clone(), a.description.clone(), dynamic, statics, a.signal_bars)
+                rows(e.name.clone(), a.description.clone(), dynamic, statics, a.signal_bars)
             }
-            _ => (e.name.clone(), String::new(), vec![e.lines.iter().map(|l| dy("", l.iter().map(|r| r.0.as_str()).collect::<String>())).collect()], Vec::new(), None),
+            Kind::Gpu => {
+                // AtmGpuView::UpdateUtilization (dynamic: Utilization and GPU Memory, then the
+                // dedicated and shared memory and the temperature, each hidden without a value),
+                // Reset (the resource name) and ResetStaticContent (static rows shown when they
+                // have text; the DirectX version only for graphics adapters).
+                let Some(a) = s.gpu.adapters.get(e.slot) else { return rows(mui(41017).into(), String::new(), Vec::new(), Vec::new(), None) };
+                let h = d.history.gpu.iter().find(|x| x.key == a.key());
+                let last = |sr: Option<&Series>| sr.and_then(|x| x.0.back().copied()).unwrap_or(0.0);
+                // RetrieveDashboardMetrics: the history's percentages of the caps, in MB.
+                let ded_cap = a.dedicated_cap() as f64 / 1048576.0;
+                let shr_cap = a.shared_system as f64 / 1048576.0;
+                let ded = last(h.map(|x| &x.dedicated)) / 100.0 * ded_cap;
+                let shr = last(h.map(|x| &x.shared)) / 100.0 * shr_cap;
+                let mut first = vec![dy(mui(41004), format!("{:.0}%", last(h.map(|x| &x.utilization))))];
+                if ded_cap + shr_cap > 0.0 {
+                    first.push(dy(mui(41011), gpu_memory_pair(&self.nf, ded + shr, ded_cap + shr_cap)));
+                }
+                let mut second = Vec::new();
+                if ded_cap > 0.0 {
+                    second.push(dy(mui(41034), gpu_memory_pair(&self.nf, ded, ded_cap)));
+                }
+                if shr_cap > 0.0 {
+                    second.push(dy(mui(41035), gpu_memory_pair(&self.nf, shr, shr_cap)));
+                }
+                if a.temperature != 0 {
+                    second.push(dy(mui(45024), mui(41041).replace("%d", &a.temperature.to_string())));
+                } else if gpu_temperature_na() {
+                    second.push(dy(mui(45024), mui(34664).to_string()));
+                }
+                let mut statics = Vec::new();
+                for (label, value) in [(41001, &a.driver_version), (41002, &a.driver_date)] {
+                    if !value.is_empty() {
+                        statics.push((mui(label).to_string(), value.clone()));
+                    }
+                }
+                if a.graphics && !a.dx_version.is_empty() {
+                    statics.push((mui(41003).to_string(), a.dx_version.clone()));
+                }
+                if !a.location.is_empty() {
+                    statics.push((mui(41032).to_string(), a.location.clone()));
+                }
+                if a.hw_reserved != 0 {
+                    statics.push((mui(41033).to_string(), gpu_size_text(&self.nf, a.hw_reserved)));
+                }
+                Details { title: mui(41017).into(), name: a.name.clone(), dynamic: vec![first, second], columns: true, statics, signal: None }
+            }
         }
     }
 
     #[allow(clippy::too_many_arguments)]
     fn layout_charts(
         &mut self,
+        gfx: &Gfx,
         e: &Entry,
         d: &UiData,
         left: f32,
@@ -1106,6 +1362,7 @@ impl PerfPage {
         texts: &mut Vec<Text>,
         jobs: &mut Vec<ChartJob>,
         fills: &mut Vec<(D2D_RECT_F, Rgba)>,
+        images: &mut Vec<(D2D_RECT_F, ID2D1Bitmap1)>,
     ) {
         let (rate_label, over_title) = match self.rate {
             RefreshRate::High => (mui(33840), mui(34277)),
@@ -1262,13 +1519,112 @@ impl PerfPage {
                 texts.push(Text::new(rate_label, 11.0, left, cb + 2.0, right, secondary));
                 texts.push(Text::right(mui(33819), 11.0, left, cb + 2.0, right, secondary));
             }
-            _ => {
-                texts.push(Text::new(over_title, 11.0, left, CHART_Y, right, secondary));
-                let cb = bottom - LABEL_H - 2.0;
-                jobs.push(ChartJob { key: format!("{:?}", e.kind), r: rect(left, CHART_Y + LABEL_H + 3.0, right, cb), kind: e.kind, sidebar: false, data: e.series, second: None, max: e.max, reference: None });
-                texts.push(Text::new(rate_label, 11.0, left, cb + 2.0, right, secondary));
+            Kind::Gpu => {
+                self.layout_gpu(gfx, e, d, left - 2.0, right, bottom, pal, secondary, texts, jobs, images);
             }
         }
+    }
+
+    /// The GPU view's charts (`gpu_chart`): the engine charts (`gpuPrimaryCharts`: the
+    /// multi-engine grid, `GridLayout` 2 x 2, 1 x 2 or 1 x 1 by engine count, or the single
+    /// engine chart), and under them the dedicated and shared memory charts (`gpuMemoryCharts`,
+    /// each shown when its cap is not 0). `l` is chartInfo's left edge.
+    #[allow(clippy::too_many_arguments)]
+    fn layout_gpu(&mut self, gfx: &Gfx, e: &Entry, d: &UiData, l: f32, r: f32, bottom: f32, pal: &Palette, secondary: Rgba, texts: &mut Vec<Text>, jobs: &mut Vec<ChartJob>, images: &mut Vec<(D2D_RECT_F, ID2D1Bitmap1)>) {
+        let Some(a) = d.snap.gpu.adapters.get(e.slot).cloned() else { return };
+        let key = a.key();
+        let h = d.history.gpu.iter().find(|x| x.key == key).cloned().unwrap_or_default();
+        // Memory charts (measured): 5 px over the first title, each a 13 px title row, the 67 px
+        // chart 3 px under it, 4 px between the two, 2 px over chartInfo's bottom; titles 4 px in,
+        // charts from 4 px in to 2 px from the right, the cap right-aligned in the title row.
+        let mem: Vec<(u32, u64, &Series, &str)> = [(41034, a.dedicated_cap(), &h.dedicated, "ded"), (41035, a.shared_system, &h.shared, "shr")].into_iter().filter(|m| m.1 > 0).collect();
+        let mem_h = if mem.is_empty() { 0.0 } else { 7.0 + 83.0 * mem.len() as f32 + 4.0 * (mem.len() - 1) as f32 };
+        let grid_top = CHART_Y + 2.0;
+        let grid_bottom = bottom - mem_h;
+        let mut y = grid_bottom + 5.0;
+        for (title, cap, series, tag) in mem {
+            texts.push(Text::new(mui(title), 11.0, l + 4.0, y, r - 2.0, secondary));
+            texts.push(Text::right(&gpu_size_text(&self.nf, cap), 11.0, l + 4.0, y, r - 2.0, secondary));
+            jobs.push(ChartJob { key: format!("gpu{tag}{key}"), r: rect(l + 4.0, y + LABEL_H + 3.0, r - 2.0, y + LABEL_H + 3.0 + 67.0), kind: Kind::Gpu, sidebar: false, data: series.points(), second: None, max: 100.0, reference: None });
+            y += LABEL_H + 3.0 + 67.0 + 4.0;
+        }
+        // Engine charts: the grid from 2 px in to chartInfo's right edge, cells split evenly,
+        // each with 2 px padding; in a cell the selector row (17 px) and the chart 5 px under it,
+        // 2 px further in, 6 px over the cell's bottom. The single-engine chart (measured) has
+        // its selector at chartInfo's top 2 px in, the rate at its right edge, and ends 4 px over
+        // the memory charts.
+        let (rows, cols, ids): (usize, usize, Vec<Option<u32>>) = if self.gpu_single_view {
+            let id = self.gpu_single.get(&key).copied().filter(|id| a.engines.iter().any(|x| x.id == *id)).unwrap_or(0);
+            (1, 1, vec![a.engines.iter().any(|x| x.id == id).then_some(id)])
+        } else {
+            let n = a.engines.len();
+            let (rows, cols) = if n < 2 { (1, 1) } else if n < 4 { (1, 2) } else { (2, 2) };
+            let ids = self.gpu_engines.entry(key).or_insert_with(|| a.engines.iter().take(rows * cols).map(|x| x.id).collect());
+            (rows, cols, (0..rows * cols).map(|k| ids.get(k).copied()).collect())
+        };
+        let (gx, gw, gh) = (l + 2.0, r - (l + 2.0), grid_bottom - grid_top);
+        let scale = self.surface.scale.max(1.0);
+        let expander = self.expander(gfx, pal, scale);
+        for (k, id) in ids.iter().enumerate() {
+            let Some(id) = *id else { continue };
+            let Some(eng) = a.engines.iter().find(|x| x.id == id) else { continue };
+            let (row, col) = (k / cols, k % cols);
+            let (x0, x1, y0, y1, gap) = if self.gpu_single_view {
+                (l + 2.0, r, CHART_Y, grid_bottom, 4.0)
+            } else {
+                let x0 = gx + (col as f32 * gw / cols as f32).floor() + 2.0;
+                let x1 = gx + ((col + 1) as f32 * gw / cols as f32).floor() - 2.0;
+                (x0, x1, grid_top + (row as f32 * gh / rows as f32).floor(), grid_top + ((row + 1) as f32 * gh / rows as f32).floor(), 6.0)
+            };
+            // Selector: the expander (13 px, the header sort arrow centred in it), the engine
+            // name, and the engine's utilization right-aligned.
+            if let Some((b, w, hh)) = expander.clone() {
+                images.push((rect(x0, y0, x0 + w, y0 + hh), b));
+            }
+            // engineTitle: 10 pt; the rate 11 px, 1 px lower (measured).
+            let tx = x0 + 13.0 + 2.0;
+            texts.push(Text::new(&eng.name, 13.0, tx, y0, x1, secondary));
+            let tw = self.measure(gfx, &eng.name, 13.0);
+            self.gpu_selectors.push((rect(x0, y0, tx + tw + 4.0, y0 + 17.0), key, (!self.gpu_single_view).then_some(k)));
+            texts.push(Text::right(&format!("{:.0}%", eng.utilization), 11.0, x0, y0 + 2.0, x1, secondary));
+            let data = h.engine(id).map(Series::points).unwrap_or([0.0; POINTS]);
+            jobs.push(ChartJob { key: format!("gpue{key}_{k}_{}", self.gpu_single_view as u8), r: rect(x0 + 2.0, y0 + 22.0, x1 - 2.0, y1 - gap), kind: Kind::Gpu, sidebar: false, data, second: None, max: 100.0, reference: None });
+        }
+    }
+
+    /// chartInfo's minimum height (0: no minimum). The GPU view's engine charts are at least
+    /// 76 px (the `gpuchart` style: 80 px with 2 px padding), so a cell is at least 104 px (102
+    /// for the single-engine chart), under the memory charts' fixed block.
+    fn min_chart_height(&self, e: &Entry, d: &UiData) -> f32 {
+        let Some(a) = d.snap.gpu.adapters.get(e.slot).filter(|_| e.kind == Kind::Gpu) else { return 0.0 };
+        let mem = (a.dedicated_cap() > 0) as usize + (a.shared_system > 0) as usize;
+        let mem_h = if mem == 0 { 0.0 } else { 7.0 + 83.0 * mem as f32 + 4.0 * (mem - 1) as f32 };
+        if self.gpu_single_view {
+            17.0 + 5.0 + 76.0 + 4.0 + mem_h
+        } else {
+            let rows = if a.engines.len() < 4 { 1.0 } else { 2.0 };
+            2.0 + rows * (17.0 + 5.0 + 76.0 + 6.0) + mem_h
+        }
+    }
+
+    /// The engine selector's expander: `SetElementWithContent_SortArrowDown` (a DTB fill of
+    /// part 4, state 2 of DarkMode_ItemsView::Header, ItemsView::Header or, in high contrast,
+    /// Header) in a 13 x 17 element over the page background. Returns the bitmap and its size
+    /// in DIPs.
+    fn expander(&mut self, gfx: &Gfx, pal: &Palette, scale: f32) -> Option<(ID2D1Bitmap1, f32, f32)> {
+        let (w, h) = ((13.0 * scale).round() as i32, (17.0 * scale).round() as i32);
+        let bg = pal.background.d2d();
+        let key = (pal.mode as u8, scale.to_bits(), bg.r.to_bits() ^ bg.g.to_bits().rotate_left(8) ^ bg.b.to_bits().rotate_left(16));
+        if !self.expanders.contains_key(&key) {
+            let class = match pal.mode {
+                Mode::HighContrast => w!("Header"),
+                Mode::Dark => w!("DarkMode_ItemsView::Header"),
+                Mode::Light => w!("ItemsView::Header"),
+            };
+            let b = theme_part_bitmap(gfx, class, 4, 2, w, h, pal.background)?;
+            self.expanders.insert(key, b);
+        }
+        self.expanders.get(&key).map(|b| (b.clone(), w as f32 / scale, h as f32 / scale))
     }
 }
 
@@ -1540,21 +1896,120 @@ fn build_entries(d: &UiData, disks: &[DiskStatic], net_scales: &HashMap<u64, Aut
             max: 100.0,
         });
     }
+    // AtmGpuView::AddSidebarEntry and UpdateUtilization: "GPU 0" (or "GPU 0 (Link 1)"), the
+    // adapter name, the utilization ("%.0f%%") and the temperature ("(56 Â°C)", "N/A" when
+    // unknown, the element hidden then without feature 60017738), in display order.
     for (i, g) in s.gpu.adapters.iter().enumerate() {
+        let h = d.history.gpu.iter().find(|x| x.key == g.key());
+        let util = h.and_then(|x| x.utilization.0.back().copied()).unwrap_or(0.0);
+        let name = match g.link {
+            Some(l) => mui(41008).replacen("%d", &g.display_id.to_string(), 1).replacen("%d", &l.to_string(), 1),
+            None => mui(41007).replace("%d", &g.display_id.to_string()),
+        };
+        let mut third = vec![(format!("{util:.0}%"), 0.0)];
+        if g.temperature != 0 {
+            third.push((mui(41042).replace("%d", &g.temperature.to_string()), 5.0));
+        } else if gpu_temperature_na() {
+            third.push((mui(34664).to_string(), 5.0));
+        }
         items.push(Entry {
             kind: Kind::Gpu,
             slot: i,
-            key: i as u64,
-            name: format!("{} {}", mui(33860), g.index),
-            lines: vec![vec![(g.max_engine.clone(), 0.0)], vec![(pct(g.utilization), 0.0)]],
-            series: d.history.gpus.get(i).map(Series::points).unwrap_or([0.0; POINTS]),
+            key: g.key(),
+            name,
+            lines: vec![vec![(g.name.clone(), 0.0)], third],
+            series: h.map(|x| x.utilization.points()).unwrap_or([0.0; POINTS]),
             second: None,
             reference: None,
-            adapter_line: false,
+            adapter_line: true,
             max: 100.0,
         });
     }
     items
+}
+
+/// Feature 60017738 (on unless configured off): an unknown GPU temperature shows as "N/A";
+/// without it the temperature elements are hidden.
+fn gpu_temperature_na() -> bool {
+    tm_sys::feature::configured_state(60017738) != tm_sys::feature::ConfiguredState::Disabled
+}
+
+/// `AtmGpuView::SetStaticMemoryString`: bytes as MB below 1024 MB (one decimal between 0.1 and
+/// 100), then GB, TB, PB with one decimal below 100 ("16.0 GB", "334 MB").
+fn gpu_size_text(nf: &NumberFormat, bytes: u64) -> String {
+    let (v, digits, id) = gpu_unit(bytes as f64 / 1048576.0, [34391, 34392, 34393, 34394]);
+    mui(id).replace("%s", &tm_print(nf, v, digits))
+}
+
+/// The unit `SetStaticMemoryString` and `SetMemoryUsageString` pick for a value in MB (rounded to
+/// whole MB): the value in it, its decimals and the string of `ids` for it (MB, GB, TB, PB).
+fn gpu_unit(mb: f64, ids: [u32; 4]) -> (f64, u32, u32) {
+    let r = (mb + if mb <= 0.0 { -0.5 } else { 0.5 }) as i64 as u64;
+    if r < 0x400 {
+        (mb, (mb < 100.0 && mb > 0.1) as u32, ids[0])
+    } else if r < 0x10_0000 {
+        let v = mb / 1024.0;
+        (v, (v < 100.0) as u32, ids[1])
+    } else if r < 0x4000_0000 {
+        let v = mb / 1048576.0;
+        (v, (v < 100.0) as u32, ids[2])
+    } else {
+        let v = mb / 1073741824.0;
+        (v, (v < 100.0) as u32, ids[3])
+    }
+}
+
+/// `AtmGpuView::SetMemoryUsageString`: "used/cap" in the cap's unit ("3.6/16.0 GB"), the used
+/// value with one decimal below 1.
+fn gpu_memory_pair(nf: &NumberFormat, used_mb: f64, cap_mb: f64) -> String {
+    let (cap, digits, id) = gpu_unit(cap_mb, [34376, 34378, 34390, 34394]);
+    let used = if cap_mb > 0.0 { used_mb * cap / cap_mb } else { used_mb };
+    let used_digits = if used < 1.0 { 1 } else { digits };
+    fmt(mui(id), &[&tm_print(nf, used, used_digits), &tm_print(nf, cap, digits)])
+}
+
+/// A theme part drawn with DrawThemeBackground over a background colour, as DirectUI paints a
+/// DTB fill, in a bitmap of `w` x `h` pixels.
+fn theme_part_bitmap(gfx: &Gfx, class: windows::core::PCWSTR, part: i32, state: i32, w: i32, h: i32, bg: Rgba) -> Option<ID2D1Bitmap1> {
+    use windows::Win32::Graphics::Gdi::*;
+    use windows::Win32::UI::Controls::DrawThemeBackground;
+    unsafe {
+        let theme = OpenThemeData(None, class);
+        let dc = CreateCompatibleDC(None);
+        let bi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() },
+            ..Default::default()
+        };
+        let mut bits = std::ptr::null_mut();
+        let out = match CreateDIBSection(Some(dc), &bi, DIB_RGB_COLORS, &mut bits, None, 0) {
+            Ok(dib) => {
+                let old = SelectObject(dc, dib.into());
+                let px = std::slice::from_raw_parts_mut(bits as *mut u8, (w * h * 4) as usize);
+                let c = |v: f32| (v * 255.0).round() as u8;
+                for p in px.chunks_exact_mut(4) {
+                    p.copy_from_slice(&[c(bg.2), c(bg.1), c(bg.0), 255]);
+                }
+                let r = windows::Win32::Foundation::RECT { left: 0, top: 0, right: w, bottom: h };
+                if !theme.is_invalid() {
+                    let _ = DrawThemeBackground(theme, dc, part, state, &r, None);
+                }
+                let _ = GdiFlush();
+                let mut copy = px.to_vec();
+                for p in copy.chunks_exact_mut(4) {
+                    p[3] = 255;
+                }
+                SelectObject(dc, old);
+                let _ = DeleteObject(dib.into());
+                gfx.bitmap_from_pbgra(w as u32, h as u32, &copy)
+            }
+            Err(_) => None,
+        };
+        let _ = DeleteDC(dc);
+        if !theme.is_invalid() {
+            let _ = CloseThemeData(theme);
+        }
+        out
+    }
 }
 
 /// `ATM_INSTANT_VALUE_SCALE` of the network values (0x1402dc0d0): Kbps up to 999999 bits/s,

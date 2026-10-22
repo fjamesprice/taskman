@@ -9,6 +9,7 @@ pub mod disk;
 pub mod diskinfo;
 pub mod features;
 pub mod gpu;
+pub mod gpuinfo;
 pub mod memory;
 pub mod netadapter;
 pub mod network;

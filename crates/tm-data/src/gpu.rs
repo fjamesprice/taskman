@@ -5,7 +5,9 @@
 //! process across the included adapters, counted only when >= 0.01 (1.0 for NPU); dedicated
 //! and shared memory are summed and shown in KB. NPU adapters need DXCore attributes; this
 //! module reports NPU as absent (no NPU on the reference machine), which hides the NPU
-//! columns the same way `WdcColumnList::ShouldHideColumn` does.
+//! columns the same way `WdcColumnList::ShouldHideColumn` does. The engine utilizations summed
+//! per (LUID, physical adapter, engine) are the GPU view's engine values (`gpuinfo`), and a
+//! process's busiest engine is named from DXCore's engine names ("GPU 0 - Video Decode").
 
 use serde::Serialize;
 use std::collections::HashMap;
@@ -28,19 +30,10 @@ pub struct GpuUsage {
 #[derive(Clone, Debug, Default, Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct GpuSystem {
-    pub adapters: Vec<GpuAdapterUsage>,
+    /// The adapters of Performance > GPU (`gpuinfo`), in display order.
+    pub adapters: Vec<crate::gpuinfo::GpuAdapter>,
     pub has_npu: bool,
     pub available: bool,
-}
-
-#[derive(Clone, Debug, Default, Serialize, serde::Deserialize)]
-#[serde(default)]
-pub struct GpuAdapterUsage {
-    pub index: u32,
-    pub luid: String,
-    /// Busiest engine type and its summed utilization over all processes.
-    pub max_engine: String,
-    pub utilization: f64,
 }
 
 pub struct GpuCollector {
@@ -49,7 +42,6 @@ pub struct GpuCollector {
     dedicated: PDH_HCOUNTER,
     shared: PDH_HCOUNTER,
     buf: Vec<u8>,
-    adapter_index: HashMap<String, u32>,
     samples: u64,
 }
 
@@ -73,18 +65,26 @@ fn w(s: &str) -> Vec<u16> {
 /// Parsed `pid_<n>_luid_0x<hi>_0x<lo>_phys_<n>_eng_<n>_engtype_<name>`.
 struct EngineInstance<'a> {
     pid: u32,
-    luid: &'a str,
-    eng: &'a str,
+    luid: u64,
+    phys: u32,
+    eng: u32,
     engtype: &'a str,
+}
+
+/// `0x<hi>_0x<lo>` as a LUID value (high part in the upper half).
+fn parse_luid(s: &str) -> Option<u64> {
+    let (hi, lo) = s.split_once('_')?;
+    let hex = |v: &str| u32::from_str_radix(v.trim_start_matches("0x").trim_start_matches("0X"), 16).ok();
+    Some(((hex(hi)? as u64) << 32) | hex(lo)? as u64)
 }
 
 fn parse_instance(s: &str) -> Option<EngineInstance<'_>> {
     let rest = s.strip_prefix("pid_")?;
     let (pid, rest) = rest.split_once("_luid_")?;
     let (luid, rest) = rest.split_once("_phys_")?;
-    let rest = rest.split_once("_eng_").map(|(_, r)| r).unwrap_or(rest);
+    let (phys, rest) = rest.split_once("_eng_")?;
     let (eng, engtype) = rest.split_once("_engtype_").unwrap_or((rest, ""));
-    Some(EngineInstance { pid: pid.parse().ok()?, luid, eng, engtype })
+    Some(EngineInstance { pid: pid.parse().ok()?, luid: parse_luid(luid)?, phys: phys.parse().ok()?, eng: eng.parse().ok()?, engtype })
 }
 
 /// `pid_<n>_luid_0x<hi>_0x<lo>_phys_<n>` (GPU Process Memory instances).
@@ -115,7 +115,7 @@ impl GpuCollector {
             let dedicated = add("\\GPU Process Memory(*)\\Dedicated Usage")?;
             let shared = add("\\GPU Process Memory(*)\\Shared Usage")?;
             let _ = PdhCollectQueryData(q);
-            Some(GpuCollector { query: q, engine, dedicated, shared, buf: Vec::new(), adapter_index: adapter_luids(), samples: 0 })
+            Some(GpuCollector { query: q, engine, dedicated, shared, buf: Vec::new(), samples: 0 })
         }
     }
 
@@ -147,25 +147,30 @@ impl GpuCollector {
         out
     }
 
-    /// Collects once and returns per-PID usage plus adapter totals.
-    pub fn sample(&mut self) -> (HashMap<u32, GpuUsage>, GpuSystem) {
+    /// Collects once and returns per-PID usage and the engine utilization summed over the
+    /// processes per (LUID, physical adapter, engine). `label` names a process's busiest engine
+    /// ("GPU 0 - 3D") from its LUID, physical adapter and engine index.
+    pub fn sample(&mut self, label: &dyn Fn(u64, u32, u32) -> Option<String>) -> (HashMap<u32, GpuUsage>, crate::gpuinfo::EngineSums) {
         unsafe {
             let _ = PdhCollectQueryData(self.query);
         }
         self.samples += 1;
         let mut per_pid: HashMap<u32, GpuUsage> = HashMap::new();
-        // (luid, eng) -> (engtype, summed %)
-        let mut engines: HashMap<(String, String), (String, f64)> = HashMap::new();
+        let mut busiest: HashMap<u32, (u64, u32, u32, String)> = HashMap::new();
+        let mut sums = crate::gpuinfo::EngineSums::new();
         let eng = self.read_array(self.engine, PDH_FMT_DOUBLE.0 | PDH_FMT_NOCAP100);
         for (name, v, _) in &eng {
             let Some(ei) = parse_instance(name) else { continue };
-            let idx = self.adapter_index.get(&ei.luid.to_ascii_lowercase()).copied().unwrap_or(0);
-            let e = engines.entry((ei.luid.to_string(), ei.eng.to_string())).or_insert((ei.engtype.to_string(), 0.0));
-            e.1 += v;
+            *sums.entry((ei.luid, ei.phys, ei.eng)).or_insert(0.0) += v;
             let u = per_pid.entry(ei.pid).or_default();
             if *v > u.pct && *v >= 0.01 {
                 u.pct = *v;
-                u.engine = format!("GPU {idx} - {}", ei.engtype);
+                busiest.insert(ei.pid, (ei.luid, ei.phys, ei.eng, ei.engtype.to_string()));
+            }
+        }
+        for (pid, (luid, phys, eng, engtype)) in busiest {
+            if let Some(u) = per_pid.get_mut(&pid) {
+                u.engine = label(luid, phys, eng).unwrap_or_else(|| format!("GPU 0 - {engtype}"));
             }
         }
         for (name, _, v) in self.read_array(self.dedicated, PDH_FMT_LARGE.0) {
@@ -178,53 +183,18 @@ impl GpuCollector {
                 per_pid.entry(pid).or_default().shared += v.max(0) as u64;
             }
         }
-        let mut adapters: HashMap<String, GpuAdapterUsage> = HashMap::new();
-        for ((luid, _), (engtype, v)) in engines {
-            let idx = self.adapter_index.get(&luid.to_ascii_lowercase()).copied().unwrap_or(0);
-            let a = adapters.entry(luid.clone()).or_insert_with(|| GpuAdapterUsage { index: idx, luid: luid.clone(), ..Default::default() });
-            if v > a.utilization {
-                a.utilization = v.min(100.0);
-                a.max_engine = engtype;
-            }
-        }
-        let mut list: Vec<_> = adapters.into_values().collect();
-        list.sort_by_key(|a| a.index);
-        (per_pid, GpuSystem { adapters: list, has_npu: false, available: true })
+        (per_pid, sums)
     }
-}
-
-/// DXGI adapter order -> "GPU n". Keys are PDH-style `0x%08x_0x%08x` (high, low).
-fn adapter_luids() -> HashMap<String, u32> {
-    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE};
-    let mut m = HashMap::new();
-    unsafe {
-        let Ok(f) = CreateDXGIFactory1::<IDXGIFactory1>() else { return m };
-        let mut i = 0u32;
-        let mut n = 0u32;
-        while let Ok(a) = f.EnumAdapters1(i) {
-            i += 1;
-            let Ok(d) = a.GetDesc1() else { continue };
-            if d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
-                continue;
-            }
-            let key = format!("0x{:08x}_0x{:08x}", d.AdapterLuid.HighPart as u32, d.AdapterLuid.LowPart);
-            m.entry(key).or_insert_with(|| {
-                n += 1;
-                n - 1
-            });
-        }
-    }
-    m
 }
 
 #[cfg(test)]
 mod tests {
     #[test]
     fn parse() {
-        let e = super::parse_instance("pid_1234_luid_0x00000000_0x0000F0A3_phys_0_eng_3_engtype_VideoDecode").unwrap();
+        let e = super::parse_instance("pid_1234_luid_0x00000001_0x0000F0A3_phys_0_eng_3_engtype_VideoDecode").unwrap();
         assert_eq!(e.pid, 1234);
-        assert_eq!(e.luid, "0x00000000_0x0000F0A3");
-        assert_eq!(e.eng, "3");
+        assert_eq!(e.luid, 0x1_0000_F0A3);
+        assert_eq!((e.phys, e.eng), (0, 3));
         assert_eq!(e.engtype, "VideoDecode");
         assert_eq!(super::parse_mem_instance("pid_8_luid_0x00000000_0x0000F0A3_phys_0"), Some((8, "0x00000000_0x0000F0A3")));
     }

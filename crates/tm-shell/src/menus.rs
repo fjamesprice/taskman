@@ -376,6 +376,24 @@ pub fn track(hwnd: HWND, m: HMENU) -> u32 {
     }
 }
 
+/// A popup menu at a point (screen pixels) with TrackPopupMenuEx(TPM_RETURNCMD |
+/// TPM_VERPOSANIMATION), as `WdcMonitor::DashboardEngineMenu` shows the engine list.
+pub fn track_at(hwnd: HWND, m: HMENU, x: i32, y: i32) -> u32 {
+    unsafe {
+        let _ = SetForegroundWindow(hwnd);
+        let immersive = IMMERSIVE.with(|c| c.get());
+        if immersive {
+            crate::immersive_menu::apply(m);
+        }
+        let r = TrackPopupMenuEx(m, (TPM_RETURNCMD | TPM_VERPOSANIMATION).0, x, y, hwnd, None);
+        let _ = DestroyMenu(m);
+        if immersive {
+            crate::immersive_menu::release();
+        }
+        r.0 as u32
+    }
+}
+
 /// `AtmColumnHeader::SelectColumns`: one item per column in default order (skipping those
 /// flagged not-in-menu), checked when shown, grayed when unavailable, command id = catalog
 /// index + 1; then a separator and the Resource values submenu (menu 30216). Returns the

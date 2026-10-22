@@ -241,18 +241,23 @@ fn main() {
             let t0 = Instant::now();
             let mut n = 0u64;
             let (mut cpu, mut wall) = (0i64, 0u64);
+            let mut phases: std::collections::BTreeMap<String, u64> = Default::default();
             while t0.elapsed() < Duration::from_secs(a.seconds) {
                 if let Ok(s) = rx.recv_timeout(Duration::from_millis(500)) {
                     n += 1;
                     if n > 1 {
                         cpu += s.collect_cpu_100ns;
                         wall += s.collect_wall_us;
+                        for (name, v) in &s.phases_us {
+                            *phases.entry(name.to_string()).or_insert(0u64) += *v as u64;
+                        }
                     }
                 }
             }
             drop(sampler);
             let k = (n.saturating_sub(1)).max(1) as f64;
-            print(&json!({ "samples": n, "avg_collect_cpu_ms": cpu as f64 / 1e4 / k, "avg_collect_wall_ms": wall as f64 / 1e3 / k }), true);
+            let ph: serde_json::Map<String, Value> = phases.iter().map(|(name, v)| (name.clone(), json!(*v as f64 / 1e3 / k))).collect();
+            print(&json!({ "samples": n, "avg_collect_cpu_ms": cpu as f64 / 1e4 / k, "avg_collect_wall_ms": wall as f64 / 1e3 / k, "avg_phase_ms": ph }), true);
         }
         other => {
             eprintln!("tmcli: unknown command {other}");

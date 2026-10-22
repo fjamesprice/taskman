@@ -6,6 +6,7 @@
 //! needed; `srumapi.dll` is loaded at runtime the way Task Manager does it.
 
 pub mod disk;
+pub mod dxcore;
 pub mod feature;
 pub mod kuser;
 pub mod net;

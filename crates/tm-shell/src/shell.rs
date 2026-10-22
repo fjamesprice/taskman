@@ -1036,6 +1036,13 @@ impl Shell {
                     }
                     Ok(())
                 }))?;
+                let h6 = host_el.clone();
+                host_el.PointerReleased(&PointerEventHandler::new(move |_: Ref<IInspectable>, a: Ref<PointerRoutedEventArgs>| {
+                    if let Some(p) = a.as_ref().and_then(|a| a.GetCurrentPoint(&h6).ok()).and_then(|p| p.Position().ok()) {
+                        post(Ev::Pointer(PageId::Performance, PtrKind::Released, p.X, p.Y));
+                    }
+                    Ok(())
+                }))?;
                 let h3 = host_el.clone();
                 host_el.PointerMoved(&PointerEventHandler::new(move |_: Ref<IInspectable>, a: Ref<PointerRoutedEventArgs>| {
                     if let Some(p) = a.as_ref().and_then(|a| a.GetCurrentPoint(&h3).ok()).and_then(|p| p.Position().ok()) {
@@ -1105,6 +1112,12 @@ impl Shell {
             }
         }
         self.current = Some(p);
+        // Only the Performance page shows GPU temperatures (see gpuinfo::set_temperatures_wanted).
+        tm_data::gpuinfo::set_temperatures_wanted(p == PageId::Performance);
+        // AtmDashboard::OnNavigateTo -> OnWindowResize, before the page's next data.
+        if let Some(Page { content: Content::Perf(pp), .. }) = self.pages.get_mut(&p) {
+            pp.window_resized();
+        }
         if let Some(pg) = self.pages.get(&p) {
             let bar = find::<FrameworkElement>(&pg.root, "CommandBar").ok().and_then(|b| b.cast().ok());
             let list = matches!(pg.content, Content::Grid(_) | Content::Details(_));
@@ -1804,6 +1817,7 @@ impl Shell {
                     if let Some(Page { content: Content::Perf(pp), .. }) = self.pages.get_mut(&p) {
                         match kind {
                             PtrKind::Pressed => pp.pointer_pressed(x, y),
+                            PtrKind::Released => pp.pointer_released(hwnd, x, y),
                             PtrKind::Moved => pp.pointer_moved(x, y),
                             PtrKind::Exited => pp.pointer_exited(),
                             PtrKind::RightTap => change = pp.context_menu(hwnd, x, y),
@@ -2544,6 +2558,13 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 with_shell(|sh| {
                     let _ = SetWindowPos(sh.island, None, 0, 0, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
                     sh.glass.layout(sh.hwnd);
+                    // TmWindowProc: a resize while the Performance page shows reaches
+                    // AtmDashboard::OnWindowResize.
+                    if sh.current == Some(PageId::Performance) {
+                        if let Some(Page { content: Content::Perf(pp), .. }) = sh.pages.get_mut(&PageId::Performance) {
+                            pp.window_resized();
+                        }
+                    }
                 });
                 LRESULT(0)
             }

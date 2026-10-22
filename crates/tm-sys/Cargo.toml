@@ -10,7 +10,9 @@ workspace = true
 features = [
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Devices_Properties",
+    "Wdk_Graphics_Direct3D",
     "Win32_Foundation",
+    "Win32_Graphics_DXCore",
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_IO",

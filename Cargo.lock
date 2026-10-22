@@ -151,6 +151,7 @@ dependencies = [
 name = "tm-app"
 version = "0.1.0"
 dependencies = [
+ "tm-data",
  "tm-res",
  "tm-settings",
  "tm-shell",
