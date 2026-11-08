@@ -223,7 +223,7 @@ impl Collector {
         let gpu = if opts.gpu && !opts.defer_gpu { GpuCollector::new() } else { None };
         // The adapters themselves (DXCore, ~10 ms) are there from the first sample, as the
         // original's sidebar has its GPU entries from the start.
-        let gpu_monitor = if opts.gpu { GpuMonitor::new() } else { None };
+        let gpu_monitor = if opts.gpu { GpuMonitor::new(features.npu.enabled) } else { None };
         Collector {
             features,
             opts,
@@ -457,6 +457,7 @@ impl Collector {
                 net_bps: st.net_bps,
                 net_bps_original: st.net_bps_original,
                 gpu: None,
+                npu: None,
                 info: st.info.clone(),
                 dynamic: st.dynamic,
                 user: String::new(),
@@ -567,21 +568,23 @@ impl Collector {
             self.gpu_pending = false;
             self.gpu = GpuCollector::new();
         }
-        let gpu = if let Some(g) = self.gpu.as_mut() {
+        let mut gpu = if let Some(g) = self.gpu.as_mut() {
             let mon = self.gpu_monitor.as_ref();
-            let (per_pid, sums) = g.sample(&|luid, phys, eng| mon.and_then(|m| m.engine_label(luid, phys, eng)));
+            let u = g.sample(&|luid| mon.and_then(|m| m.hw_type(luid)), &|luid, phys, eng| mon.and_then(|m| m.engine_label(luid, phys, eng)), self.features.npu.enabled);
             for p in out.iter_mut() {
-                if let Some(u) = per_pid.get(&p.pid) {
-                    p.gpu = Some(u.clone());
-                }
+                p.gpu = u.gpu.get(&p.pid).cloned();
+                p.npu = u.npu.get(&p.pid).cloned();
             }
             phase("gpu-pdh");
-            let adapters = self.gpu_monitor.as_mut().map(|m| m.sample(&sums)).unwrap_or_default();
-            GpuSystem { adapters, has_npu: false, available: true }
+            let adapters = self.gpu_monitor.as_mut().map(|m| m.sample(&u.sums)).unwrap_or_default();
+            GpuSystem { adapters, available: true, ..Default::default() }
         } else {
             let adapters = self.gpu_monitor.as_mut().map(|m| m.sample(&Default::default())).unwrap_or_default();
             GpuSystem { adapters, ..Default::default() }
         };
+        // WdcGpuMonitor::UpdateGpuHeaders: with feature 56966776, whether a visible NPU or
+        // compute accelerator is there (the list holds only visible adapters).
+        gpu.has_npu = self.features.npu.enabled && gpu.adapters.iter().any(|a| a.hw_type == 1);
 
         phase("gpu");
         // User names
@@ -638,9 +641,10 @@ impl Collector {
             memory: (memory.memory_load as f64).min(100.0),
             disk: disk::overall_active_time(&disks),
             network: if net_link > 0 { (self.sys_net_bps_original * 100.0 / net_link as f64).min(100.0) } else { 0.0 },
-            // WdcGpuMonitor::Query: the busiest adapter; NPUs count apart with feature 56966776.
-            gpu: gpu.adapters.iter().filter(|a| !(self.features.npu.enabled && a.hw_type == 1)).map(|a| a.utilization).fold(0.0, f64::max),
-            npu: 0.0,
+            // WdcGpuMonitor::Query: the busiest adapter, clamped to 0-100; with feature 56966776
+            // NPUs and compute accelerators count apart, as the NPU total.
+            gpu: gpu.adapters.iter().filter(|a| !(self.features.npu.enabled && a.hw_type == 1)).map(|a| a.utilization).fold(0.0, f64::max).clamp(0.0, 100.0),
+            npu: if self.features.npu.enabled { gpu.adapters.iter().filter(|a| a.hw_type == 1).map(|a| a.utilization).fold(0.0, f64::max).clamp(0.0, 100.0) } else { 0.0 },
         };
 
         Snapshot {

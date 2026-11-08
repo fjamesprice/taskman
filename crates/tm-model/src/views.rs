@@ -119,10 +119,11 @@ struct Sums {
     net: f64,
     net_orig: f64,
     gpu: f64,
+    npu: f64,
 }
 
 fn sums(procs: &[&Process]) -> Sums {
-    let mut s = Sums { cpu: 0.0, cpu_orig: 0.0, mem: 0.0, disk: 0.0, disk_orig: 0.0, net: 0.0, net_orig: 0.0, gpu: 0.0 };
+    let mut s = Sums { cpu: 0.0, cpu_orig: 0.0, mem: 0.0, disk: 0.0, disk_orig: 0.0, net: 0.0, net_orig: 0.0, gpu: 0.0, npu: 0.0 };
     for p in procs {
         let suspended_immersive = p.suspended && p.info.ui_context.is_some_and(|c| c != 0);
         s.cpu += p.cpu;
@@ -135,6 +136,7 @@ fn sums(procs: &[&Process]) -> Sums {
         s.net += p.net_bps / 1048576.0 * 8.0;
         s.net_orig += p.net_bps_original / 1048576.0 * 8.0;
         s.gpu = s.gpu.max(p.gpu.as_ref().map(|g| g.pct).unwrap_or(0.0));
+        s.npu = s.npu.max(p.npu.as_ref().map(|g| g.pct).unwrap_or(0.0));
     }
     s
 }
@@ -154,11 +156,14 @@ fn resource_cells(row: &mut Row, nf: &NumberFormat, s: &Sums, logical: u32) {
     row.cells.insert("Network", with_original(Cell::num(format!("{} Mbps", nf.one_decimal(s.net)), s.net), format!("{} Mbps", nf.one_decimal(s.net_orig)), s.net_orig));
     row.cells.insert("GPU", Cell::num(format!("{}%", nf.one_decimal(s.gpu)), s.gpu));
     let n = if logical == 0 { 1.0 } else { logical as f64 };
-    let usage = (n * s.cpu + s.disk * 0.1 + s.gpu * 0.1).clamp(0.0, 100.0);
-    let trend = (1.0 + s.gpu * 0.1 + s.cpu + s.disk * 0.1).clamp(0.0, 100.0);
+    // `WdcCalculatePowerUsage`'s accelerator input: the busiest GPU engine plus the busiest NPU
+    // engine (the NPU part is 0 without feature 56966776).
+    let gpu_npu = s.gpu + s.npu;
+    let usage = (n * s.cpu + s.disk * 0.1 + gpu_npu * 0.1).clamp(0.0, 100.0);
+    let trend = (1.0 + gpu_npu * 0.1 + s.cpu + s.disk * 0.1).clamp(0.0, 100.0);
     row.cells.insert("Power usage", Cell::num(power_level(usage).into(), usage));
     row.cells.insert("Power usage trend", Cell::num(power_level(trend).into(), trend));
-    row.cells.insert("NPU", Cell::num("0%".into(), 0.0));
+    row.cells.insert("NPU", Cell::num(format!("{}%", nf.one_decimal(s.npu)), s.npu));
 }
 
 struct Ctx<'a> {
@@ -195,7 +200,7 @@ fn process_row(c: &Ctx, p: &Process, group: ItemGroup, depth: u8, name: String) 
     row.cells.insert("Process name", Cell::text(pname));
     row.cells.insert("Command line", Cell::text(crate::names::visible_command_line(p)));
     row.cells.insert("GPU engine", Cell::text(p.gpu.as_ref().map(|g| g.engine.clone()).unwrap_or_default()));
-    row.cells.insert("NPU engine", Cell::text(""));
+    row.cells.insert("NPU engine", Cell::text(p.npu.as_ref().map(|g| g.engine.clone()).unwrap_or_default()));
     row.cells.insert("Isolation", Cell::text(""));
     resource_cells(&mut row, c.nf, &sums(&[p]), c.snap.logical_processors);
     row
@@ -215,6 +220,7 @@ pub fn processes_view(snap: &Snapshot, tree: &Tree, nf: &NumberFormat) -> Proces
     v.headers.insert("Disk", Cell::num(nf.header_percent(t.disk), t.disk));
     v.headers.insert("Network", Cell::num(nf.header_percent(t.network), t.network));
     v.headers.insert("GPU", Cell::num(nf.header_percent(t.gpu), t.gpu));
+    v.headers.insert("NPU", Cell::num(nf.header_percent(t.npu), t.npu));
     let mut services: HashMap<u32, Vec<&tm_data::services::Service>> = HashMap::new();
     for s in &snap.services {
         if s.pid != 0 {
@@ -496,10 +502,11 @@ pub fn details_rows(snap: &Snapshot, nf: &NumberFormat) -> Vec<Row> {
             None => "",
         }));
         c.insert("Isolation", Cell::text(if i.is_app_container { "AppContainer" } else { "" }));
-        c.insert("NPU", Cell::num(cpu2(0.0), 0.0));
-        c.insert("NPU engine", Cell::text(""));
-        c.insert("Dedicated NPU memory", kib(0));
-        c.insert("Shared NPU memory", kib(0));
+        let n = p.npu.clone().unwrap_or_default();
+        c.insert("NPU", Cell::num(cpu2(n.pct), n.pct));
+        c.insert("NPU engine", Cell::text(n.engine));
+        c.insert("Dedicated NPU memory", kib(n.dedicated));
+        c.insert("Shared NPU memory", kib(n.shared));
         let _ = PathTables::new;
         rows.push(r);
     }

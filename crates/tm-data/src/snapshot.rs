@@ -94,6 +94,8 @@ pub struct Process {
     pub net_bps_original: f64,
 
     pub gpu: Option<crate::gpu::GpuUsage>,
+    /// NPU columns (feature 56966776; `GetInfoForPid` with mask 2).
+    pub npu: Option<crate::gpu::GpuUsage>,
 
     pub info: Arc<StaticInfo>,
     pub dynamic: DynamicInfo,

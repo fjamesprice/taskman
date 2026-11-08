@@ -5,7 +5,7 @@
 //! GDI/GDI+ (`chartv.rs`), and copied in as bitmaps. Findings: `taskmgr-exe.md` section 15.
 
 use crate::chartv::{self, Canvas, Chart, ChartColors, Grid, Reference, Secondary, POINTS};
-use crate::data::{Series, UiData};
+use crate::data::{GpuHistory, Series, UiData};
 use crate::scale::{self, AutoScale};
 use crate::gfx::{rect, utf16, Gfx, Surface};
 use crate::theme::{Mode, Palette, Rgba};
@@ -774,6 +774,15 @@ impl PerfPage {
         let kind = self.entries.get(self.selected).map(|e| e.kind).unwrap_or(Kind::Cpu);
         let d = self.data.clone();
         let has = |k: Kind| self.entries.iter().any(|e| e.kind == k);
+        // `WdcGpuMonitor::UpdateGpuHeaders` grays View > GPU without a visible GPU (with feature
+        // 56966776 NPUs and compute accelerators don't count) and View > NPU without a visible
+        // NPU; both flags start clear, and the NPU one is only set with that feature.
+        let npu_feature = d.as_ref().is_some_and(|d| d.snap.features.npu.enabled);
+        let hw_type = |e: &Entry| d.as_ref().and_then(|d| d.snap.gpu.adapters.get(e.slot)).map(|a| a.hw_type).unwrap_or(0);
+        let is_npu = |e: &Entry| e.kind == Kind::Gpu && hw_type(e) == 1;
+        let has_gpu = self.entries.iter().any(|e| e.kind == Kind::Gpu && !(npu_feature && is_npu(e)));
+        let no_npu = npu_feature && !d.as_ref().is_some_and(|d| d.snap.gpu.has_npu);
+        let npu_view = id == 48449 && self.entries.get(self.selected).is_some_and(is_npu);
         let logical = d.as_ref().map(|d| d.snap.cpu.per_cpu.len()).unwrap_or(0);
         let ci = self.chart_info;
         let in_chart = x > ci.left && x < ci.right && y > ci.top && y < ci.bottom;
@@ -784,6 +793,8 @@ impl PerfPage {
             Kind::Memory => 30447,
             Kind::Disk => 30448,
             Kind::Network => 30449,
+            // UpdateViewRadioButtonIndex: with feature 57481746 an NPU on the GPU view checks NPU.
+            Kind::Gpu if npu_view => 48448,
             Kind::Gpu => 41029,
         };
         let state = |c: u32| -> State {
@@ -803,8 +814,8 @@ impl PerfPage {
                 30550 => State::HIDE,
                 30557 => State::SHOW,
                 30449 if !has(Kind::Network) => State::DISABLED,
-                41029 if !has(Kind::Gpu) => State::DISABLED,
-                48448 => State::DISABLED,
+                41029 if !has_gpu => State::DISABLED,
+                48448 if no_npu => State::DISABLED,
                 c if view_ids.contains(&c) => radio(c == current_view),
                 30551 if kind == Kind::Network => State::SHOW,
                 30551 => State::HIDE,
@@ -838,11 +849,22 @@ impl PerfPage {
             self.dirty = true;
             return Some(PerfChange::KernelTimes(self.kernel_times));
         }
-        if let Some(k) = [(30446, Kind::Cpu), (30447, Kind::Memory), (30448, Kind::Disk), (30449, Kind::Network), (41029, Kind::Gpu)].iter().find(|(c, _)| *c == cmd).map(|(_, k)| *k) {
-            if let Some(i) = self.entries.iter().position(|e| e.kind == k) {
-                self.selected = i;
-                self.dirty = true;
-            }
+        // SwitchDashboardView(4, ..., adapter view): with feature 57481746 GPU selects the first
+        // adapter that is not an NPU, NPU the first NPU (`UpdateSidebarFocusForHardwareType`);
+        // without it GPU selects the first adapter.
+        let target = match cmd {
+            30446 => self.entries.iter().position(|e| e.kind == Kind::Cpu),
+            30447 => self.entries.iter().position(|e| e.kind == Kind::Memory),
+            30448 => self.entries.iter().position(|e| e.kind == Kind::Disk),
+            30449 => self.entries.iter().position(|e| e.kind == Kind::Network),
+            41029 if id == 48449 => self.entries.iter().position(|e| e.kind == Kind::Gpu && !is_npu(e)),
+            41029 => self.entries.iter().position(|e| e.kind == Kind::Gpu),
+            48448 => self.entries.iter().position(is_npu),
+            _ => None,
+        };
+        if let Some(i) = target {
+            self.selected = i;
+            self.dirty = true;
         }
         None
     }
@@ -1299,52 +1321,10 @@ impl PerfPage {
                 statics.push((mui(34553).to_string(), or_dash(&a.ipv6)));
                 rows(e.name.clone(), a.description.clone(), dynamic, statics, a.signal_bars)
             }
-            Kind::Gpu => {
-                // AtmGpuView::UpdateUtilization (dynamic: Utilization and GPU Memory, then the
-                // dedicated and shared memory and the temperature, each hidden without a value),
-                // Reset (the resource name) and ResetStaticContent (static rows shown when they
-                // have text; the DirectX version only for graphics adapters).
-                let Some(a) = s.gpu.adapters.get(e.slot) else { return rows(mui(41017).into(), String::new(), Vec::new(), Vec::new(), None) };
-                let h = d.history.gpu.iter().find(|x| x.key == a.key());
-                let last = |sr: Option<&Series>| sr.and_then(|x| x.0.back().copied()).unwrap_or(0.0);
-                // RetrieveDashboardMetrics: the history's percentages of the caps, in MB.
-                let ded_cap = a.dedicated_cap() as f64 / 1048576.0;
-                let shr_cap = a.shared_system as f64 / 1048576.0;
-                let ded = last(h.map(|x| &x.dedicated)) / 100.0 * ded_cap;
-                let shr = last(h.map(|x| &x.shared)) / 100.0 * shr_cap;
-                let mut first = vec![dy(mui(41004), format!("{:.0}%", last(h.map(|x| &x.utilization))))];
-                if ded_cap + shr_cap > 0.0 {
-                    first.push(dy(mui(41011), gpu_memory_pair(&self.nf, ded + shr, ded_cap + shr_cap)));
-                }
-                let mut second = Vec::new();
-                if ded_cap > 0.0 {
-                    second.push(dy(mui(41034), gpu_memory_pair(&self.nf, ded, ded_cap)));
-                }
-                if shr_cap > 0.0 {
-                    second.push(dy(mui(41035), gpu_memory_pair(&self.nf, shr, shr_cap)));
-                }
-                if a.temperature != 0 {
-                    second.push(dy(mui(45024), mui(41041).replace("%d", &a.temperature.to_string())));
-                } else if gpu_temperature_na() {
-                    second.push(dy(mui(45024), mui(34664).to_string()));
-                }
-                let mut statics = Vec::new();
-                for (label, value) in [(41001, &a.driver_version), (41002, &a.driver_date)] {
-                    if !value.is_empty() {
-                        statics.push((mui(label).to_string(), value.clone()));
-                    }
-                }
-                if a.graphics && !a.dx_version.is_empty() {
-                    statics.push((mui(41003).to_string(), a.dx_version.clone()));
-                }
-                if !a.location.is_empty() {
-                    statics.push((mui(41032).to_string(), a.location.clone()));
-                }
-                if a.hw_reserved != 0 {
-                    statics.push((mui(41033).to_string(), gpu_size_text(&self.nf, a.hw_reserved)));
-                }
-                Details { title: mui(41017).into(), name: a.name.clone(), dynamic: vec![first, second], columns: true, statics, signal: None }
-            }
+            Kind::Gpu => match s.gpu.adapters.get(e.slot) {
+                Some(a) => gpu_details(&self.nf, a, d.history.gpu.iter().find(|x| x.key == a.key())),
+                None => rows(mui(33877).into(), String::new(), Vec::new(), Vec::new(), None),
+            },
         }
     }
 
@@ -1537,7 +1517,8 @@ impl PerfPage {
         // Memory charts (measured): 5 px over the first title, each a 13 px title row, the 67 px
         // chart 3 px under it, 4 px between the two, 2 px over chartInfo's bottom; titles 4 px in,
         // charts from 4 px in to 2 px from the right, the cap right-aligned in the title row.
-        let mem: Vec<(u32, u64, &Series, &str)> = [(41034, a.dedicated_cap(), &h.dedicated, "ded"), (41035, a.shared_system, &h.shared, "shr")].into_iter().filter(|m| m.1 > 0).collect();
+        let hw = HwStrings::of(a.hw_type);
+        let mem: Vec<(u32, u64, &Series, &str)> = [(hw.dedicated, a.dedicated_cap(), &h.dedicated, "ded"), (hw.shared, a.shared_system, &h.shared, "shr")].into_iter().filter(|m| m.1 > 0).collect();
         let mem_h = if mem.is_empty() { 0.0 } else { 7.0 + 83.0 * mem.len() as f32 + 4.0 * (mem.len() - 1) as f32 };
         let grid_top = CHART_Y + 2.0;
         let grid_bottom = bottom - mem_h;
@@ -1896,15 +1877,22 @@ fn build_entries(d: &UiData, disks: &[DiskStatic], net_scales: &HashMap<u64, Aut
             max: 100.0,
         });
     }
-    // AtmGpuView::AddSidebarEntry and UpdateUtilization: "GPU 0" (or "GPU 0 (Link 1)"), the
-    // adapter name, the utilization ("%.0f%%") and the temperature ("(56 Â°C)", "N/A" when
-    // unknown, the element hidden then without feature 60017738), in display order.
-    for (i, g) in s.gpu.adapters.iter().enumerate() {
-        let h = d.history.gpu.iter().find(|x| x.key == g.key());
+    items.extend(gpu_entries(&s.gpu.adapters, &d.history.gpu));
+    items
+}
+
+/// AtmGpuView::AddSidebarEntry and UpdateUtilization: "GPU 0", "NPU 0" or "Media 0" by
+/// hardware type (or "GPU 0 (Link 1)" for any type), the adapter name, the utilization
+/// ("%.0f%%") and the temperature ("(56 °C)", "N/A" when unknown, the element hidden then
+/// without feature 60017738), in display order (`GetAdapterList`: an NPU 0 above GPU 0).
+fn gpu_entries(adapters: &[tm_data::gpuinfo::GpuAdapter], history: &[GpuHistory]) -> Vec<Entry> {
+    let mut items = Vec::new();
+    for (i, g) in adapters.iter().enumerate() {
+        let h = history.iter().find(|x| x.key == g.key());
         let util = h.and_then(|x| x.utilization.0.back().copied()).unwrap_or(0.0);
         let name = match g.link {
             Some(l) => mui(41008).replacen("%d", &g.display_id.to_string(), 1).replacen("%d", &l.to_string(), 1),
-            None => mui(41007).replace("%d", &g.display_id.to_string()),
+            None => mui(HwStrings::of(g.hw_type).name).replace("%d", &g.display_id.to_string()),
         };
         let mut third = vec![(format!("{util:.0}%"), 0.0)];
         if g.temperature != 0 {
@@ -1928,10 +1916,83 @@ fn build_entries(d: &UiData, disks: &[DiskStatic], net_scales: &HashMap<u64, Aut
     items
 }
 
+/// AtmGpuView::UpdateUtilization (dynamic: Utilization and the total memory, then the
+/// dedicated and shared memory and the temperature, each hidden without a value), Reset (the
+/// resource name) and ResetStaticContent (the title and memory labels by hardware type, static
+/// rows shown when they have text; the DirectX version only for graphics adapters).
+fn gpu_details(nf: &NumberFormat, a: &tm_data::gpuinfo::GpuAdapter, h: Option<&GpuHistory>) -> Details {
+    let hw = HwStrings::of(a.hw_type);
+    let last = |sr: Option<&Series>| sr.and_then(|x| x.0.back().copied()).unwrap_or(0.0);
+    // RetrieveDashboardMetrics: the history's percentages of the caps, in MB.
+    let ded_cap = a.dedicated_cap() as f64 / 1048576.0;
+    let shr_cap = a.shared_system as f64 / 1048576.0;
+    let ded = last(h.map(|x| &x.dedicated)) / 100.0 * ded_cap;
+    let shr = last(h.map(|x| &x.shared)) / 100.0 * shr_cap;
+    let mut first = vec![dy(mui(41004), format!("{:.0}%", last(h.map(|x| &x.utilization))))];
+    if ded_cap + shr_cap > 0.0 {
+        first.push(dy(mui(hw.total), gpu_memory_pair(nf, ded + shr, ded_cap + shr_cap)));
+    }
+    let mut second = Vec::new();
+    if ded_cap > 0.0 {
+        second.push(dy(mui(hw.dedicated), gpu_memory_pair(nf, ded, ded_cap)));
+    }
+    if shr_cap > 0.0 {
+        second.push(dy(mui(hw.shared), gpu_memory_pair(nf, shr, shr_cap)));
+    }
+    if a.temperature != 0 {
+        second.push(dy(mui(45024), mui(41041).replace("%d", &a.temperature.to_string())));
+    } else if gpu_temperature_na() {
+        second.push(dy(mui(45024), mui(34664).to_string()));
+    }
+    let mut statics = Vec::new();
+    for (label, value) in [(41001, &a.driver_version), (41002, &a.driver_date)] {
+        if !value.is_empty() {
+            statics.push((mui(label).to_string(), value.clone()));
+        }
+    }
+    if a.graphics && !a.dx_version.is_empty() {
+        statics.push((mui(41003).to_string(), a.dx_version.clone()));
+    }
+    if !a.location.is_empty() {
+        statics.push((mui(41032).to_string(), a.location.clone()));
+    }
+    if a.hw_reserved != 0 {
+        statics.push((mui(41033).to_string(), gpu_size_text(nf, a.hw_reserved)));
+    }
+    Details { title: mui(hw.title).into(), name: a.name.clone(), dynamic: vec![first, second], columns: true, statics, signal: None }
+}
+
 /// Feature 60017738 (on unless configured off): an unknown GPU temperature shows as "N/A";
 /// without it the temperature elements are hidden.
 fn gpu_temperature_na() -> bool {
     tm_sys::feature::configured_state(60017738) != tm_sys::feature::ConfiguredState::Disabled
+}
+
+/// The GPU view's strings by hardware type (0 GPU, 1 NPU or compute accelerator, 2 media
+/// accelerator): `AtmGpuView`'s maps initialized at start-up (`FUN_140004460` and its
+/// neighbours). The accessible descriptions (0x14053c750: 34655 "GPU activity", 45009, 45014)
+/// and the sidebar chart labels (0x14053c690: 33860, 45000, 45011) wait for UI Automation.
+struct HwStrings {
+    /// Sidebar name, 0x14053c6d0: "GPU %d", "NPU %d", "Media %d".
+    name: u32,
+    /// resourceTitle, 0x14053c710: "GPU", "NPU", "Media".
+    title: u32,
+    /// Dedicated memory chart title and dynamic label, 0x14053c790.
+    dedicated: u32,
+    /// Shared memory chart title and dynamic label, 0x14053c7d0.
+    shared: u32,
+    /// totalMemory, 0x14053c810: "GPU Memory", "Total memory".
+    total: u32,
+}
+
+impl HwStrings {
+    fn of(hw_type: u32) -> Self {
+        match hw_type {
+            1 => HwStrings { name: 45002, title: 45001, dedicated: 45005, shared: 45006, total: 45010 },
+            2 => HwStrings { name: 45013, title: 45012, dedicated: 45005, shared: 45006, total: 45010 },
+            _ => HwStrings { name: 41007, title: 33877, dedicated: 41034, shared: 41035, total: 41011 },
+        }
+    }
 }
 
 /// `AtmGpuView::SetStaticMemoryString`: bytes as MB below 1024 MB (one decimal between 0.1 and
@@ -2123,6 +2184,35 @@ mod tests {
         assert_eq!(dimension(16), (4, 4));
         assert_eq!(dimension(12), (3, 4));
         assert_eq!(dimension(32), (4, 8));
+    }
+
+    /// A simulated NPU beside the GPU, in `GetAdapterList` order (NPU 0 above GPU 0): the
+    /// entries are named by hardware type, the view's title and memory labels come from the
+    /// NPU's string maps, and the GPU's stay as they were.
+    #[test]
+    fn npu_names_and_labels() {
+        use tm_data::gpuinfo::GpuAdapter;
+        let gib = 1u64 << 30;
+        let npu = GpuAdapter { luid: 0xB000, hw_type: 1, compute_only: true, name: "NPU device".into(), dedicated_system: 0, shared_system: 8 * gib, ..Default::default() };
+        let gpu = GpuAdapter { luid: 0xA000, name: "GPU device".into(), dedicated_adapter: 16 * gib, shared_system: 32 * gib, temperature: 50, ..Default::default() };
+        let media = GpuAdapter { luid: 0xC000, hw_type: 2, display_id: 0, ..Default::default() };
+        let linked = GpuAdapter { luid: 0xD000, hw_type: 1, display_id: 1, link: Some(1), ..Default::default() };
+        let e = gpu_entries(&[npu.clone(), gpu.clone(), media.clone(), linked], &[]);
+        let names: Vec<&str> = e.iter().map(|x| x.name.as_str()).collect();
+        assert_eq!(names, ["NPU 0", "GPU 0", "Media 0", "GPU 1 (Link 1)"]);
+        assert_eq!(e[0].lines[0][0].0, "NPU device");
+        let nf = NumberFormat::from_user_locale();
+        let labels = |d: &Details| d.dynamic.iter().flatten().map(|x| x.0.clone()).collect::<Vec<_>>();
+        let n = gpu_details(&nf, &npu, None);
+        assert_eq!(n.title, "NPU");
+        // No dedicated memory: only the shared memory row and chart, under the NPU's labels.
+        assert_eq!(labels(&n)[..3], ["Utilization", "Total memory", "Shared memory"]);
+        let g = gpu_details(&nf, &gpu, None);
+        assert_eq!(g.title, "GPU");
+        assert_eq!(labels(&g)[..4], ["Utilization", "GPU Memory", "Dedicated GPU memory", "Shared GPU memory"]);
+        assert_eq!(gpu_details(&nf, &media, None).title, "Media");
+        assert_eq!(mui(HwStrings::of(1).dedicated), "Dedicated memory");
+        assert_eq!(mui(HwStrings::of(2).name), "Media %d");
     }
 
     #[test]

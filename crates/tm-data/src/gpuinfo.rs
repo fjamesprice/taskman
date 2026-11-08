@@ -137,6 +137,8 @@ pub struct GpuMonitor {
     order: Vec<(u64, u32)>,
     /// Feature 60690776: "Neural" joins the engines moved to the front.
     neural_first: bool,
+    /// Feature 56966776: NPUs and media accelerators are named by their hardware type.
+    npu_feature: bool,
     /// The child process finding the DirectX versions, and the adapters waiting for it (it
     /// starts at the second refresh, after the window's start-up).
     probe: Option<std::process::Child>,
@@ -197,7 +199,7 @@ impl Drop for GpuMonitor {
 
 impl GpuMonitor {
     /// `DXCoreGpuAdapterFactory::Init`: the factory, and the adapters (`CreateAdapters`).
-    pub fn new() -> Option<Self> {
+    pub fn new(npu_feature: bool) -> Option<Self> {
         let factory: IDXCoreAdapterFactory = unsafe { DXCoreCreateAdapterFactory().ok()? };
         let neural_first = tm_sys::feature::configured_state(60690776) == tm_sys::feature::ConfiguredState::Enabled;
         let mut m = GpuMonitor {
@@ -207,6 +209,7 @@ impl GpuMonitor {
             adapters: Vec::new(),
             order: Vec::new(),
             neural_first,
+            npu_feature,
             probe: None,
             pending: Vec::new(),
             samples: 0,
@@ -329,15 +332,22 @@ impl GpuMonitor {
     }
 
     /// The per-process engine column's text for a PDH engine instance ("GPU 0 - 3D",
-    /// `GetAdapterEngineNameForProcess`: the display name and DXCore's engine name).
+    /// `GetAdapterEngineNameForProcess`: the display name and DXCore's engine name). With
+    /// feature 56966776 the display name is the hardware type's ("NPU 0 - Compute"); an adapter
+    /// with several physical adapters is "GPU %d (Link %d)" whatever its type.
     pub fn engine_label(&self, luid: u64, phys: u32, eng: u32) -> Option<String> {
         let s = self.adapters.iter().find(|s| s.info.luid == luid && s.info.phys == phys)?;
         let e = s.engines.iter().find(|e| e.id == eng)?;
         let gpu = match s.info.link {
             Some(l) => format!("GPU {} (Link {l})", s.info.display_id),
-            None => format!("GPU {}", s.info.display_id),
+            None => format!("{} {}", if self.npu_feature { type_prefix(s.info.hw_type) } else { "GPU" }, s.info.display_id),
         };
         Some(format!("{gpu} - {}", e.raw_name))
+    }
+
+    /// An adapter's hardware type by LUID (`GpuAdapter+0x24`).
+    pub fn hw_type(&self, luid: u64) -> Option<u32> {
+        self.adapters.iter().find(|s| s.info.luid == luid).map(|s| s.info.hw_type)
     }
 
     /// One refresh (`DXCoreGpuAdapterFactory::Update`, `ReorderEngineUI`, `WdcGpuMonitor::Query`
@@ -421,6 +431,16 @@ fn update_adapter(s: &mut AdapterState) -> bool {
         s.info.temperature = temp;
     }
     true
+}
+
+/// "GPU %d" (41007), "NPU %d" (45002), "Media %d" (45013) without the number: the map at
+/// 0x14053c6d0 (and its copy in `GetAdapterEngineNameForProcess`), by hardware type.
+fn type_prefix(hw_type: u32) -> &'static str {
+    match hw_type {
+        1 => "NPU",
+        2 => "Media",
+        _ => "GPU",
+    }
 }
 
 /// The engine names `ReorderEngineUI` moves to the front, in the order it moves them (each to
@@ -655,7 +675,7 @@ mod tests {
     #[ignore]
     fn probe() {
         let t0 = std::time::Instant::now();
-        let mut m = GpuMonitor::new().unwrap();
+        let mut m = GpuMonitor::new(false).unwrap();
         println!("init {:?}", t0.elapsed());
         let v = m.sample(&EngineSums::new());
         for g in &v {

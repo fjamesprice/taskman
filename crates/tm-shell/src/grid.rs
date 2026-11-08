@@ -212,8 +212,8 @@ impl Grid {
         let defs = cols::processes_catalog(npu);
         let mut cols = cols::merge_saved(&defs, saved.as_deref());
         // The original greys NPU and NPU engine out of the column menu on a machine without an
-        // NPU (flag 0x04000000 in its own ListSettings here). The clone has no NPU collection
-        // yet, so they are unavailable everywhere.
+        // NPU (flag 0x04000000 in its own ListSettings here) until the GPU monitor reports one
+        // (`set_npu_present`).
         for (d, c) in defs.iter().zip(cols.iter_mut()) {
             if d.element_id.starts_with("TmColNpu") {
                 c.flags |= tm_model::columns::flags::UNAVAILABLE;
@@ -305,8 +305,9 @@ impl Grid {
         self.resource_pct
     }
 
+    /// An unavailable column is not shown either, whatever its hidden flag says.
     fn update_visible(&mut self) {
-        let mut v: Vec<usize> = (0..self.cols.len()).filter(|&i| !cols::is_hidden(&self.cols[i])).collect();
+        let mut v: Vec<usize> = (0..self.cols.len()).filter(|&i| !cols::is_hidden(&self.cols[i]) && self.cols[i].flags & flags::UNAVAILABLE == 0).collect();
         v.sort_by_key(|&i| self.cols[i].order);
         self.vis = v;
     }
@@ -356,8 +357,29 @@ impl Grid {
     }
 
     pub fn set_data(&mut self, data: std::sync::Arc<UiData>) {
+        self.set_npu_present(data.snap.gpu.has_npu);
         self.data = Some(data);
         self.rebuild();
+    }
+
+    /// `WdcMonitor::UpdateNpuHeaders` (`AtmView::UpdateNpuColumns`, the GPU monitor's message
+    /// 0x4e6): without an NPU the NPU columns are unavailable and not shown; when one appears
+    /// they are available again and show unless the user hid them.
+    fn set_npu_present(&mut self, on: bool) {
+        let mut changed = false;
+        for (d, c) in self.defs.iter().zip(self.cols.iter_mut()) {
+            if d.element_id.starts_with("TmColNpu") && (c.flags & flags::UNAVAILABLE == 0) != on {
+                c.flags ^= flags::UNAVAILABLE;
+                changed = true;
+            }
+        }
+        if changed {
+            self.update_visible();
+            if self.hdr_focus.is_some_and(|v| v >= self.vis.len()) {
+                self.hdr_focus = self.sorted_visible();
+            }
+            self.dirty = true;
+        }
     }
 
     pub fn set_filter(&mut self, f: &str) {
