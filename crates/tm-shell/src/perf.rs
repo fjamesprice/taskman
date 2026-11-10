@@ -118,19 +118,36 @@ struct Entry {
     max: f64,
 }
 
+/// `ATM_CPU_CHART_MODE`, saved as `CpuMode` (the discriminant).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CpuMode {
     Overall,
     Logical,
     Numa,
+    /// The logical processors as a heat map (`CpuHeatMap`), shown instead of the logical charts
+    /// from 64 processors on (`AtmDashboard::ShowLogicalHeatMap`).
+    HeatMap,
 }
 
 impl CpuMode {
-    /// `CpuMode` in settings.json: 0 overall, 1 logical processors, 2 NUMA nodes.
+    /// `CpuMode` in settings.json: 0 overall, 1 logical processors, 2 NUMA nodes, 3 heat map.
     pub fn from_setting(v: Option<u64>) -> Self {
         match v {
             Some(1) => CpuMode::Logical,
             Some(2) => CpuMode::Numa,
+            Some(3) => CpuMode::HeatMap,
+            _ => CpuMode::Overall,
+        }
+    }
+
+    /// `AtmCpuView::InitializeChart`: a saved mode the machine can't show falls back. The heat
+    /// map below 64 processors becomes the logical view, which needs 2-63 processors; NUMA
+    /// needs two nodes; anything else shows the overall chart.
+    pub fn initial(self, logical: usize, nodes: usize) -> Self {
+        match self {
+            CpuMode::HeatMap if logical >= 64 => CpuMode::HeatMap,
+            CpuMode::HeatMap | CpuMode::Logical if (2..=63).contains(&logical) => CpuMode::Logical,
+            CpuMode::Numa if nodes >= 2 => CpuMode::Numa,
             _ => CpuMode::Overall,
         }
     }
@@ -167,6 +184,8 @@ pub struct PerfPage {
     entries: Vec<Entry>,
     cpu: Option<CpuStatic>,
     cpu_mode: CpuMode,
+    /// `InitializeChart` has checked the saved mode against the machine.
+    cpu_mode_checked: bool,
     kernel_times: bool,
     rate: RefreshRate,
     canvas: Option<Canvas>,
@@ -221,6 +240,20 @@ pub struct PerfPage {
     /// for the single-engine chart).
     gpu_selectors: Vec<(D2D_RECT_F, u64, Option<usize>)>,
     pressed_selector: Option<usize>,
+    /// The elements with a tooltip in the last frame (logical and NUMA charts, heat-map
+    /// blocks): rectangle, key and text (`UpdateChartTooltips`,
+    /// `UpdateHeatMapTooltipsAndParking`).
+    tips: Vec<(D2D_RECT_F, String, String)>,
+    tip: crate::tooltip::Tip,
+    /// Charts whose grid stands still (`WdcChart::TurnOffGridAnimation`: `SwitchChart` turns it
+    /// off on more than 8 logical or NUMA charts).
+    static_grids: std::collections::HashSet<String>,
+    /// The heat map's colours per level (`CpuHeatMap::RefreshColors`) for a theme mode.
+    heat_colors: Option<(Mode, [Rgba; 6])>,
+    /// The parking state per processor as of the refresh before the latest: `AtmCpuView::Update`
+    /// runs `CpuHeatMap::UpdateData` (the borders) before `UpdateCPUParkingStatus` updates the
+    /// bits it reads.
+    parked_prev: Vec<bool>,
     /// Refreshes seen: the original's history position (the slot order of its rings).
     samples: u64,
     nf: NumberFormat,
@@ -346,6 +379,7 @@ impl PerfPage {
             entries: Vec::new(),
             cpu: None,
             cpu_mode,
+            cpu_mode_checked: false,
             kernel_times,
             rate: RefreshRate::Normal,
             canvas: None,
@@ -372,6 +406,11 @@ impl PerfPage {
             gpu_single: HashMap::new(),
             gpu_selectors: Vec::new(),
             pressed_selector: None,
+            tips: Vec::new(),
+            tip: crate::tooltip::Tip::new(main),
+            static_grids: Default::default(),
+            heat_colors: None,
+            parked_prev: Vec::new(),
             samples: 0,
             nf: NumberFormat::from_user_locale(),
             bar_host,
@@ -402,6 +441,7 @@ impl PerfPage {
 
     pub fn invalidate(&mut self) {
         self.colors.clear();
+        self.heat_colors = None;
         self.dirty = true;
     }
 
@@ -414,6 +454,11 @@ impl PerfPage {
 
     pub fn set_data(&mut self, d: Arc<UiData>) {
         let new_sample = d.snap.seq != self.last_seq;
+        if new_sample {
+            if let Some(old) = &self.data {
+                self.parked_prev = old.snap.cpu.per_cpu.iter().map(|c| c.3).collect();
+            }
+        }
         self.last_seq = d.snap.seq;
         let numbers: Vec<u32> = d.snap.disks.iter().map(|x| x.index).collect();
         if !numbers.iter().eq(self.disks.iter().map(|x| &x.index)) {
@@ -479,6 +524,7 @@ impl PerfPage {
             self.visible = on;
             self.dirty = true;
             if !on {
+                self.tip.hide();
                 if let Some(b) = self.tb_bars.as_mut() {
                     b.hide();
                 }
@@ -541,6 +587,7 @@ impl PerfPage {
     /// selector.
     pub fn pointer_pressed(&mut self, x: f32, y: f32) {
         self.pressed_selector = None;
+        self.tip.hide();
         if let Some(i) = self.hit(x, y) {
             if i != self.selected {
                 self.selected = i;
@@ -607,6 +654,30 @@ impl PerfPage {
             self.hover = h;
             self.dirty = true;
         }
+        self.update_tip(x, y);
+    }
+
+    /// The page host's origin in the main window's client area, DIPs.
+    fn host_origin(&self) -> Option<(f32, f32)> {
+        let o = windows::core::Interface::cast::<tm_xaml::Windows::UI::Xaml::UIElement>(self.surface.host())
+            .ok()
+            .and_then(|e| e.TransformToVisual(None).ok())
+            .and_then(|tr| tr.TransformPoint(windows::Foundation::Point { X: 0.0, Y: 0.0 }).ok())?;
+        Some((o.X, o.Y))
+    }
+
+    /// DirectUI shows the hovered element's accessible description as a tooltip: the logical
+    /// and NUMA charts' "CPU 3", "NUMA node 0" (" - Parked" added while parked) and the heat
+    /// map's blocks.
+    fn update_tip(&mut self, x: f32, y: f32) {
+        let hit = self.tips.iter().find(|(r, ..)| x >= r.left && x < r.right && y >= r.top && y < r.bottom).cloned();
+        let hit = hit.and_then(|(r, key, text)| {
+            let (ox, oy) = self.host_origin()?;
+            let s = self.surface.scale.max(0.5);
+            let px = |v: f32| (v * s).round() as i32;
+            Some((key, text, windows::Win32::Foundation::RECT { left: px(ox + r.left), top: px(oy + r.top), right: px(ox + r.right), bottom: px(oy + r.bottom) }))
+        });
+        self.tip.hover(self.dark, hit);
     }
 
     /// Bar thickness in DIPs.
@@ -703,6 +774,7 @@ impl PerfPage {
     }
 
     pub fn pointer_exited(&mut self) {
+        self.tip.hide();
         if self.hover.take().is_some() {
             self.dirty = true;
         }
@@ -784,6 +856,7 @@ impl PerfPage {
         let no_npu = npu_feature && !d.as_ref().is_some_and(|d| d.snap.gpu.has_npu);
         let npu_view = id == 48449 && self.entries.get(self.selected).is_some_and(is_npu);
         let logical = d.as_ref().map(|d| d.snap.cpu.per_cpu.len()).unwrap_or(0);
+        let nodes = d.as_ref().map(|d| d.snap.cpu.per_node.len()).unwrap_or(0);
         let ci = self.chart_info;
         let in_chart = x > ci.left && x < ci.right && y > ci.top && y < ci.bottom;
         let (mode, kernel) = (self.cpu_mode, self.kernel_times);
@@ -801,12 +874,14 @@ impl PerfPage {
             let radio = |on: bool| State { checked: on, radio: true, ..State::SHOW };
             match c {
                 // Change graph to: the engine modes on the GPU view, else the CPU modes (NUMA
-                // needs two nodes; logical needs 2-63 processors).
+                // needs two nodes; logical needs 2-63 processors, or 64 and more for the heat
+                // map, which checks the same item).
                 30442..=30444 if kind == Kind::Gpu => State::HIDE,
                 30442 => radio(mode == CpuMode::Overall),
-                30443 if !(2..=63).contains(&logical) => State::DISABLED,
-                30443 => radio(mode == CpuMode::Logical),
-                30444 => State::DISABLED,
+                30443 if !(2..=63).contains(&logical) && logical < 64 => State::DISABLED,
+                30443 => radio(matches!(mode, CpuMode::Logical | CpuMode::HeatMap)),
+                30444 if nodes < 2 => State::DISABLED,
+                30444 => radio(mode == CpuMode::Numa),
                 41030 if kind == Kind::Gpu => radio(self.gpu_single_view),
                 41031 if kind == Kind::Gpu => radio(!self.gpu_single_view),
                 41030 | 41031 => State::HIDE,
@@ -829,6 +904,8 @@ impl PerfPage {
         let cmd = menus::track(hwnd, m);
         let change = match cmd {
             30442 => Some(CpuMode::Overall),
+            // AtmDashboard::ShowLogicalHeatMap: 64 processors or more.
+            30443 if logical >= 64 => Some(CpuMode::HeatMap),
             30443 => Some(CpuMode::Logical),
             30444 => Some(CpuMode::Numa),
             _ => None,
@@ -874,6 +951,14 @@ impl PerfPage {
         if self.cpu.is_none() {
             self.cpu = Some(tm_data::cpuinfo::cpu_static());
         }
+        if !self.cpu_mode_checked {
+            // InitializeChart runs with RunTimeSettings' counts from GetLogicalProcessorInformationEx.
+            let st = self.cpu.as_ref().unwrap();
+            self.cpu_mode = self.cpu_mode.initial(st.logical as usize, st.nodes as usize);
+            self.cpu_mode_checked = true;
+        }
+        self.tips.clear();
+        self.static_grids.clear();
         let (w, h) = self.surface.size();
         let h_full = h;
         let scale = self.surface.scale.max(1.0);
@@ -1094,6 +1179,7 @@ impl PerfPage {
             fills[sidebar_items.2..].iter_mut().for_each(|f| up(&mut f.0));
             images.iter_mut().for_each(|i| up(&mut i.0));
             self.gpu_selectors.iter_mut().for_each(|s| up(&mut s.0));
+            self.tips.iter_mut().for_each(|s| up(&mut s.0));
             up(&mut self.chart_info);
         }
 
@@ -1113,7 +1199,9 @@ impl PerfPage {
                 if g.1 != interval {
                     *g = (0, interval);
                 }
-                Some(Grid { counter: g.0 % interval })
+                // A chart whose animation was turned off right after it was made keeps its
+                // first grid position.
+                Some(Grid { counter: if self.static_grids.contains(&j.key) { 0 } else { g.0 % interval } })
             };
             charts.push((rect(j.r.left, j.r.top, j.r.left + pw as f32 / scale, j.r.top + ph as f32 / scale), pw, ph, colors, grid, k));
         }
@@ -1236,26 +1324,12 @@ impl PerfPage {
             Kind::Cpu => {
                 let c = &s.cpu;
                 let st = self.cpu.clone().unwrap_or_default();
-                let cache = |b: u64| if b >= 1048576 { format!("{:.1} MB", b as f64 / 1048576.0) } else { format!("{} KB", b / 1024) };
                 let dynamic = vec![
                     vec![dy(mui(34270), pct(c.utilization)), dy(mui(34271), format!("{:.2} GHz", c.speed_ghz))],
                     vec![dy(mui(34273), c.process_count.to_string()), dy(mui(34274), c.thread_count.to_string()), dy(mui(34275), c.handle_count.to_string())],
                     vec![dy(mui(34272), duration(c.uptime_100ns))],
                 ];
-                let mut statics = vec![
-                    (mui(34250).to_string(), format!("{:.2} GHz", st.max_mhz as f64 / 1000.0)),
-                    (mui(34251).to_string(), st.sockets.to_string()),
-                    (mui(34264).to_string(), st.cores.to_string()),
-                    (mui(34252).to_string(), st.logical.to_string()),
-                ];
-                if st.is_vm {
-                    statics.push((mui(34256).to_string(), mui(34261).to_string()));
-                } else {
-                    statics.push((mui(34255).to_string(), mui(st.virtualization.string_id()).to_string()));
-                    statics.push((mui(34257).to_string(), cache(st.l1)));
-                    statics.push((mui(34258).to_string(), cache(st.l2)));
-                    statics.push((mui(34259).to_string(), cache(st.l3)));
-                }
+                let statics = cpu_statics(&st);
                 rows(mui(33845).into(), st.name, dynamic, statics, None)
             }
             Kind::Memory => {
@@ -1354,25 +1428,39 @@ impl PerfPage {
         // The chart hosts (overallCpuHost, logicalCpuHost, the memory chart) start 2 px in.
         let left = left + 2.0;
         match e.kind {
-            Kind::Cpu if self.cpu_mode == CpuMode::Logical && !h.per_cpu.is_empty() => {
-                // logicalCpuHost: 2 px in (cpu_theader rect(2rp,0,2rp,1rp)); cells 4 px apart;
-                // a 13 px empty label row (cpuBottom) 2 px under the grid.
+            Kind::Cpu if self.cpu_mode == CpuMode::HeatMap && !d.snap.cpu.per_cpu.is_empty() => {
+                self.layout_heat_map(d, left, right, bottom, pal, texts, fills);
+            }
+            Kind::Cpu if matches!(self.cpu_mode, CpuMode::Logical | CpuMode::Numa) && !(if self.cpu_mode == CpuMode::Numa { &h.per_node } else { &h.per_cpu }).is_empty() => {
+                // logicalCpuHost and numaCpuHost: 2 px in (cpu_theader rect(2rp,0,2rp,1rp));
+                // cells 4 px apart in a GridLayout of GetDimension (per processor, or per NUMA
+                // node); a 13 px empty label row (cpuBottom) 2 px under the grid.
+                let numa = self.cpu_mode == CpuMode::Numa;
+                let (series, kernels, list) = if numa { (&h.per_node, &h.per_node_kernel, &d.snap.cpu.per_node) } else { (&h.per_cpu, &h.per_cpu_kernel, &d.snap.cpu.per_cpu) };
                 let (l, r) = (left + 2.0, right - 2.0);
                 texts.push(Text::new(over_title, 11.0, l, CHART_Y, r, secondary));
                 texts.push(Text::right(mui(33836), 11.0, l, CHART_Y, r, secondary));
-                let n = h.per_cpu.len();
+                let n = series.len();
                 let (rows, cols) = dimension(n);
                 let top = CHART_Y + LABEL_H + 3.0;
                 let gb_ = bottom - LABEL_H - 2.0;
                 let (gw, gh) = (r - l, gb_ - top);
+                let nodes = d.snap.cpu.per_node.len();
                 for k in 0..n {
                     let (row, col) = (k / cols, k % cols);
                     let x0 = l + ((col as f32 * (gw + 4.0)) / cols as f32).floor();
                     let x1 = l + (((col + 1) as f32 * (gw + 4.0)) / cols as f32).floor() - 4.0;
                     let y0 = top + ((row as f32 * (gh + 4.0)) / rows as f32).floor();
                     let y1 = top + (((row + 1) as f32 * (gh + 4.0)) / rows as f32).floor() - 4.0;
-                    let kernel = self.kernel_times.then(|| h.per_cpu_kernel[k].points());
-                    jobs.push(ChartJob { key: format!("cpu{k}"), r: rect(x0, y0, x1, y1), kind: Kind::Cpu, sidebar: false, data: h.per_cpu[k].points(), second: kernel.map(|k| (k, true)), max: 100.0, reference: None });
+                    let kernel = self.kernel_times.then(|| kernels[k].points());
+                    let key = if numa { format!("numa{k}") } else { format!("cpu{k}") };
+                    if n > 8 {
+                        self.static_grids.insert(key.clone());
+                    }
+                    if let Some(item) = list.get(k) {
+                        self.tips.push((rect(x0, y0, x1, y1), key.clone(), cpu_tip(item, nodes, numa)));
+                    }
+                    jobs.push(ChartJob { key, r: rect(x0, y0, x1, y1), kind: Kind::Cpu, sidebar: false, data: series[k].points(), second: kernel.map(|k| (k, true)), max: 100.0, reference: None });
                 }
             }
             Kind::Cpu => {
@@ -1573,6 +1661,73 @@ impl PerfPage {
         }
     }
 
+    /// `CpuHeatMap` (decompiled `Initialize`, `LayoutCpuBlocks`, `GetBlockWidth`, `UpdateData`,
+    /// `GetBlockColors`, `SetBlockData`, `RefreshColors`; measured on the original with its
+    /// processor count raised to 64 in memory): heatMapCpuHost's title "Logical processors"
+    /// over cpuHeatGrid, which fills chartInfo's width and its height to 2 px above its
+    /// bottom, with a 1 px border (TASKMANAGER part 38) and one cpuBlock per processor. Each
+    /// block has a 1 px separator at its right (part 39) and bottom (part 40, over the right one
+    /// where they meet), then cpuBlockData: a 1 px border (palette colour 5 while the processor
+    /// was parked at the previous refresh, else the block's colour, opaque), the level's colour
+    /// with its alpha, and the value right-aligned 5 px inside, centred vertically (Segoe UI 11
+    /// px, part 25).
+    #[allow(clippy::too_many_arguments)]
+    fn layout_heat_map(&mut self, d: &UiData, left: f32, right: f32, bottom: f32, pal: &Palette, texts: &mut Vec<Text>, fills: &mut Vec<(D2D_RECT_F, Rgba)>) {
+        let list = &d.snap.cpu.per_cpu;
+        let scale = self.surface.scale.max(1.0);
+        let dpi = (96.0 * scale).round() as u32;
+        // The grid ends 2 px above chartInfo's bottom (measured: its border at 846 where the
+        // overall chart's frame ends at 833 with its 15 px label row under it).
+        let top = CHART_Y + LABEL_H + 3.0;
+        let (w, h) = (right - left, bottom - 2.0 - top);
+        let block_w = heat_block_width(dpi, self.kernel_times) as f32 / scale;
+        let (_, _, cells) = heat_cells(list.len(), w, h, block_w);
+        let colors = match self.heat_colors {
+            Some((m, c)) if m == pal.mode => c,
+            _ => {
+                let c = crate::theme::cpu_heat_colors(pal.mode);
+                self.heat_colors = Some((pal.mode, c));
+                c
+            }
+        };
+        let text_color = match pal.mode {
+            Mode::Dark => Rgba::hex(0xFFFFFF),
+            Mode::Light => Rgba::hex(0x000000),
+            Mode::HighContrast => pal.text,
+        };
+        // Unlike the other chart titles, this one is in the text colour (measured: #FFFFFF in
+        // dark, #000000 in light).
+        texts.push(Text::new(mui(34278), 11.0, left, CHART_Y, right, text_color));
+        fills.push((rect(left, top, right, top + h), Rgba::hex(0x117DBB)));
+        fills.push((rect(left + 1.0, top + 1.0, right - 1.0, top + h - 1.0), pal.background));
+        let nodes = d.snap.cpu.per_node.len();
+        let (il, it) = (left + 1.0, top + 1.0);
+        for (k, (item, c)) in list.iter().zip(&cells).enumerate() {
+            let (x0, y0, x1, y1) = (il + c[0], it + c[1], il + c[2], it + c[3]);
+            fills.push((rect(x1 - 1.0, y0, x1, y1), Rgba::hex(0xDFE7EB)));
+            fills.push((rect(x0, y1 - 1.0, x1, y1), Rgba::hex(0xBFCFDF)));
+            let busy = heat_percent(item.1);
+            let level = heat_block_level(busy);
+            let parked = self.parked_prev.get(k).copied().unwrap_or(false);
+            let border = if parked { crate::theme::palette5(pal.mode) } else { colors[level].with_alpha(1.0) };
+            fills.push((rect(x0, y0, x1 - 1.0, y1 - 1.0), border));
+            // DirectUI blends the colour over the page with 8-bit rounding (level 1 over
+            // #191919 is #1E1F22; Direct2D's blend gives #1E1F23).
+            fills.push((rect(x0 + 1.0, y0 + 1.0, x1 - 2.0, y1 - 2.0), crate::theme::blend_over(pal.background, colors[level])));
+            let value = if self.kernel_times {
+                fmt(mui(34291), &[&busy.to_string(), "%", &heat_percent(item.2).to_string(), "%"])
+            } else {
+                fmt(mui(34290), &[&busy.to_string(), "%"])
+            };
+            // Middle-centred: the font's 15 px line in the block less its top border (measured:
+            // ink 80 px under a 168 px row's top, 38 under an 84 px one's); right-aligned 5 px
+            // inside the border (the ink ends 9 px before the next cell).
+            let ty = y0 + 1.0 + ((y1 - y0 - 1.0 - 15.0) / 2.0).floor();
+            texts.push(Text::right(&value, 11.0, x0 + 6.0, ty, x1 - 8.0, text_color));
+            self.tips.push((rect(x0, y0, x1 - 1.0, y1 - 1.0), format!("heat{k}"), cpu_tip(item, nodes, false)));
+        }
+    }
+
     /// chartInfo's minimum height (0: no minimum). The GPU view's engine charts are at least
     /// 76 px (the `gpuchart` style: 80 px with 2 px padding), so a cell is at least 104 px (102
     /// for the single-engine chart), under the memory charts' fixed block.
@@ -1629,6 +1784,122 @@ fn dimension(n: usize) -> (usize, usize) {
             (a2.min(b), a2.max(b))
         }
     }
+}
+
+/// The CPU view's static rows (`AtmCpuView::GetProcNumbers`, `GetVirtualizationState`,
+/// `Initialize`; the `s_Static` table at 0x14041b6c0 holds each row's element, label and a flag
+/// that shows it, rows in UIFILE order). Base speed, Sockets and L1 cache always show. A guest
+/// (status 1) hides Cores, Logical processors, Virtualization, L2 and L3 and shows Virtual
+/// processors, Virtual machine: Yes and L1 cache: N/A. In the root partition of the Microsoft
+/// hypervisor (2) Cores and Logical processors are the hypervisor's counts of the machine, and
+/// Host logical processors (the partition's own) shows when it has fewer. Capable but disabled
+/// virtualization adds Hyper-V support: Yes (5, SLAT or a server, and NX) or No (6). L2 and L3
+/// show when not 0.
+fn cpu_statics(st: &CpuStatic) -> Vec<(String, String)> {
+    let cache = |b: u64| if b >= 1048576 { format!("{:.1} MB", b as f64 / 1048576.0) } else { format!("{} KB", b / 1024) };
+    let guest = st.status == 1;
+    let (cores, logical) = match st.hypervisor {
+        Some((l, c)) if st.status == 2 => (c, l),
+        _ => (st.cores, st.logical),
+    };
+    let mut rows: Vec<(u32, String)> = vec![(34250, format!("{:.2} GHz", st.max_mhz as f64 / 1000.0)), (34251, st.sockets.to_string())];
+    if !guest {
+        rows.push((34264, cores.to_string()));
+        rows.push((34252, logical.to_string()));
+    }
+    if st.status == 2 && st.logical < logical {
+        rows.push((34254, st.logical.to_string()));
+    }
+    if !guest {
+        rows.push((34255, mui(st.virtualization.string_id()).to_string()));
+    }
+    match st.status {
+        5 => rows.push((34266, mui(32280).to_string())),
+        6 => rows.push((34266, mui(32281).to_string())),
+        _ => {}
+    }
+    if guest {
+        rows.push((34265, st.logical.to_string()));
+        rows.push((34256, mui(32280).to_string()));
+        rows.push((34257, mui(34664).to_string()));
+    } else {
+        rows.push((34257, cache(st.l1)));
+        if st.l2 != 0 {
+            rows.push((34258, cache(st.l2)));
+        }
+        if st.l3 != 0 {
+            rows.push((34259, cache(st.l3)));
+        }
+    }
+    rows.into_iter().map(|(id, v)| (mui(id).to_string(), v)).collect()
+}
+
+/// The tooltip of a logical or NUMA chart or heat-map block, `item` being its "Processor
+/// Information" entry: `WdcNumaCpuList::GetName` gives "CPU %d" (the index) with one NUMA node,
+/// else "CPU %1!d! (Node %2!d!)"; `WdcNumaNodeList::GetName` "NUMA node %d"; while the parking
+/// status is not 0 `UpdateChartTooltips` makes it "%s - Parked".
+fn cpu_tip(item: &(String, f64, f64, bool), nodes: usize, numa: bool) -> String {
+    let (node, index) = tm_data::cpu::numa_id(&item.0);
+    let name = if numa {
+        mui(34288).replace("%d", &node.to_string())
+    } else if nodes == 1 {
+        mui(34286).replace("%d", &index.to_string())
+    } else {
+        fmt(mui(34287), &[&index.to_string(), &node.to_string()])
+    };
+    if item.3 {
+        mui(34289).replace("%s", &name)
+    } else {
+        name
+    }
+}
+
+/// `CpuHeatMap::GetBlockWidth`: by the first DPI threshold reached (96, 120, 144), 40, 50 or 60
+/// px, or 75, 94 or 105 with kernel times shown.
+fn heat_block_width(dpi: u32, kernel: bool) -> u32 {
+    const T: [(u32, u32, u32); 3] = [(0, 75, 40), (120, 94, 50), (144, 105, 60)];
+    let e = T.iter().rev().find(|t| dpi >= t.0).unwrap_or(&T[0]);
+    if kernel {
+        e.1
+    } else {
+        e.2
+    }
+}
+
+/// `CpuHeatMap::GetCpuUsageData`: clamped to 0-100 and rounded half away from zero.
+fn heat_percent(v: f64) -> i32 {
+    (v.clamp(0.0, 100.0) + 0.5) as i32
+}
+
+/// `CpuHeatMap::GetBlockColors`: the first threshold (81, 61, 41, 21, 1, else) the value reaches
+/// gives level 5 down to 0.
+fn heat_block_level(v: i32) -> usize {
+    match v {
+        81.. => 5,
+        61.. => 4,
+        41.. => 3,
+        21.. => 2,
+        1.. => 1,
+        _ => 0,
+    }
+}
+
+/// `CpuHeatMap::LayoutCpuBlocks`: a `GridLayout` of as many columns as blocks fit in the grid
+/// element's width (`GetExtent` / `GetBlockWidth`) and as many rows as the blocks need, filling
+/// the inside of its 1 px border with cell edges at floor(i x size / count). Returns the
+/// columns, the rows and each block's cell (left, top, right, bottom) relative to the inside.
+fn heat_cells(n: usize, w: f32, h: f32, block_w: f32) -> (usize, usize, Vec<[f32; 4]>) {
+    let cols = ((w / block_w).floor() as usize).max(1);
+    let rows = n.div_ceil(cols).max(1);
+    let (iw, ih) = (w - 2.0, h - 2.0);
+    let edge = |i: usize, size: f32, count: usize| (i as f32 * size / count as f32).floor();
+    let cells = (0..n)
+        .map(|k| {
+            let (r, c) = (k / cols, k % cols);
+            [edge(c, iw, cols), edge(r, ih, rows), edge(c + 1, iw, cols), edge(r + 1, ih, rows)]
+        })
+        .collect();
+    (cols, rows, cells)
 }
 
 /// Sidebar entry height: 5 px padding, the chart, 5 px, and 10 px (60 or 66 px).
@@ -2213,6 +2484,62 @@ mod tests {
         assert_eq!(gpu_details(&nf, &media, None).title, "Media");
         assert_eq!(mui(HwStrings::of(1).dedicated), "Dedicated memory");
         assert_eq!(mui(HwStrings::of(2).name), "Media %d");
+    }
+
+    /// The heat map as measured on the original at 1029 x 1032 (cpuHeatGrid 702 x 674): 17
+    /// columns of 41-42 px in 4 rows of 168 for 64 processors, 9 columns in 8 rows with kernel
+    /// times.
+    #[test]
+    fn heat_map_layout() {
+        assert_eq!(heat_block_width(96, false), 40);
+        assert_eq!(heat_block_width(96, true), 75);
+        assert_eq!(heat_block_width(120, false), 50);
+        assert_eq!(heat_block_width(168, true), 105);
+        let (cols, rows, cells) = heat_cells(64, 702.0, 674.0, 40.0);
+        assert_eq!((cols, rows), (17, 4));
+        let lefts: Vec<f32> = cells[..17].iter().map(|c| 289.0 + c[0]).collect();
+        assert_eq!(lefts, [289.0, 330.0, 371.0, 412.0, 453.0, 494.0, 536.0, 577.0, 618.0, 659.0, 700.0, 741.0, 783.0, 824.0, 865.0, 906.0, 947.0]);
+        assert_eq!(cells[16][2], 700.0);
+        assert_eq!(cells.iter().step_by(17).map(|c| 174.0 + c[1]).collect::<Vec<_>>(), [174.0, 342.0, 510.0, 678.0]);
+        let (cols, rows, cells) = heat_cells(64, 702.0, 674.0, 75.0);
+        assert_eq!((cols, rows), (9, 8));
+        assert_eq!(cells[..4].iter().map(|c| 289.0 + c[0]).collect::<Vec<_>>(), [289.0, 366.0, 444.0, 522.0]);
+        assert_eq!([heat_percent(0.4), heat_percent(0.5), heat_percent(100.7), heat_percent(-3.0)], [0, 1, 100, 0]);
+        assert_eq!([0, 1, 20, 21, 40, 41, 60, 61, 80, 81, 100].map(heat_block_level), [0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5]);
+    }
+
+    #[test]
+    fn cpu_modes_and_tips() {
+        assert_eq!(CpuMode::from_setting(Some(3)), CpuMode::HeatMap);
+        assert_eq!(CpuMode::HeatMap.initial(64, 1), CpuMode::HeatMap);
+        assert_eq!(CpuMode::HeatMap.initial(20, 1), CpuMode::Logical);
+        assert_eq!(CpuMode::HeatMap.initial(1, 1), CpuMode::Overall);
+        assert_eq!(CpuMode::Logical.initial(64, 1), CpuMode::Overall);
+        assert_eq!(CpuMode::Numa.initial(20, 1), CpuMode::Overall);
+        assert_eq!(CpuMode::Numa.initial(20, 2), CpuMode::Numa);
+        let cpu = |n: &str, parked: bool| (n.to_string(), 0.0, 0.0, parked);
+        assert_eq!(cpu_tip(&cpu("0,3", false), 1, false), "CPU 3");
+        assert_eq!(cpu_tip(&cpu("0,3", true), 1, false), "CPU 3 - Parked");
+        assert_eq!(cpu_tip(&cpu("1,3", false), 2, false), "CPU 3 (Node 1)");
+        assert_eq!(cpu_tip(&cpu("1", false), 2, true), "NUMA node 1");
+        assert_eq!(dimension(2), (1, 2));
+    }
+
+    #[test]
+    fn cpu_static_rows() {
+        let base = CpuStatic { max_mhz: 3500, sockets: 1, cores: 14, logical: 20, l1: 1228800, l2: 20 << 20, l3: 24 << 20, nodes: 1, ..Default::default() };
+        let rows = |st: &CpuStatic| cpu_statics(st).into_iter().map(|(l, v)| format!("{l} {v}")).collect::<Vec<_>>();
+        // This machine: the root partition, which sees every processor.
+        let root = CpuStatic { status: 2, hypervisor: Some((20, 14)), ..base.clone() };
+        assert_eq!(rows(&root), ["Base speed: 3.50 GHz", "Sockets: 1", "Cores: 14", "Logical processors: 20", "Virtualization: Enabled", "L1 cache: 1.2 MB", "L2 cache: 20.0 MB", "L3 cache: 24.0 MB"]);
+        // A root partition limited to 4 processors (minroot).
+        let minroot = CpuStatic { status: 2, logical: 4, cores: 4, hypervisor: Some((20, 14)), ..base.clone() };
+        assert_eq!(rows(&minroot)[2..5], ["Cores: 14", "Logical processors: 20", "Host logical processors: 4"]);
+        let guest = CpuStatic { status: 1, logical: 8, ..base.clone() };
+        assert_eq!(rows(&guest), ["Base speed: 3.50 GHz", "Sockets: 1", "Virtual processors: 8", "Virtual machine: Yes", "L1 cache: N/A"]);
+        let off = CpuStatic { status: 5, virtualization: tm_data::cpuinfo::Virtualization::of_status(5), l3: 0, ..base.clone() };
+        assert_eq!(rows(&off)[4..], ["Virtualization: Disabled", "Hyper-V support: Yes", "L1 cache: 1.2 MB", "L2 cache: 20.0 MB"]);
+        assert_eq!(tm_data::cpuinfo::Virtualization::of_status(4), tm_data::cpuinfo::Virtualization::Disabled);
     }
 
     #[test]

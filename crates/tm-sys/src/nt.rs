@@ -54,6 +54,9 @@ extern "system" {
         ret_len: *mut u32,
     ) -> NtStatus;
 
+    /// Fills an OSVERSIONINFOW or OSVERSIONINFOEXW (by its size field).
+    pub fn RtlGetVersion(info: *mut c_void) -> NtStatus;
+
     pub fn NtQueryInformationProcess(
         process: *mut c_void,
         class: u32,

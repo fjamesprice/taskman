@@ -261,6 +261,49 @@ impl Palette {
     }
 }
 
+/// `CpuHeatMap::RefreshColors` (the rejuvenated view, not high contrast): each level's colour
+/// from the heat table `g_heatmapColorsDarkMode`/`LightMode` (level 0 transparent black, 1-4
+/// AccentDark2/AccentLight2, 5 AccentDark1/AccentLight1, as `LoadHeatMapDefaultColor` fills
+/// them) with the table's alpha, painted once (measured: 30 % #252932 over #191919 with
+/// AccentDark2 #343C51). In high contrast the original reads TASKMANAGER parts 26-31; the
+/// clone takes the grid's contrast table (not compared).
+pub fn cpu_heat_colors(mode: Mode) -> [Rgba; 6] {
+    let (rgb, alpha): ([Rgba; 2], &[u8; 6]) = match mode {
+        Mode::Dark => ([accent(UIColorType::AccentDark2, 0x003D92), accent(UIColorType::AccentDark1, 0x005EB7)], &HEAT_ALPHA_DARK),
+        Mode::Light => ([accent(UIColorType::AccentLight2, 0x60CCFE), accent(UIColorType::AccentLight1, 0x0093F9)], &HEAT_ALPHA_LIGHT),
+        Mode::HighContrast => {
+            let mut out = [Rgba(0.0, 0.0, 0.0, 0.0); 6];
+            for i in 1..6 {
+                out[i] = Rgba::hex(HEAT_RGB_HC[i]).with_alpha(HEAT_ALPHA_HC[i] as f32 / 255.0);
+            }
+            return out;
+        }
+    };
+    let mut out = [Rgba(0.0, 0.0, 0.0, 0.0); 6];
+    for i in 1..6 {
+        out[i] = (if i == 5 { rgb[1] } else { rgb[0] }).with_alpha(alpha[i] as f32 / 255.0);
+    }
+    out
+}
+
+/// `c` (with alpha) over the opaque `bg`, rounded to 8 bits per channel as GDI and DirectUI
+/// blend: (c x a + bg x (255 - a)) / 255, to the nearest.
+pub fn blend_over(bg: Rgba, c: Rgba) -> Rgba {
+    let a = (c.3 * 255.0).round();
+    let ch = |f: f32, b: f32| (((f * 255.0).round() * a + (b * 255.0).round() * (255.0 - a)) / 255.0).round() / 255.0;
+    Rgba(ch(c.0, bg.0), ch(c.1, bg.1), ch(c.2, bg.2), 1.0)
+}
+
+/// `GetColorPalette` colour 5, the heat-map border of a parked processor (measured: #2C2C2C in
+/// dark, #EBEBEB in light).
+pub fn palette5(mode: Mode) -> Rgba {
+    match mode {
+        Mode::Dark => Rgba::hex(0x2C2C2C),
+        Mode::Light => Rgba::hex(0xEBEBEB),
+        Mode::HighContrast => Rgba::from_colorref(unsafe { GetSysColor(COLOR_WINDOWTEXT) }),
+    }
+}
+
 /// `TmGetHeatMappedColor`: the first level whose threshold is >= the value; 0 % is level 1.
 /// The Memory column's level-1 threshold is 2 (`SetHeatmappedColorForCell`).
 pub fn heat_level(value: f64, memory: bool) -> usize {

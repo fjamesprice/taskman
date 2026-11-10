@@ -50,6 +50,9 @@ pub struct History {
     /// Per logical processor in PCW instance order: busy % and kernel %.
     pub per_cpu: Vec<Series>,
     pub per_cpu_kernel: Vec<Series>,
+    /// Per NUMA node in node order: busy % and kernel %.
+    pub per_node: Vec<Series>,
+    pub per_node_kernel: Vec<Series>,
     pub memory: Series,
     /// Per physical disk (index order of the snapshot), active time %.
     pub disks: Vec<Series>,
@@ -190,6 +193,12 @@ fn record(h: &mut History, s: &Snapshot) {
     for (i, (_, busy, kernel, _)) in s.cpu.per_cpu.iter().enumerate() {
         h.per_cpu[i].push(*busy);
         h.per_cpu_kernel[i].push(*kernel);
+    }
+    h.per_node.resize(s.cpu.per_node.len(), Series::default());
+    h.per_node_kernel.resize(s.cpu.per_node.len(), Series::default());
+    for (i, (_, busy, kernel, _)) in s.cpu.per_node.iter().enumerate() {
+        h.per_node[i].push(*busy);
+        h.per_node_kernel[i].push(*kernel);
     }
     let m = &s.memory;
     h.memory.push(if m.total > 0 { m.in_use as f64 * 100.0 / m.total as f64 } else { 0.0 });

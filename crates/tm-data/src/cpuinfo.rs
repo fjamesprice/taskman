@@ -5,7 +5,7 @@ use windows::core::w;
 use windows::Win32::System::Power::{CallNtPowerInformation, ProcessorInformation};
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
 use windows::Win32::System::SystemInformation::{
-    GetLogicalProcessorInformationEx, RelationAll, RelationCache, RelationProcessorCore, RelationProcessorPackage, SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
+    GetLogicalProcessorInformationEx, RelationAll, RelationCache, RelationNumaNode, RelationProcessorCore, RelationProcessorPackage, SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
 };
 use windows::Win32::System::Threading::{IsProcessorFeaturePresent, PF_NX_ENABLED, PF_SECOND_LEVEL_ADDRESS_TRANSLATION, PF_VIRT_FIRMWARE_ENABLED};
 
@@ -23,8 +23,15 @@ pub struct CpuStatic {
     pub l2: u64,
     pub l3: u64,
     pub virtualization: Virtualization,
-    /// `TM_DASHBOARD_VIRTUAL_STATUS` 1: running as a guest (Virtual machine: Yes, no caches).
-    pub is_vm: bool,
+    /// `TM_DASHBOARD_VIRTUAL_STATUS` from `CheckVirtualStatus`: 1 guest, 2 root partition of the
+    /// Microsoft hypervisor, 3 VT-x/AMD-V on, 5/6 capable but off (5: Hyper-V support yes), 0
+    /// none.
+    pub status: u32,
+    /// In the root partition, `NtQuerySystemInformation(SystemHypervisorProcessorCountInformation)`:
+    /// (logical processors, cores) of the machine.
+    pub hypervisor: Option<(u32, u32)>,
+    /// `RelationNumaNode` entries (`RunTimeSettings::_GetProcessorCounts`).
+    pub nodes: u32,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -36,6 +43,16 @@ pub enum Virtualization {
 }
 
 impl Virtualization {
+    /// `AtmCpuView::GetVirtualizationState`: 2-3 Enabled, 4-6 Disabled, 0 Not capable (1, a
+    /// guest, hides the row).
+    pub fn of_status(status: u32) -> Self {
+        match status {
+            1..=3 => Virtualization::Enabled,
+            4..=6 => Virtualization::Disabled,
+            _ => Virtualization::NotCapable,
+        }
+    }
+
     /// String id: 34261 Enabled, 34262 Disabled, 34263 Not capable.
     pub fn string_id(self) -> u32 {
         match self {
@@ -63,6 +80,8 @@ pub fn cpu_static() -> CpuStatic {
                     let r = &p.Anonymous.Processor;
                     let groups = std::slice::from_raw_parts(r.GroupMask.as_ptr(), r.GroupCount as usize);
                     c.logical += groups.iter().map(|g| g.Mask.count_ones()).sum::<u32>();
+                } else if p.Relationship == RelationNumaNode {
+                    c.nodes += 1;
                 } else if p.Relationship == RelationCache {
                     let cache = &p.Anonymous.Cache;
                     match cache.Level {
@@ -90,13 +109,18 @@ pub fn cpu_static() -> CpuStatic {
         if CallNtPowerInformation(ProcessorInformation, None, 0, Some(ppi.as_mut_ptr() as *mut _), (n * std::mem::size_of::<Ppi>()) as u32).is_ok() {
             c.max_mhz = ppi[0].max_mhz;
         }
-        let status = virtual_status();
-        c.is_vm = status == 1;
-        c.virtualization = match status {
-            1..=4 => Virtualization::Enabled,
-            5 | 6 => Virtualization::Disabled,
-            _ => Virtualization::NotCapable,
-        };
+        c.status = virtual_status();
+        c.virtualization = Virtualization::of_status(c.status);
+        if c.status == 2 {
+            // SYSTEM_HYPERVISOR_PROCESSOR_COUNT_INFORMATION: logical processors, then cores
+            // (AtmCpuView::GetProcNumbers prints the second as Cores, the first as Logical
+            // processors).
+            let mut info = [0u32; 2];
+            let mut len = 0u32;
+            if tm_sys::nt::NtQuerySystemInformation(0x87, info.as_mut_ptr() as *mut _, 8, &mut len) >= 0 {
+                c.hypervisor = Some((info[0], info[1]));
+            }
+        }
     }
     c
 }
@@ -127,13 +151,21 @@ fn virtual_status() -> u32 {
             return 3;
         }
         // Server SKUs and SLAT-capable CPUs: 5 with NX, else 6; otherwise 6.
-        if IsProcessorFeaturePresent(PF_SECOND_LEVEL_ADDRESS_TRANSLATION).as_bool() && IsProcessorFeaturePresent(PF_NX_ENABLED).as_bool() {
+        if (is_server() || IsProcessorFeaturePresent(PF_SECOND_LEVEL_ADDRESS_TRANSLATION).as_bool()) && IsProcessorFeaturePresent(PF_NX_ENABLED).as_bool() {
             return 5;
         }
         return 6;
     }
     #[allow(unreachable_code)]
     0
+}
+
+/// `RunTimeSettings::IsServer`: the product type is a server or a domain controller.
+#[cfg(target_arch = "x86_64")]
+fn is_server() -> bool {
+    use windows::Win32::System::SystemInformation::OSVERSIONINFOEXW;
+    let mut v = OSVERSIONINFOEXW { dwOSVersionInfoSize: std::mem::size_of::<OSVERSIONINFOEXW>() as u32, ..Default::default() };
+    unsafe { tm_sys::nt::RtlGetVersion(&mut v as *mut _ as *mut _) >= 0 && (2..=3).contains(&v.wProductType) }
 }
 
 fn processor_name() -> String {

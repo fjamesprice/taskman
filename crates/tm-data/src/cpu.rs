@@ -96,8 +96,11 @@ pub struct CpuMonitorValues {
     pub utilization: f64,
     pub kernel: f64,
     pub speed_ghz: f64,
-    /// Per logical processor `(name "g,n", busy %, kernel %, parked)`.
+    /// Per logical processor `(name "node,index", busy %, kernel %, parked)`.
     pub per_cpu: Vec<(String, f64, f64, bool)>,
+    /// Per NUMA node, from its "node,_Total" instance `(name "node", busy %, kernel %, parked)`
+    /// (`UpdateNumaInstance` keeps those for the NUMA nodes charts).
+    pub per_node: Vec<(String, f64, f64, bool)>,
 }
 
 pub fn cpu_monitor_values(p: &ProcessorPcw) -> CpuMonitorValues {
@@ -117,17 +120,23 @@ pub fn cpu_monitor_values(p: &ProcessorPcw) -> CpuMonitorValues {
                 cur.v[pi::ACTUAL_FREQUENCY as usize].wrapping_sub(prev.v[pi::ACTUAL_FREQUENCY as usize]) as f64 / base as f64
             };
             out.speed_ghz = mhz / 1000.0;
+        } else if let Some(node) = cur.name.strip_suffix(",_Total") {
+            out.per_node.push((node.to_string(), busy, kernel, cur.v[pi::PARKING_STATUS as usize] != 0));
         } else if !cur.name.ends_with("_Total") {
             out.per_cpu.push((cur.name.clone(), busy, kernel, cur.v[pi::PARKING_STATUS as usize] != 0));
         }
     }
-    // Processor order ("group,number" compared as numbers), the order of the logical charts.
-    let key = |n: &str| {
-        let mut it = n.split(',').map(|p| p.parse::<u32>().unwrap_or(u32::MAX));
-        (it.next().unwrap_or(0), it.next().unwrap_or(0))
-    };
-    out.per_cpu.sort_by_key(|p| key(&p.0));
+    // Processor order ("node,index" compared as numbers), the order of the logical charts.
+    out.per_cpu.sort_by_key(|p| numa_id(&p.0));
+    out.per_node.sort_by_key(|p| numa_id(&p.0).0);
     out
+}
+
+/// The `_WDC_NUMA_ID` of a "Processor Information" instance name: (node, index in the node);
+/// `UpdateNumaInstance` reads the part before the comma as the NUMA node.
+pub fn numa_id(name: &str) -> (u32, u32) {
+    let mut it = name.split(',').map(|p| p.parse::<u32>().unwrap_or(u32::MAX));
+    (it.next().unwrap_or(0), it.next().unwrap_or(0))
 }
 
 /// DPC and interrupt ticks plus processor utility from the `_Total` instance, as

@@ -19,6 +19,7 @@ pub mod scale;
 pub mod scrollbars;
 pub mod shell;
 pub mod theme;
+pub mod tooltip;
 pub mod uia;
 pub mod vm;
 pub mod window;

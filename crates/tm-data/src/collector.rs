@@ -622,6 +622,7 @@ impl Collector {
             sys_cpu.kernel = v.kernel;
             sys_cpu.speed_ghz = v.speed_ghz;
             sys_cpu.per_cpu = v.per_cpu;
+            sys_cpu.per_node = v.per_node;
             sys_cpu.processor_utility = dpc.max_utility;
             if pcw_elapsed > 0 {
                 sys_cpu.dpc_isr_pct = dpc.fixed_ticks as f64 / pcw_elapsed as f64 * 100.0;

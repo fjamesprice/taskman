@@ -110,6 +110,8 @@ pub struct SystemCpu {
     pub kernel: f64,
     pub speed_ghz: f64,
     pub per_cpu: Vec<(String, f64, f64, bool)>,
+    /// Per NUMA node ("n,_Total"), the same fields.
+    pub per_node: Vec<(String, f64, f64, bool)>,
     /// `_Total` % Processor Utility for the interval.
     pub processor_utility: f64,
     /// DPC + ISR share of the machine for the interval (PCW), percent.
