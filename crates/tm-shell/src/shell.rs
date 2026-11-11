@@ -182,7 +182,20 @@ enum Ev {
     TitleLayout,
     DpiChanged,
     RunNewTask,
+    /// The Performance page's Copy (command bar, Ctrl+C).
+    PerfCopy,
+    /// Open Resource Monitor (command bar).
+    ResourceMonitor,
     Rendering,
+}
+
+/// The window as it was before the Performance page's summary view (`WdcMonitor` +0x1ec and
+/// +0x1e8 keep its size; the settings keep its rectangle).
+#[derive(Clone, Copy)]
+struct SnapSaved {
+    w: i32,
+    h: i32,
+    rect: RECT,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -273,6 +286,18 @@ struct Shell {
     first_frame_ms: Option<f64>,
     populated_ms: Option<f64>,
     data_count: u64,
+    /// The Performance page's ContentArea and its GridHost, which the summary view moves over
+    /// the whole window.
+    perf_host: Option<(Panel, FrameworkElement)>,
+    /// The summary view is on.
+    snap: Option<SnapSaved>,
+    /// The last left press on the Performance page (tick, client pixels) for double-clicks, and
+    /// whether it may start a window drag (not after a double-click, `WdcMonitor` +0x1f2).
+    last_press: Option<(u32, i32, i32)>,
+    may_drag: bool,
+    /// A summary-view drag under way: the cursor and window positions at the press, and whether
+    /// it passed the drag threshold.
+    drag: Option<(POINT, POINT, bool)>,
 }
 
 thread_local! {
@@ -484,6 +509,11 @@ pub fn run(cfg: Config) -> Result<i32> {
         first_frame_ms: None,
         populated_ms: None,
         data_count: 0,
+        perf_host: None,
+        snap: None,
+        last_press: None,
+        may_drag: false,
+        drag: None,
     };
     SHELL.with(|s| *s.borrow_mut() = Some(shell));
 
@@ -1030,8 +1060,15 @@ impl Shell {
                 // A transparent background makes the host hit-testable.
                 let hg: XGrid = host.cast()?;
                 hg.SetBackground(&tm_xaml::Windows::UI::Xaml::Media::SolidColorBrush::CreateInstanceWithColor(windows::UI::Color { A: 0, R: 0, G: 0, B: 0 })?)?;
+                let h7 = host_el.clone();
                 host_el.PointerPressed(&PointerEventHandler::new(move |_: Ref<IInspectable>, a: Ref<PointerRoutedEventArgs>| {
                     if let Some(p) = a.as_ref().and_then(|a| a.GetCurrentPoint(&h2).ok()).and_then(|p| p.Position().ok()) {
+                        // The summary view drags the window: keep the moves coming outside it.
+                        if window::snapped() {
+                            if let Some(ptr) = a.as_ref().and_then(|a| a.Pointer().ok()) {
+                                let _ = h7.CapturePointer(&ptr);
+                            }
+                        }
                         post(Ev::Pointer(PageId::Performance, PtrKind::Pressed, p.X, p.Y));
                     }
                     Ok(())
@@ -1076,9 +1113,27 @@ impl Shell {
                     post(Ev::Resize(PageId::Performance));
                     Ok(())
                 }))?;
+                // CopyDashboardReport and Open Resource Monitor (CommandKind 0x1d, 0x1e).
+                if let Ok(b) = find::<ButtonBase>(&root, "PerformancePage_CopyReportButton") {
+                    b.Click(&RoutedEventHandler::new(|_, _| {
+                        post(Ev::PerfCopy);
+                        Ok(())
+                    }))?;
+                }
+                if let Ok(b) = find::<ButtonBase>(&root, "PerformancePage_LaunchResourceMonitorButton") {
+                    b.Click(&RoutedEventHandler::new(|_, _| {
+                        post(Ev::ResourceMonitor);
+                        Ok(())
+                    }))?;
+                }
+                if let Ok(area) = find::<Panel>(&root, "ContentArea") {
+                    self.perf_host = Some((area, host.clone()));
+                }
                 let cpu_mode = crate::perf::CpuMode::from_setting(self.settings.get_u64("CpuMode"));
                 let kernel = self.settings.get_bool("DashboardKernelTimeOn").unwrap_or(false);
-                let mut pp = PerfPage::new(&self.gfx, &host, self.hwnd, self.mode == Mode::Dark, cpu_mode, kernel)?;
+                let charts_off = self.settings.get_bool("SidebarChartTurnedOff").unwrap_or(false);
+                let charts_override = self.settings.get_bool("SidebarChartDisableOverridden").unwrap_or(false);
+                let mut pp = PerfPage::new(&self.gfx, &host, self.hwnd, self.mode == Mode::Dark, cpu_mode, kernel, charts_off, charts_override)?;
                 pp.set_rate(self.rate);
                 Content::Perf(pp)
             }
@@ -1116,7 +1171,7 @@ impl Shell {
         tm_data::gpuinfo::set_temperatures_wanted(p == PageId::Performance);
         // AtmDashboard::OnNavigateTo -> OnWindowResize, before the page's next data.
         if let Some(Page { content: Content::Perf(pp), .. }) = self.pages.get_mut(&p) {
-            pp.window_resized();
+            pp.window_resized(None);
         }
         if let Some(pg) = self.pages.get(&p) {
             let bar = find::<FrameworkElement>(&pg.root, "CommandBar").ok().and_then(|b| b.cast().ok());
@@ -1662,12 +1717,178 @@ impl Shell {
         }
     }
 
+    /// Copy (`AtmDashboard::OnCopy`): the Performance page's report on the clipboard.
+    fn perf_copy(&mut self) {
+        let Some(Page { content: Content::Perf(pp), .. }) = self.pages.get(&PageId::Performance) else { return };
+        if let Some(text) = pp.copy_report() {
+            if let Err(e) = set_clipboard_text(self.hwnd, &text) {
+                log!("copy: {e}");
+            }
+        }
+    }
+
+    /// The keyboard focus is in a XAML text box (the filter box).
+    fn text_box_focused(&self) -> bool {
+        self.root
+            .XamlRoot()
+            .ok()
+            .and_then(|r| tm_xaml::Windows::UI::Xaml::Input::FocusManager::GetFocusedElement2(&r).ok())
+            .is_some_and(|f| f.cast::<TextBox>().is_ok())
+    }
+
+    /// A left press on the Performance page: whether it is the second press of a double-click
+    /// (the system's time and distance).
+    fn perf_double_click(&mut self) -> bool {
+        use windows::Win32::System::SystemInformation::GetTickCount;
+        use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
+        let mut pt = POINT::default();
+        let now = unsafe {
+            let _ = GetCursorPos(&mut pt);
+            GetTickCount()
+        };
+        let (cx, cy) = unsafe { (GetSystemMetrics(SM_CXDOUBLECLK), GetSystemMetrics(SM_CYDOUBLECLK)) };
+        let double = self.last_press.is_some_and(|(t, x, y)| now.wrapping_sub(t) <= unsafe { GetDoubleClickTime() } && (pt.x - x).abs() <= cx / 2 && (pt.y - y).abs() <= cy / 2);
+        self.last_press = if double { None } else { Some((now, pt.x, pt.y)) };
+        self.may_drag = !double;
+        double
+    }
+
+    /// A press in the summary view may become a drag of the window.
+    fn drag_start(&mut self) {
+        self.drag = None;
+        if self.snap.is_none() || !self.may_drag {
+            return;
+        }
+        let mut pt = POINT::default();
+        let mut wr = RECT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut pt);
+            let _ = GetWindowRect(self.hwnd, &mut wr);
+        }
+        self.drag = Some((pt, POINT { x: wr.left, y: wr.top }, false));
+    }
+
+    /// `WdcMonitor::DragMonitor`: the window follows the cursor once it has moved past the drag
+    /// threshold. True while dragging.
+    fn drag_move(&mut self) -> bool {
+        let Some((start, origin, active)) = self.drag else { return false };
+        let mut pt = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut pt);
+        }
+        let (dx, dy) = (pt.x - start.x, pt.y - start.y);
+        let past = active || unsafe { dx.abs() > GetSystemMetrics(SM_CXDRAG) || dy.abs() > GetSystemMetrics(SM_CYDRAG) };
+        if past {
+            self.drag = Some((start, origin, true));
+            unsafe {
+                let _ = SetWindowPos(self.hwnd, None, origin.x + dx, origin.y + dy, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+        }
+        past
+    }
+
+    /// `WdcMonitor::SnapMonitor` and `AtmDashboard::SnapDashboard`: into the summary view
+    /// showing `kind` (the sidebar, or the selected view's title and charts), or back. Going in,
+    /// the window keeps WS_THICKFRAME and WS_BORDER only, the XAML views are hidden and the page
+    /// fills the client area, and the window takes the part's width plus the frame around the
+    /// original's DirectUI host, and `CalculateSnapSize`'s height as its whole height. Coming
+    /// back restores the style, the views and the size.
+    fn toggle_snap(&mut self, kind: crate::perf::Snap) {
+        use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongPtrW, SetWindowLongPtrW, GWL_STYLE};
+        let hwnd = self.hwnd;
+        let Some(Page { content: Content::Perf(pp), .. }) = self.pages.get_mut(&PageId::Performance) else { return };
+        let mut wr = RECT::default();
+        unsafe {
+            let _ = GetWindowRect(hwnd, &mut wr);
+        }
+        let mut style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) };
+        let (cx, cy) = match self.snap.take() {
+            None => {
+                let s = window::scale_for(hwnd);
+                let px = |v: f32| (v * s).round() as i32;
+                let (part_w, part_h) = pp.snap_size(kind);
+                let (host_w, _) = pp.host_size();
+                let win_w = wr.right - wr.left;
+                self.snap = Some(SnapSaved { w: win_w, h: wr.bottom - wr.top, rect: wr });
+                style &= !0x004b_0000;
+                pp.set_snap(Some(kind));
+                (px(part_w) + win_w - px(host_w - 1.0), px(part_h))
+            }
+            Some(saved) => {
+                style |= 0x00cf_0000;
+                pp.set_snap(None);
+                (saved.w, saved.h)
+            }
+        };
+        let on = self.snap.is_some();
+        window::set_snap(on);
+        if let Err(e) = self.place_perf_host(on) {
+            log!("summary view: {e}");
+        }
+        self.last_press = None;
+        self.drag = None;
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWL_STYLE, style);
+            let _ = SetWindowPos(hwnd, None, 0, 0, cx, cy, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        // The WM_SIZE above found the shell borrowed.
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = GetClientRect(hwnd, &mut rc);
+        }
+        self.on_size(rc.right, rc.bottom);
+    }
+
+    /// The summary view's XAML side (`TMUpdateXamlViewsVisibility`): the title bar and the
+    /// navigation view (with the page's command bar) hidden, and the page's host moved over the
+    /// whole window, 1 px left of the client area as the page's host is 1 px left of the
+    /// original's DirectUI host.
+    fn place_perf_host(&self, snap: bool) -> Result<()> {
+        use tm_xaml::Windows::UI::Xaml::Controls::Canvas;
+        let Some((area, host)) = self.perf_host.clone() else { return Ok(()) };
+        let root: Panel = self.root.cast()?;
+        let el: UIElement = host.cast()?;
+        let (from, to) = if snap { (area, root) } else { (root, area) };
+        let kids = from.Children()?;
+        let mut i = 0u32;
+        if kids.IndexOf(&el, &mut i)? {
+            kids.RemoveAt(i)?;
+        }
+        to.Children()?.Append(&el)?;
+        XGrid::SetRowSpan(&host, if snap { 2 } else { 1 })?;
+        Canvas::SetZIndex(&el, if snap { 2 } else { 0 })?;
+        host.SetMargin(tm_xaml::Windows::UI::Xaml::Thickness { Left: if snap { -1.0 } else { 0.0 }, ..Default::default() })?;
+        let v = if snap { Visibility::Collapsed } else { Visibility::Visible };
+        self.title_bar.SetVisibility(v)?;
+        self.nav.SetVisibility(v)?;
+        Ok(())
+    }
+
+    /// WM_SIZE: the island fills the client area. Also called directly by a resize the shell
+    /// makes itself, whose WM_SIZE arrives while the shell is borrowed.
+    fn on_size(&mut self, w: i32, h: i32) {
+        self.caption_visuals();
+        unsafe {
+            let _ = SetWindowPos(self.island, None, 0, 0, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        self.glass.layout(self.hwnd);
+        // TmWindowProc: a resize while the Performance page shows reaches
+        // AtmDashboard::OnWindowResize.
+        if self.current == Some(PageId::Performance) {
+            if let Some(Page { content: Content::Perf(pp), .. }) = self.pages.get_mut(&PageId::Performance) {
+                pp.window_resized(Some(w));
+            }
+        }
+    }
+
     fn save_settings(&mut self) {
         if let Some(Page { content: Content::Details(l), .. }) = self.pages.get_mut(&PageId::Details) {
             let t = l.table_setting();
             self.settings.set_table(0, crate::listview::VARIANT, &t);
         }
-        if let Some(r) = window::normal_rect(self.hwnd) {
+        // In the summary view the saved position is the window's before it (`SnapMonitor` saves
+        // it with `PersistentSettings::UpdateSize`).
+        if let Some(r) = self.snap.map(|s| s.rect).or_else(|| window::normal_rect(self.hwnd)) {
             self.settings.set_full_position(tm_settings::Rect { left: r.left, top: r.top, right: r.right, bottom: r.bottom });
         }
         if let Err(e) = self.settings.save(&self.settings_path) {
@@ -1814,6 +2035,28 @@ impl Shell {
                 if p == PageId::Performance {
                     let hwnd = self.hwnd;
                     let mut change = None;
+                    // WdcMonitor::OnInput: the second press of a double-click switches the summary
+                    // view (instead of pressing what is under it); in the summary view a drag
+                    // moves the window (`DragMonitor`).
+                    let double = matches!(kind, PtrKind::Pressed) && self.perf_double_click();
+                    if double {
+                        let target = match self.pages.get(&p) {
+                            Some(Page { content: Content::Perf(pp), .. }) => pp.snap_target(x),
+                            _ => return,
+                        };
+                        self.toggle_snap(target);
+                        return;
+                    }
+                    match kind {
+                        PtrKind::Pressed => self.drag_start(),
+                        PtrKind::Moved => {
+                            if self.drag_move() {
+                                return;
+                            }
+                        }
+                        PtrKind::Released => self.drag = None,
+                        _ => {}
+                    }
                     if let Some(Page { content: Content::Perf(pp), .. }) = self.pages.get_mut(&p) {
                         match kind {
                             PtrKind::Pressed => pp.pointer_pressed(x, y),
@@ -1825,6 +2068,13 @@ impl Shell {
                         }
                     }
                     match change {
+                        Some(crate::perf::PerfChange::Copy) => self.perf_copy(),
+                        Some(crate::perf::PerfChange::Snap(s)) => self.toggle_snap(s),
+                        Some(crate::perf::PerfChange::Graphs { turned_off, overridden }) => {
+                            self.settings.set_bool("SidebarChartTurnedOff", turned_off);
+                            self.settings.set_bool("SidebarChartDisableOverridden", overridden);
+                            self.save_settings();
+                        }
                         Some(crate::perf::PerfChange::CpuMode(m)) => {
                             self.settings.set_u64("CpuMode", m as u64);
                             self.save_settings();
@@ -2052,6 +2302,8 @@ impl Shell {
                 self.update_filter_rect();
             }
             Ev::RunNewTask => run_file_dialog(self.hwnd),
+            Ev::PerfCopy => self.perf_copy(),
+            Ev::ResourceMonitor => launch_resource_monitor(),
             Ev::Rendering => {
                 if self.first_frame_ms.is_none() {
                     let t = log::since_start_ms();
@@ -2543,7 +2795,47 @@ fn handle_accelerator(msg: &MSG) -> bool {
         with_shell(|sh| sh.pump.refresh_now());
         return true;
     }
+    // WdcMonitor::OnInput: Ctrl+C on the Performance page copies its report (a text box keeps
+    // its own Ctrl+C).
+    if ctrl && !down(VK_MENU.0) && vk == u16::from(b'C') && with_shell(|sh| sh.current == Some(PageId::Performance) && !sh.text_box_focused()).unwrap_or(false) {
+        post(Ev::PerfCopy);
+        return true;
+    }
     false
+}
+
+/// `WdcMonitor::OnLaunchExe`: Resource Monitor through the shell, as the original starts it.
+fn launch_resource_monitor() {
+    use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_DOENVSUBST, SHELLEXECUTEINFOW};
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_DOENVSUBST,
+        lpVerb: windows::core::w!("open"),
+        lpFile: windows::core::w!("%systemroot%\\system32\\resmon.exe"),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    unsafe {
+        if let Err(e) = ShellExecuteExW(&mut info) {
+            log!("resmon: {e}");
+        }
+    }
+}
+
+/// `AtmBaseView::OnCopy`: the report as CF_UNICODETEXT, through a stream on an HGLOBAL as the
+/// original writes it (the text without its terminating null).
+fn set_clipboard_text(hwnd: HWND, text: &[u16]) -> Result<()> {
+    use windows::Win32::System::Com::StructuredStorage::{CreateStreamOnHGlobal, GetHGlobalFromStream};
+    use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
+    unsafe {
+        let stream = CreateStreamOnHGlobal(HGLOBAL::default(), false)?;
+        stream.Write(text.as_ptr() as *const _, (text.len() * 2) as u32, None).ok()?;
+        OpenClipboard(Some(hwnd))?;
+        let _ = EmptyClipboard();
+        let r = GetHGlobalFromStream(&stream).and_then(|h| SetClipboardData(13, Some(HANDLE(h.0))).map(|_| ()));
+        let _ = CloseClipboard();
+        r
+    }
 }
 
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -2552,20 +2844,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             WM_NCCALCSIZE => window::nc_calc_size(hwnd, wp, lp),
             WM_NCHITTEST => window::nc_hit_test(hwnd, wp, lp),
             WM_SIZE => {
-                with_shell(|sh| sh.caption_visuals());
                 let w = (lp.0 & 0xffff) as i32;
                 let h = ((lp.0 >> 16) & 0xffff) as i32;
-                with_shell(|sh| {
-                    let _ = SetWindowPos(sh.island, None, 0, 0, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
-                    sh.glass.layout(sh.hwnd);
-                    // TmWindowProc: a resize while the Performance page shows reaches
-                    // AtmDashboard::OnWindowResize.
-                    if sh.current == Some(PageId::Performance) {
-                        if let Some(Page { content: Content::Perf(pp), .. }) = sh.pages.get_mut(&PageId::Performance) {
-                            pp.window_resized();
-                        }
-                    }
-                });
+                with_shell(|sh| sh.on_size(w, h));
                 LRESULT(0)
             }
             WM_MEASUREITEM if wp.0 == 0 => {
@@ -2582,6 +2863,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 }
                 DefWindowProcW(hwnd, msg, wp, lp)
             }
+            // The summary view has no minimum size of its own (observed: the original's takes
+            // 100 x 100).
+            WM_GETMINMAXINFO if window::snapped() => DefWindowProcW(hwnd, msg, wp, lp),
             WM_GETMINMAXINFO => {
                 let mmi = &mut *(lp.0 as *mut MINMAXINFO);
                 let (w, h) = window::min_track_size(hwnd);

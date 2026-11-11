@@ -25,6 +25,10 @@ pub const CLASS_NAME: PCWSTR = w!("TaskmanWindow");
 pub const TITLE_BAR_DIP: f32 = 52.0;
 
 thread_local! {
+    /// The Performance page's summary view: the window has the standard frame without a caption
+    /// (`WdcMonitor::SnapMonitor` clears WS_DLGFRAME, WS_SYSMENU and the boxes), so the
+    /// non-client area is Windows' own and the glass windows are hidden.
+    static SNAP: Cell<bool> = const { Cell::new(false) };
     /// Filter box rectangle in parent client pixels; title-bar hits outside it are drag area.
     static FILTER_RECT: Cell<RECT> = const { Cell::new(RECT { left: 0, top: 0, right: 0, bottom: 0 }) };
     static MAIN: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
@@ -285,11 +289,28 @@ pub fn is_maximized(hwnd: HWND) -> bool {
     unsafe { IsZoomed(hwnd).as_bool() }
 }
 
+pub fn set_snap(on: bool) {
+    SNAP.with(|c| c.set(on));
+    // The frame's top band: DWM's caption colour (dark #202020) in the summary view, as the
+    // original's shows; none (the XAML title bar paints it) otherwise.
+    let hwnd = MAIN.with(|c| c.get());
+    let color: u32 = if on { 0xFFFF_FFFF } else { 0xFFFF_FFFE };
+    let m = MARGINS { cxLeftWidth: 0, cxRightWidth: 0, cyTopHeight: if on { 0 } else { 1 }, cyBottomHeight: 0 };
+    unsafe {
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, &color as *const _ as *const _, 4);
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &m);
+    }
+}
+
+pub fn snapped() -> bool {
+    SNAP.with(|c| c.get())
+}
+
 /// WM_NCCALCSIZE: keep the standard left/right/bottom frame, remove the caption and top
 /// border so the client area (and the island) reaches the top edge.
 pub unsafe fn nc_calc_size(hwnd: HWND, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
-        if wp.0 == 0 {
+        if wp.0 == 0 || snapped() {
             return DefWindowProcW(hwnd, WM_NCCALCSIZE, wp, lp);
         }
         let params = &mut *(lp.0 as *mut NCCALCSIZE_PARAMS);
@@ -332,7 +353,7 @@ pub fn caption_hit(hwnd: HWND, pt: POINT) -> Option<u32> {
 pub unsafe fn nc_hit_test(hwnd: HWND, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         let dfl = DefWindowProcW(hwnd, WM_NCHITTEST, wp, lp);
-        if dfl.0 as u32 != HTCLIENT {
+        if dfl.0 as u32 != HTCLIENT || snapped() {
             return dfl;
         }
         let mut pt = POINT { x: (lp.0 & 0xffff) as i16 as i32, y: ((lp.0 >> 16) & 0xffff) as i16 as i32 };
@@ -421,6 +442,12 @@ impl Glass {
     /// Positions the windows around the filter box (client pixels of the main window).
     pub fn layout(&self, main: HWND) {
         unsafe {
+            if snapped() {
+                for h in self.windows.iter().chain([&self.filter]) {
+                    let _ = ShowWindow(*h, SW_HIDE);
+                }
+                return;
+            }
             let mut rc = RECT::default();
             let _ = GetClientRect(main, &mut rc);
             let title = (TITLE_BAR_DIP * scale_for(main)).round() as i32;

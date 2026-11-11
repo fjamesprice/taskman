@@ -162,7 +162,7 @@ fn virtual_status() -> u32 {
 
 /// `RunTimeSettings::IsServer`: the product type is a server or a domain controller.
 #[cfg(target_arch = "x86_64")]
-fn is_server() -> bool {
+pub fn is_server() -> bool {
     use windows::Win32::System::SystemInformation::OSVERSIONINFOEXW;
     let mut v = OSVERSIONINFOEXW { dwOSVersionInfoSize: std::mem::size_of::<OSVERSIONINFOEXW>() as u32, ..Default::default() };
     unsafe { tm_sys::nt::RtlGetVersion(&mut v as *mut _ as *mut _) >= 0 && (2..=3).contains(&v.wProductType) }

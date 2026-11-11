@@ -153,6 +153,15 @@ impl CpuMode {
     }
 }
 
+/// The summary view (`WdcMonitor::SnapMonitor`, `AtmDashboard::SnapDashboard`): the window shows
+/// only the sidebar (a double-click in it, or Summary view on its menu) or only the selected
+/// view's title and charts (a double-click on the view, or Graph summary view).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Snap {
+    Sidebar,
+    Tables,
+}
+
 /// A chart to draw this frame: key, rectangle in DIPs, what to draw.
 struct ChartJob {
     key: String,
@@ -221,7 +230,7 @@ pub struct PerfPage {
     /// (`AtmDashboard::OnWindowResize`, also called by `OnNavigateTo`): their adapter names have
     /// the width `GetAvailableSideBarTextWidth` gives; an entry added since keeps its text's
     /// width until the next one.
-    sized: std::collections::HashSet<(Kind, u64)>,
+    sized: HashMap<(Kind, u64), f32>,
     /// Signal strength icons (Taskmgr.exe 30658-30663) drawn over the page background, per bar
     /// count, scale and background.
     icons: HashMap<(u8, u32, u32), ID2D1Bitmap1>,
@@ -279,13 +288,38 @@ pub struct PerfPage {
     tb_over: Option<(f32, f32)>,
     /// Width of the navigation pane while it lies over the page (DIPs from the window's left).
     overlay: Option<f32>,
+    /// The summary view, while the window shows it.
+    snap: Option<Snap>,
+    /// Hide graphs (`AtmDashboard::ToggleSidebarCharts`): the sidebar shows a dot per entry
+    /// instead of its chart. `SidebarChartTurnedOff` (DAT_14052ec6c), the automatic switch-off
+    /// (DAT_14053454e: a server, or more than 12 entries at start) and `SidebarChartDisableOverridden`
+    /// (DAT_14052ec6d), which keeps the automatic switch-off away once the user turned the graphs on.
+    charts_turned_off: bool,
+    charts_auto_off: bool,
+    charts_override: bool,
+    /// `CreateSidebar` has looked at the entry count.
+    charts_checked: bool,
+    /// The GPU entries that show their dot while the graphs are hidden (see `dotted`).
+    gpu_dots: std::collections::HashSet<u64>,
+    /// The dot icons (Taskmgr.exe PNG resources 31213-31240) by resource id.
+    dots: HashMap<u32, Option<ID2D1Bitmap1>>,
+    /// Bottom of the view's charts in the last layout (chartAndTitle's height, `CalculateSnapSize`).
+    chart_bottom: f32,
     dirty: bool,
 }
 
-/// A setting changed from the page's context menus, for the shell to save.
+/// A setting changed from the page's context menus, for the shell to save, or a command for the
+/// shell to carry out.
 pub enum PerfChange {
     CpuMode(CpuMode),
     KernelTimes(bool),
+    /// Copy (30445): the shell puts `copy_report` on the clipboard.
+    Copy,
+    /// Summary view (30552) or Graph summary view (30557): `SnapMonitor` with that part.
+    Snap(Snap),
+    /// Show graphs (30553) or Hide graphs (30555): the new `SidebarChartTurnedOff` and
+    /// `SidebarChartDisableOverridden`.
+    Graphs { turned_off: bool, overridden: bool },
 }
 
 /// What `details` gives the view: title, resource name, the dynamic values (rows, or columns
@@ -368,7 +402,8 @@ fn pct(v: f64) -> String {
 }
 
 impl PerfPage {
-    pub fn new(gfx: &Gfx, host: &FrameworkElement, main: windows::Win32::Foundation::HWND, dark: bool, cpu_mode: CpuMode, kernel_times: bool) -> Result<Self> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(gfx: &Gfx, host: &FrameworkElement, main: windows::Win32::Foundation::HWND, dark: bool, cpu_mode: CpuMode, kernel_times: bool, charts_turned_off: bool, charts_override: bool) -> Result<Self> {
         let bar_host = crate::scrollbars::BarHost::new(main).ok();
         let bars = bar_host.as_ref().map(|h| crate::scrollbars::ScrollBars::new(h.hwnd, dark));
         Ok(PerfPage {
@@ -426,8 +461,99 @@ impl PerfPage {
             sb_over: None,
             tb_over: None,
             overlay: None,
+            snap: None,
+            charts_turned_off,
+            charts_auto_off: false,
+            charts_override,
+            charts_checked: false,
+            gpu_dots: Default::default(),
+            dots: HashMap::new(),
+            chart_bottom: 0.0,
             dirty: true,
         })
+    }
+
+    /// The sidebar shows dots instead of charts.
+    fn charts_off(&self) -> bool {
+        self.charts_turned_off || self.charts_auto_off
+    }
+
+    /// An entry shows its dot: with the graphs hidden, except a GPU entry made after the last
+    /// toggle (`AtmGpuView::ToggleSidebarCharts` only switches the entries that exist, and at
+    /// start `CreateSidebar` hides the graphs before the GPU entries are made: observed, the
+    /// original starts with the GPU charts shown and dots everywhere else).
+    fn dotted(&self, e: &Entry) -> bool {
+        self.charts_off() && (e.kind != Kind::Gpu || self.gpu_dots.contains(&e.key))
+    }
+
+    /// Show graphs / Hide graphs (`ToggleSidebarCharts(true)`): an automatic switch-off is
+    /// overridden for good, otherwise the user's choice flips.
+    fn toggle_graphs(&mut self) -> PerfChange {
+        if self.charts_auto_off {
+            self.charts_override = true;
+        } else {
+            self.charts_turned_off = !self.charts_turned_off;
+        }
+        self.charts_auto_off = false;
+        self.gpu_dots = if self.charts_off() { self.entries.iter().filter(|e| e.kind == Kind::Gpu).map(|e| e.key).collect() } else { Default::default() };
+        self.rebuild_entries();
+        PerfChange::Graphs { turned_off: self.charts_turned_off, overridden: self.charts_override }
+    }
+
+    fn rebuild_entries(&mut self) {
+        if let Some(d) = self.data.clone() {
+            self.set_data(d);
+        }
+        self.dirty = true;
+    }
+
+    pub fn snap(&self) -> Option<Snap> {
+        self.snap
+    }
+
+    /// The page host's size in DIPs.
+    pub fn host_size(&self) -> (f32, f32) {
+        self.surface.size()
+    }
+
+    /// The part a double-click at (x, y) snaps to: the sidebar when it is shown and the point
+    /// is in it (`SnapDashboard`: `IsDescendent(performancetab_graphs, element)`).
+    pub fn snap_target(&self, x: f32) -> Snap {
+        match self.snap {
+            Some(s) => s,
+            None if x < TB_X => Snap::Sidebar,
+            None => Snap::Tables,
+        }
+    }
+
+    pub fn set_snap(&mut self, s: Option<Snap>) {
+        if self.snap != s {
+            self.snap = s;
+            self.hover = None;
+            self.sb_scroll = 0.0;
+            self.tb_scroll = 0.0;
+            self.tb_vscroll = 0.0;
+            self.tip.hide();
+            self.dirty = true;
+        }
+    }
+
+    /// `CalculateSnapSize` for a part, from the last layout: its width, and the height of its
+    /// content (the sidebar's entries, or chartAndTitle) plus 35 when that fits in the part,
+    /// else the part's height (DIPs). The sidebar part is 218 wide; the tables part is the rest
+    /// of the original's DirectUI host, which starts 1 px right of this page's host.
+    pub fn snap_size(&self, s: Snap) -> (f32, f32) {
+        let (w, h) = self.surface.size();
+        match s {
+            Snap::Sidebar => {
+                let entries: f32 = self.entries.iter().map(|e| entry_h(e, self.dotted(e))).sum();
+                (SB_W, if entries <= h { entries + 35.0 } else { h })
+            }
+            Snap::Tables => {
+                let content = self.chart_bottom;
+                (w - TB_X, if content <= h { content + 35.0 } else { h })
+            }
+        }
     }
 
     /// `_SetNextScale`: at the Low and Paused speeds the scale goes straight to its target.
@@ -502,8 +628,19 @@ impl PerfPage {
                 }
             }
         }
+        if !self.charts_checked {
+            // AtmDashboard::CreateSidebar: unless overridden, a server or more than 12 entries
+            // (disks, network adapters, GPUs, CPU and memory) start with the graphs hidden.
+            self.charts_checked = true;
+            let n = d.snap.disks.len() + d.snap.network.adapters.len() + d.snap.gpu.adapters.len() + 2;
+            #[cfg(target_arch = "x86_64")]
+            let server = tm_data::cpuinfo::is_server();
+            #[cfg(not(target_arch = "x86_64"))]
+            let server = false;
+            self.charts_auto_off = !self.charts_override && (server || n > 12);
+        }
         let was = self.entries.get(self.selected).map(|e| (e.kind, e.key));
-        self.entries = build_entries(&d, &self.disks, &self.net_sb_scales, &self.nf);
+        self.entries = build_entries(&d, &self.disks, &self.net_sb_scales, &self.nf, self.charts_off());
         // The selection stays on its resource; a network view whose adapter went away shows the
         // first connected adapter (`ShowActiveNetwork`), else the CPU (`AutoSwitchToCpuView`).
         self.selected = match was {
@@ -547,8 +684,12 @@ impl PerfPage {
 
     /// `AtmDashboard::OnWindowResize` (the window resized while the page shows, or the page
     /// navigated to): `UpdateSideBarWidth` sizes the adapter names of the entries there now.
-    pub fn window_resized(&mut self) {
-        self.sized.extend(self.entries.iter().filter(|e| e.adapter_line).map(|e| (e.kind, e.key)));
+    /// `width` is the client width in pixels for a resize (the summary view sizes the names to
+    /// it), None for a navigation.
+    pub fn window_resized(&mut self, width: Option<i32>) {
+        let scale = self.surface.scale.max(1.0);
+        let w = sidebar_text_width(scale, width.filter(|_| self.snap.is_some()));
+        self.sized.extend(self.entries.iter().filter(|e| e.adapter_line).map(|e| ((e.kind, e.key), w)));
         self.dirty = true;
     }
 
@@ -567,7 +708,7 @@ impl PerfPage {
             .iter()
             .enumerate()
             .map(|(i, e)| {
-                let h = entry_h(e);
+                let h = entry_h(e, self.dotted(e));
                 let r = rect(BTN_X, y, BTN_X + self.entry_w.get(i).copied().unwrap_or(BTN_W), y + h);
                 y += h;
                 r
@@ -575,9 +716,27 @@ impl PerfPage {
             .collect()
     }
 
+    /// The sidebar viewer's right edge: 210 px from the sidebar's left, or in the sidebar's
+    /// summary view the page's (`SnapDashboard` makes the sidebar as wide as it can be).
+    fn sb_view_r(&self) -> f32 {
+        match self.snap {
+            Some(Snap::Sidebar) => self.surface.size().0,
+            _ => SB_VIEW_R,
+        }
+    }
+
+    /// The tables page's left edge: after the sidebar, or in the view's summary view where the
+    /// original's DirectUI host starts (the sidebar is not laid out).
+    fn tb_x(&self) -> f32 {
+        match self.snap {
+            Some(Snap::Tables) => SB_X,
+            _ => TB_X,
+        }
+    }
+
     fn hit(&self, x: f32, y: f32) -> Option<usize> {
         let bar = if self.sb_over.is_some() { self.bar_dip() } else { 0.0 };
-        if x < SB_X || x >= SB_VIEW_R - bar || y < BTN_Y {
+        if self.snap == Some(Snap::Tables) || x < SB_X || x >= self.sb_view_r() - bar || y < BTN_Y {
             return None;
         }
         self.entry_rects().iter().position(|r| x >= r.left && x < r.right && y >= r.top && y < r.bottom)
@@ -691,7 +850,7 @@ impl PerfPage {
     /// tables page does not scroll sideways with the wheel.
     pub fn wheel(&mut self, delta: i16, x: f32) {
         use windows::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETWHEELSCROLLLINES, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS};
-        let tables = x >= TB_X;
+        let tables = x >= self.tb_x() && self.snap != Some(Snap::Sidebar);
         let Some((view, content)) = (if tables { self.tb_vover } else { self.sb_over }) else { return };
         let mut n = 3u32;
         unsafe {
@@ -731,6 +890,8 @@ impl PerfPage {
 
     /// Places the bars over the page (main-window client pixels) after a layout.
     fn update_bars(&mut self, w: f32, h: f32) {
+        let sb_r = self.sb_view_r();
+        let tb_x = self.tb_x();
         let (Some(host), Some(bars)) = (self.bar_host.as_mut(), self.bars.as_mut()) else { return };
         let Some(origin) = windows::core::Interface::cast::<tm_xaml::Windows::UI::Xaml::UIElement>(self.surface.host())
             .ok()
@@ -746,12 +907,12 @@ impl PerfPage {
         let r = |l: f32, tp: f32, rt: f32, b: f32| windows::Win32::Foundation::RECT { left: px(l), top: px(tp), right: px(rt), bottom: px(b) };
         // The sidebar's bar: the viewer's right 17 px, from its top to the page bottom.
         let v = self.sb_over.map(|(view, content)| {
-            let rc = r(SB_VIEW_R - t as f32 / s, BTN_Y, SB_VIEW_R, h);
+            let rc = r(sb_r - t as f32 / s, BTN_Y, sb_r, h);
             (rc, (px(self.sb_scroll), px(view).max(1), px(content) - 1))
         });
         // The tables page's bar: under its viewer (17 px in) along the page bottom.
         let hb = self.tb_over.map(|(view, content)| {
-            let rc = r(TB_X + PAD_L, h - t as f32 / s, w, h);
+            let rc = r(tb_x + PAD_L, h - t as f32 / s, w, h);
             (rc, (px(self.tb_scroll), px(view).max(1), px(content) - 1))
         });
         bars.place(v, hb, self.visible);
@@ -834,7 +995,12 @@ impl PerfPage {
     /// setting the shell should save.
     pub fn context_menu(&mut self, hwnd: windows::Win32::Foundation::HWND, x: f32, y: f32) -> Option<PerfChange> {
         use crate::menus::{self, State};
-        let sidebar = x >= SB_X && x < TB_X;
+        // DashboardContextMenu: the sidebar's menu when the click is inside the shown sidebar.
+        let sidebar = match self.snap {
+            Some(Snap::Sidebar) => true,
+            Some(Snap::Tables) => false,
+            None => x >= SB_X && x < TB_X,
+        };
         let id = if sidebar {
             30207
         } else if tm_sys::feature::configured_state(57481746) == tm_sys::feature::ConfiguredState::Enabled {
@@ -860,6 +1026,7 @@ impl PerfPage {
         let ci = self.chart_info;
         let in_chart = x > ci.left && x < ci.right && y > ci.top && y < ci.bottom;
         let (mode, kernel) = (self.cpu_mode, self.kernel_times);
+        let (snapped, charts_off) = (self.snap.is_some(), self.charts_off());
         let view_ids = [30446u32, 30447, 30448, 30449, 41029, 48448];
         let current_view = match kind {
             Kind::Cpu => 30446,
@@ -887,15 +1054,17 @@ impl PerfPage {
                 41030 | 41031 => State::HIDE,
                 30550 if kind == Kind::Cpu && in_chart => State { checked: kernel, ..State::SHOW },
                 30550 => State::HIDE,
-                30557 => State::SHOW,
+                // Graph summary view and the sidebar's Summary view: checked in the summary view.
+                30557 | 30552 => State { checked: snapped, ..State::SHOW },
                 30449 if !has(Kind::Network) => State::DISABLED,
                 41029 if !has_gpu => State::DISABLED,
                 48448 if no_npu => State::DISABLED,
                 c if view_ids.contains(&c) => radio(c == current_view),
                 30551 if kind == Kind::Network => State::SHOW,
                 30551 => State::HIDE,
-                // Sidebar menu: Show graphs is removed while the graphs show.
-                30553 => State::HIDE,
+                // Sidebar menu: Show graphs while the graphs are hidden, else Hide graphs.
+                30553 if !charts_off => State::HIDE,
+                30555 if charts_off => State::HIDE,
                 _ => State::SHOW,
             }
         };
@@ -925,6 +1094,14 @@ impl PerfPage {
             self.kernel_times = !self.kernel_times;
             self.dirty = true;
             return Some(PerfChange::KernelTimes(self.kernel_times));
+        }
+        match cmd {
+            30445 => return Some(PerfChange::Copy),
+            // SnapMonitor with chartInfo (the view) or the sidebar.
+            30557 => return Some(PerfChange::Snap(Snap::Tables)),
+            30552 => return Some(PerfChange::Snap(Snap::Sidebar)),
+            30553 | 30555 => return Some(self.toggle_graphs()),
+            _ => {}
         }
         // SwitchDashboardView(4, ..., adapter view): with feature 57481746 GPU selects the first
         // adapter that is not an NPU, NPU the first NPU (`UpdateSidebarFocusForHardwareType`);
@@ -963,21 +1140,32 @@ impl PerfPage {
         let h_full = h;
         let scale = self.surface.scale.max(1.0);
         let sized = self.sized.clone();
-        let name_w = |e: &Entry| sized.contains(&(e.kind, e.key)).then(|| sidebar_text_width(scale));
+        let name_w = |e: &Entry| sized.get(&(e.kind, e.key)).copied();
         let dpi = (96.0 * scale).round() as u32;
         // Overflow: the sidebar scrolls when its entries are taller than the viewer (7 px
         // down to the page bottom), and its entries then leave room for the bar; each entry is
         // as wide as the viewer allows or as its text needs (80 px in, 9 px padding).
+        // In a summary view only one part is laid out: the sidebar over the whole page, or the
+        // tables page from the host's left.
+        let snap = self.snap;
+        let sb_shown = snap != Some(Snap::Tables);
+        let tb_shown = snap != Some(Snap::Sidebar);
+        let sb_view_r = self.sb_view_r();
+        let tb_x = self.tb_x();
+        let dots: Vec<bool> = self.entries.iter().map(|e| self.dotted(e)).collect();
+        // With the graphs hidden the text follows the dot element (measured 38 px further left).
+        let text_x = |dot: bool| if dot { SB_TEXT_X - 38.0 } else { SB_TEXT_X };
         let bar = self.bar_dip();
         let sb_view = (h - BTN_Y).max(0.0);
-        let sb_content: f32 = self.entries.iter().map(entry_h).sum();
-        self.sb_over = (sb_content > sb_view).then_some((sb_view, sb_content));
+        let sb_content: f32 = self.entries.iter().zip(&dots).map(|(e, d)| entry_h(e, *d)).sum();
+        self.sb_over = (sb_shown && sb_content > sb_view).then_some((sb_view, sb_content));
         self.sb_scroll = self.sb_scroll.clamp(0.0, (sb_content - sb_view).max(0.0));
-        let avail = BTN_W - if self.sb_over.is_some() { bar } else { 0.0 };
+        let avail = sb_view_r - BTN_X - (SB_VIEW_R - BTN_X - BTN_W) - if self.sb_over.is_some() { bar } else { 0.0 };
         let entries = std::mem::take(&mut self.entries);
         self.entry_w = entries
             .iter()
-            .map(|e| {
+            .zip(&dots)
+            .map(|(e, dot)| {
                 let mut col = self.measure(gfx, &e.name, 16.0);
                 for (k, l) in e.lines.iter().enumerate() {
                     let lw: f32 = match name_w(e) {
@@ -986,13 +1174,13 @@ impl PerfPage {
                     };
                     col = col.max(lw);
                 }
-                avail.max((SB_TEXT_X + col.ceil() + 9.0).ceil())
+                avail.max((text_x(*dot) + col.ceil() + 9.0).ceil())
             })
             .collect();
         self.entries = entries;
         // The tables page keeps detailInfo's 402 px and scrolls under its viewer (17 px in).
-        let tb_view = (w - TB_X - PAD_L).max(0.0);
-        self.tb_over = (tb_view < MIN_CONTENT_W).then_some((tb_view, MIN_CONTENT_W));
+        let tb_view = (w - tb_x - PAD_L).max(0.0);
+        self.tb_over = (tb_shown && tb_view < MIN_CONTENT_W).then_some((tb_view, MIN_CONTENT_W));
         self.tb_scroll = self.tb_scroll.clamp(0.0, (MIN_CONTENT_W - tb_view).max(0.0));
         let tb_h = h - if self.tb_over.is_some() { bar } else { 0.0 };
         let sb_bar = self.sb_over.is_some();
@@ -1011,33 +1199,44 @@ impl PerfPage {
         // Sidebar.
         let rects = self.entry_rects();
         let entries = std::mem::take(&mut self.entries);
+        let mut sb_images: Vec<(D2D_RECT_F, ID2D1Bitmap1)> = Vec::new();
         for (i, (e, r)) in entries.iter().zip(&rects).enumerate() {
-            if r.bottom <= BTN_Y || r.top >= h {
+            if !sb_shown || r.bottom <= BTN_Y || r.top >= h {
                 continue;
             }
             if i == self.selected || self.hover == Some(i) {
-                fills.push((rect(r.left, r.top, r.right.min(SB_VIEW_R), r.bottom), sel_fill));
+                fills.push((rect(r.left, r.top, r.right.min(sb_view_r), r.bottom), sel_fill));
             }
-            let ch = chart_h(e);
-            jobs.push(ChartJob {
-                key: format!("sb{i}"),
-                r: rect(r.left + 10.0, r.top + 10.0, r.left + 70.0, r.top + 10.0 + ch),
-                kind: e.kind,
-                sidebar: true,
-                data: e.series,
-                second: e.second.map(|s| (s, false)),
-                max: e.max,
-                reference: e.reference.clone(),
-            });
-            let tx = r.left + SB_TEXT_X;
+            if dots[i] {
+                // The entry's dot (`DotIconStyle`: 16 x 16, 5 px down in the button's padding).
+                let inactive = e.kind == Kind::Network && self.data.as_ref().and_then(|d| d.snap.network.adapters.get(e.slot)).is_some_and(|a| !a.connected);
+                if let Some(b) = self.dot(gfx, dot_id(e.kind, inactive, pal.mode)) {
+                    let x = ((r.left + 10.0) * scale).round() / scale;
+                    let y = ((r.top + 10.0) * scale).round() / scale;
+                    sb_images.push((rect(x, y, x + 16.0, y + 16.0), b));
+                }
+            } else {
+                let ch = chart_h(e);
+                jobs.push(ChartJob {
+                    key: format!("sb{i}"),
+                    r: rect(r.left + 10.0, r.top + 10.0, r.left + 70.0, r.top + 10.0 + ch),
+                    kind: e.kind,
+                    sidebar: true,
+                    data: e.series,
+                    second: e.second.map(|s| (s, false)),
+                    max: e.max,
+                    reference: e.reference.clone(),
+                });
+            }
+            let tx = r.left + text_x(dots[i]);
             // The value lines are drawn 1 px right of their elements (measured).
-            texts.push(Text::new(&e.name, 16.0, tx, r.top + 5.0, SB_VIEW_R, primary));
+            texts.push(Text::new(&e.name, 16.0, tx, r.top + 5.0, sb_view_r, primary));
             let mut y = r.top + 5.0 + 21.0;
             for (k, line) in e.lines.iter().enumerate() {
                 let mut x = tx + 1.0;
                 for (s, pad) in line {
                     x += pad;
-                    let mut t = Text::new(s, 12.0, x, y, SB_VIEW_R, secondary);
+                    let mut t = Text::new(s, 12.0, x, y, sb_view_r, secondary);
                     if let (Some(nw), 0, true) = (name_w(e), k, e.adapter_line) {
                         // A sized adapter name ends in an ellipsis at its element's edge.
                         t.r = tx + nw;
@@ -1054,12 +1253,15 @@ impl PerfPage {
         let sidebar_items = (texts.len(), jobs.len(), fills.len());
 
         // Selected resource.
-        let left = TB_X + PAD_L - self.tb_scroll;
+        let left = tb_x + PAD_L - self.tb_scroll;
         let mut right = if self.tb_over.is_some() { left + MIN_CONTENT_W - PAD_R } else { (w - PAD_R).max(left + 100.0) };
         let h = tb_h;
         self.tb_vover = None;
-        if let (Some(e), Some(d)) = (self.entries.get(self.selected).cloned(), self.data.clone()) {
+        if let (true, Some(e), Some(d)) = (tb_shown, self.entries.get(self.selected).cloned(), self.data.clone()) {
             let Details { title, name, dynamic, columns, statics, signal } = self.details(&e, &d);
+            // The view's summary view hides dataInfo: the charts reach down to the page's
+            // padding.
+            let (dynamic, statics, signal) = if snap.is_some() { (Vec::new(), Vec::new(), None) } else { (dynamic, statics, signal) };
             // Info blocks: as tall as the taller of the two.
             // The signal strength row is the icon element's 19 px.
             let stat_h = statics.len() as f32 * STAT_ROW + if signal.is_some() { STAT_ROW + 1.0 } else { 0.0 };
@@ -1070,7 +1272,7 @@ impl PerfPage {
                 *m = m.max(dyn_h);
                 *m
             };
-            let info_h = dyn_h.max(stat_h).ceil();
+            let info_h = if snap.is_some() { 0.0 } else { dyn_h.max(stat_h).ceil() };
             // A view whose charts have a minimum height and don't fit: the page keeps the
             // content's height and scrolls, its bar taking the right 17 px.
             let min_chart = self.min_chart_height(&e, &d);
@@ -1091,6 +1293,7 @@ impl PerfPage {
             let info_top = (lay_h - PAD_B - info_h).floor();
             let chart_bottom = info_top - INFO_GAP;
             self.chart_info = rect(left, CHART_Y, right, chart_bottom);
+            self.chart_bottom = chart_bottom;
             let inner = left + 2.0;
             let mut dyn_right = inner;
             let mut y = info_top;
@@ -1225,7 +1428,7 @@ impl PerfPage {
             let brush = dc.CreateSolidColorBrush(&pal.text.d2d(), None)?;
             // The sidebar draws inside its viewer (7 px down, to the bar), the tables page
             // inside its own (17 px in, above its bar).
-            let clips = [rect(SB_X, BTN_Y, SB_VIEW_R - if sb_bar { bar } else { 0.0 }, h_full), rect(TB_X + PAD_L, 0.0, w, h)];
+            let clips = [rect(SB_X, BTN_Y, sb_view_r - if sb_bar { bar } else { 0.0 }, h_full), rect(tb_x + PAD_L, 0.0, w, h)];
             let group = |k: usize, split: usize| (k >= split) as usize;
             for (k, (r, c)) in fills.iter().enumerate() {
                 dc.PushAxisAlignedClip(&clips[group(k, sidebar_items.2)], D2D1_ANTIALIAS_MODE_ALIASED);
@@ -1262,10 +1465,12 @@ impl PerfPage {
                 dc.DrawBitmap(&bmp, Some(r), 1.0, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None, None);
                 dc.PopAxisAlignedClip();
             }
-            for (r, b) in &images {
-                dc.PushAxisAlignedClip(&clips[1], D2D1_ANTIALIAS_MODE_ALIASED);
-                dc.DrawBitmap(b, Some(r), 1.0, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None, None);
-                dc.PopAxisAlignedClip();
+            for (k, list) in [&sb_images, &images].into_iter().enumerate() {
+                for (r, b) in list {
+                    dc.PushAxisAlignedClip(&clips[k], D2D1_ANTIALIAS_MODE_ALIASED);
+                    dc.DrawBitmap(b, Some(r), 1.0, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None, None);
+                    dc.PopAxisAlignedClip();
+                }
             }
             for (k, t) in texts.iter().enumerate() {
                 dc.PushAxisAlignedClip(&clips[group(k, sidebar_items.0)], D2D1_ANTIALIAS_MODE_ALIASED);
@@ -1282,6 +1487,141 @@ impl PerfPage {
         self.bitmaps = bitmaps;
         self.update_bars(w, h_full);
         r.map(|_| ())
+    }
+
+    /// A dot icon of the hidden-graphs sidebar, decoded once.
+    fn dot(&mut self, gfx: &Gfx, id: u32) -> Option<ID2D1Bitmap1> {
+        self.dots.entry(id).or_insert_with(|| png_resource(id).and_then(|png| decode_png(&png)).and_then(|(w, h, px)| gfx.bitmap_from_pbgra(w, h, &px))).clone()
+    }
+
+    /// `AtmDashboard::OnCopy` and the views' `OnCopy`: the selected view's report as
+    /// `AtmBaseView::FormatTitle` and `FormatTable` build it in a 1024-character buffer, with
+    /// `AtmBaseView::OnCopy`'s closing "\r\n". None when that no longer fits (the original then
+    /// copies nothing).
+    pub fn copy_report(&self) -> Option<Vec<u16>> {
+        let e = self.entries.get(self.selected)?;
+        let d = self.data.as_ref()?;
+        let s = &d.snap;
+        let mut r = Report::default();
+        let row = |r: &mut Report, id: u32, v: &str| r.row(mui(id), v, false);
+        match e.kind {
+            Kind::Cpu => {
+                // The static rows shown (`s_Static` in UIFILE order), then the dynamic table at
+                // 0x14041b318 in its order.
+                let c = &s.cpu;
+                let st = self.cpu.clone().unwrap_or_default();
+                r.title(mui(33873), Some(&st.name));
+                for (l, v) in cpu_statics(&st) {
+                    r.row(&l, &v, false);
+                }
+                let dynamic = [
+                    (34270, pct(c.utilization)),
+                    (34271, format!("{:.2} GHz", c.speed_ghz)),
+                    (34272, duration(c.uptime_100ns)),
+                    (34273, c.process_count.to_string()),
+                    (34274, c.thread_count.to_string()),
+                    (34275, c.handle_count.to_string()),
+                ];
+                for (k, (id, v)) in dynamic.iter().enumerate() {
+                    r.row(mui(*id), v, k == 0);
+                }
+            }
+            Kind::Memory => {
+                // The shown static rows, then the dynamic table at 0x14041a608.
+                let m = &s.memory;
+                let det = self.details(e, d);
+                r.title(mui(33876), Some(&det.name));
+                for (l, v) in &det.statics {
+                    r.row(l, v, false);
+                }
+                let in_use = if m.compression_enabled { format!("{} ({})", bytes_text(m.in_use), bytes_text(m.compressed_in_use)) } else { bytes_text(m.in_use) };
+                let dynamic = [
+                    (34352, bytes_text(m.available)),
+                    (34353, bytes_text(m.cached)),
+                    (34354, pair_text(m.committed, m.commit_limit)),
+                    (34356, bytes_text(m.paged_pool)),
+                    (34358, bytes_text(m.nonpaged_pool)),
+                    (34399, in_use),
+                ];
+                for (k, (id, v)) in dynamic.iter().enumerate() {
+                    r.row(mui(*id), v, k == 0);
+                }
+            }
+            Kind::Disk => {
+                // Capacity (when known), Formatted, System disk, Page file, the type without
+                // its bus (`_GetDiskTypeResourceId`), then the dynamic table at 0x14041bdf8.
+                let disk = s.disks.get(e.slot).cloned().unwrap_or_default();
+                let st = self.disks.iter().find(|x| x.index == disk.index).cloned().unwrap_or_default();
+                r.title(&e.name, Some(&st.name));
+                if st.capacity > 0 {
+                    row(&mut r, 34453, &size_text(&self.nf, st.capacity));
+                }
+                row(&mut r, 34454, &size_text(&self.nf, st.formatted));
+                row(&mut r, 34455, mui(if st.system { 32280 } else { 32281 }));
+                row(&mut r, 34456, mui(if st.page_file { 32280 } else { 32281 }));
+                row(&mut r, 34451, &disk_kind_text(&st));
+                let dynamic = [
+                    (34457, speed_text(&self.nf, disk.read_bps)),
+                    (34458, speed_text(&self.nf, disk.write_bps)),
+                    (34461, pct(disk.active_time)),
+                    (34459, ms_text(&self.nf, disk.avg_response_ms)),
+                ];
+                for (k, (id, v)) in dynamic.iter().enumerate() {
+                    r.row(mui(*id), v, k == 0);
+                }
+            }
+            Kind::Network => {
+                // The adapter's own fields (no "-" for a missing address, no signal strength),
+                // then Receive and Send with no blank line before them.
+                let a = s.network.adapters.get(e.slot).cloned().unwrap_or_default();
+                let text = |t: &NetText| match t {
+                    NetText::Id(id) => mui(*id).to_string(),
+                    NetText::Str(s) => s.clone(),
+                };
+                r.title(&e.name, Some(&a.description));
+                if !a.alias.is_empty() {
+                    row(&mut r, 34549, &a.alias);
+                }
+                if let Some(ssid) = a.ssid.as_ref().filter(|_| a.flags & KIND_WIFI == KIND_WIFI) {
+                    row(&mut r, 34558, ssid);
+                }
+                if !a.dns_name.is_empty() {
+                    let label = if a.flags & 8 != 0 { 34557 } else if a.flags & FLAG_DOMAIN != 0 { 34555 } else { 34554 };
+                    row(&mut r, label, &text(&a.dns_name));
+                }
+                if let Some(t) = &a.conn_type {
+                    row(&mut r, 34551, &text(t));
+                }
+                if !a.ipv4.is_empty() {
+                    row(&mut r, 34552, &a.ipv4);
+                }
+                if !a.ipv6.is_empty() {
+                    row(&mut r, 34553, &a.ipv6);
+                }
+                row(&mut r, 34561, &net_speed_text(&self.nf, a.receive_bps));
+                row(&mut r, 34562, &net_speed_text(&self.nf, a.send_bps));
+            }
+            Kind::Gpu => {
+                // The four static strings whether shown or not, then `s_Dynamic`: utilization,
+                // dedicated, shared and total memory.
+                let a = s.gpu.adapters.get(e.slot)?;
+                let hw = HwStrings::of(a.hw_type);
+                let [util, ded, shr, total] = gpu_values(&self.nf, a, d.history.gpu.iter().find(|x| x.key == a.key()));
+                r.title(&e.name, Some(&a.name));
+                row(&mut r, 41001, &a.driver_version);
+                row(&mut r, 41002, &a.driver_date);
+                row(&mut r, 41003, &a.dx_version);
+                row(&mut r, 41032, &a.location);
+                // The original's `s_Dynamic` is shared by all adapters, and a value an adapter
+                // doesn't show is never written: an adapter without dedicated memory reported the
+                // last adapter's (a bug, "Known bugs in the original"). Here it stays empty, as
+                // when that adapter is the first one shown.
+                for (k, (id, v)) in [(41004, util), (hw.dedicated, ded), (hw.shared, shr), (hw.total, total)].iter().enumerate() {
+                    r.row(mui(*id), v, k == 0);
+                }
+            }
+        }
+        r.finish()
     }
 
     /// Text width with GDI-compatible (hinted, whole-pixel) advances, as DirectUI measures it.
@@ -1903,8 +2243,14 @@ fn heat_cells(n: usize, w: f32, h: f32, block_w: f32) -> (usize, usize, Vec<[f32
 }
 
 /// Sidebar entry height: 5 px padding, the chart, 5 px, and 10 px (60 or 66 px).
-fn entry_h(e: &Entry) -> f32 {
-    5.0 + chart_h(e) + 5.0 + 10.0
+/// A sidebar entry's height: the button's padding around the chart (40 or 46 px), or with the
+/// graphs hidden around the text (a 21 px title and 15 px lines; measured 51 and 66 px).
+fn entry_h(e: &Entry, dot: bool) -> f32 {
+    if dot {
+        5.0 + 21.0 + 15.0 * e.lines.len() as f32 + 10.0
+    } else {
+        5.0 + chart_h(e) + 5.0 + 10.0
+    }
 }
 
 fn chart_h(e: &Entry) -> f32 {
@@ -2038,6 +2384,136 @@ fn disk_name(index: u32, st: Option<&DiskStatic>) -> String {
     }
 }
 
+/// `_GetDiskTypeResourceId`: the disk type alone ("SSD").
+fn disk_kind_text(st: &DiskStatic) -> String {
+    mui(match st.kind {
+        1 => 34470,
+        2 => 34469,
+        3 => 34471,
+        4 => 34474,
+        5 => 34473,
+        6 => 34472,
+        _ => 34477,
+    })
+    .to_string()
+}
+
+/// The copy report's text, built as the original's fixed buffers build it: each row is
+/// formatted into 128 characters and appended to 1024 (`StringCchPrintfW`, `StringCchCatW`
+/// truncate).
+#[derive(Default)]
+struct Report {
+    buf: Vec<u16>,
+}
+
+impl Report {
+    const CAP: usize = 0x400 - 1;
+
+    fn cat(&mut self, s: &[u16]) {
+        let room = Self::CAP.saturating_sub(self.buf.len());
+        self.buf.extend_from_slice(&s[..s.len().min(room)]);
+    }
+
+    /// `FormatTitle`: "%s\r\n\r\n\t%s\r\n\r\n", or "%s\r\n\r\n" without a name.
+    fn title(&mut self, title: &str, name: Option<&str>) {
+        self.buf.clear();
+        let s = match name {
+            Some(n) => format!("{title}\r\n\r\n\t{n}\r\n\r\n"),
+            None => format!("{title}\r\n\r\n"),
+        };
+        self.cat(&s.encode_utf16().collect::<Vec<_>>());
+    }
+
+    /// `FormatTable`: "\t%s\t%s\r\n", with a blank line before the first dynamic row.
+    fn row(&mut self, label: &str, value: &str, first: bool) {
+        let s = format!("{}\t{label}\t{value}\r\n", if first { "\r\n" } else { "" });
+        let mut w: Vec<u16> = s.encode_utf16().collect();
+        w.truncate(0x80 - 1);
+        self.cat(&w);
+    }
+
+    /// `AtmBaseView::OnCopy`: "\r\n" appended, or a failure when it doesn't fit.
+    fn finish(mut self) -> Option<Vec<u16>> {
+        if self.buf.len() + 2 > Self::CAP {
+            return None;
+        }
+        self.buf.extend_from_slice(&[13, 10]);
+        Some(self.buf)
+    }
+}
+
+/// The hidden-graphs sidebar's dot (`SetClassForSidebarIcon`: the `...DotIcon` classes with
+/// "LightMode"/"DarkMode" appended outside high contrast; the PNGs measured against the
+/// original's sidebar): CPU, memory, disk, network (connected or not), GPU.
+fn dot_id(kind: Kind, inactive: bool, mode: Mode) -> u32 {
+    let k = match kind {
+        Kind::Cpu => 0,
+        Kind::Memory => 1,
+        Kind::Disk => 2,
+        Kind::Network if inactive => 5,
+        Kind::Network => 3,
+        Kind::Gpu => 4,
+    };
+    let table: [u32; 6] = match mode {
+        Mode::Dark => [31229, 31230, 31231, 31232, 31233, 31234],
+        Mode::Light => [31235, 31236, 31237, 31238, 31239, 31240],
+        Mode::HighContrast => [31213, 31214, 31215, 31216, 31217, 31221],
+    };
+    table[k]
+}
+
+/// A PNG resource of Taskmgr.exe (its resources live in SystemResources\Taskmgr.exe.mun).
+fn png_resource(id: u32) -> Option<Vec<u8>> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::FreeLibrary;
+    use windows::Win32::System::LibraryLoader::{FindResourceW, LoadLibraryExW, LoadResource, LockResource, SizeofResource, LOAD_LIBRARY_AS_DATAFILE, LOAD_LIBRARY_AS_IMAGE_RESOURCE};
+    use windows::Win32::System::SystemInformation::GetWindowsDirectoryW;
+    unsafe {
+        let mut dir = [0u16; 260];
+        let n = GetWindowsDirectoryW(Some(&mut dir)) as usize;
+        let base = String::from_utf16_lossy(&dir[..n]);
+        for file in ["SystemResources\\Taskmgr.exe.mun", "System32\\Taskmgr.exe"] {
+            let path = utf16_z(&format!("{base}\\{file}"));
+            let Ok(m) = LoadLibraryExW(PCWSTR(path.as_ptr()), None, LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE) else { continue };
+            let out = Some(FindResourceW(Some(m), PCWSTR(id as usize as *const u16), w!("PNG"))).filter(|r| !r.is_invalid()).and_then(|r| {
+                let size = SizeofResource(Some(m), r) as usize;
+                let g = LoadResource(Some(m), r).ok()?;
+                let p = LockResource(g) as *const u8;
+                (!p.is_null()).then(|| std::slice::from_raw_parts(p, size).to_vec())
+            });
+            let _ = FreeLibrary(m);
+            if out.is_some() {
+                return out;
+            }
+        }
+        None
+    }
+}
+
+fn utf16_z(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// A PNG decoded to premultiplied BGRA.
+fn decode_png(png: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    use windows::Win32::Graphics::Imaging::*;
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+    unsafe {
+        let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let stream = wic.CreateStream().ok()?;
+        stream.InitializeFromMemory(png).ok()?;
+        let dec = wic.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand).ok()?;
+        let frame = dec.GetFrame(0).ok()?;
+        let conv = wic.CreateFormatConverter().ok()?;
+        conv.Initialize(&frame, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
+        let (mut w, mut h) = (0u32, 0u32);
+        conv.GetSize(&mut w, &mut h).ok()?;
+        let mut px = vec![0u8; (w * h * 4) as usize];
+        conv.CopyPixels(std::ptr::null(), w * 4, &mut px).ok()?;
+        Some((w, h, px))
+    }
+}
+
 /// `AtmDiskView::SetDiskType`: the type ("SSD"), with the bus in parentheses when both are
 /// known ("SSD (NVMe)"); bus names from `_GetDiskBusTypeResourceId`'s map.
 fn disk_type_text(st: &DiskStatic) -> String {
@@ -2074,7 +2550,7 @@ fn legend_color(mode: Mode, kind: Kind, line: Rgba) -> Rgba {
     }
 }
 
-fn build_entries(d: &UiData, disks: &[DiskStatic], net_scales: &HashMap<u64, AutoScale>, nf: &NumberFormat) -> Vec<Entry> {
+fn build_entries(d: &UiData, disks: &[DiskStatic], net_scales: &HashMap<u64, AutoScale>, nf: &NumberFormat, charts_off: bool) -> Vec<Entry> {
     let s = &d.snap;
     let mut items = Vec::new();
     let c = &s.cpu;
@@ -2121,10 +2597,26 @@ fn build_entries(d: &UiData, disks: &[DiskStatic], net_scales: &HashMap<u64, Aut
         });
     }
     // AddSidebarEntry and SidebarRender: entries in table order, shown while connected
-    // (`UpdateSidebarChart` hides a disconnected adapter's entry while the graphs show): the
-    // title, the connection name, and "S: " send "R: " receive in the larger value's unit.
+    // (`UpdateSidebarChart` hides a disconnected adapter's entry while the graphs show; with
+    // the graphs hidden it shows the inactive dot over its title and connection name, observed
+    // without the "Not connected" element): the title, the
+    // connection name, and "S: " send "R: " receive in the larger value's unit.
     for (i, a) in s.network.adapters.iter().enumerate() {
         if !a.connected {
+            if charts_off {
+                items.push(Entry {
+                    kind: Kind::Network,
+                    slot: i,
+                    key: a.luid,
+                    name: mui(a.title).to_string(),
+                    lines: vec![vec![(a.alias.clone(), 0.0)]],
+                    series: [0.0; POINTS],
+                    second: None,
+                    reference: None,
+                    adapter_line: true,
+                    max: 100.0,
+                });
+            }
             continue;
         }
         let sc = scale::NET_RATE[net_scales.get(&a.luid).and_then(|x| x.current).unwrap_or(0)];
@@ -2191,24 +2683,32 @@ fn gpu_entries(adapters: &[tm_data::gpuinfo::GpuAdapter], history: &[GpuHistory]
 /// dedicated and shared memory and the temperature, each hidden without a value), Reset (the
 /// resource name) and ResetStaticContent (the title and memory labels by hardware type, static
 /// rows shown when they have text; the DirectX version only for graphics adapters).
-fn gpu_details(nf: &NumberFormat, a: &tm_data::gpuinfo::GpuAdapter, h: Option<&GpuHistory>) -> Details {
-    let hw = HwStrings::of(a.hw_type);
+/// The GPU view's utilization and dedicated, shared and total memory texts; a memory the
+/// adapter doesn't have is "".
+fn gpu_values(nf: &NumberFormat, a: &tm_data::gpuinfo::GpuAdapter, h: Option<&GpuHistory>) -> [String; 4] {
     let last = |sr: Option<&Series>| sr.and_then(|x| x.0.back().copied()).unwrap_or(0.0);
     // RetrieveDashboardMetrics: the history's percentages of the caps, in MB.
     let ded_cap = a.dedicated_cap() as f64 / 1048576.0;
     let shr_cap = a.shared_system as f64 / 1048576.0;
     let ded = last(h.map(|x| &x.dedicated)) / 100.0 * ded_cap;
     let shr = last(h.map(|x| &x.shared)) / 100.0 * shr_cap;
-    let mut first = vec![dy(mui(41004), format!("{:.0}%", last(h.map(|x| &x.utilization))))];
-    if ded_cap + shr_cap > 0.0 {
-        first.push(dy(mui(hw.total), gpu_memory_pair(nf, ded + shr, ded_cap + shr_cap)));
+    let pair = |used: f64, cap: f64| if cap > 0.0 { gpu_memory_pair(nf, used, cap) } else { String::new() };
+    [format!("{:.0}%", last(h.map(|x| &x.utilization))), pair(ded, ded_cap), pair(shr, shr_cap), pair(ded + shr, ded_cap + shr_cap)]
+}
+
+fn gpu_details(nf: &NumberFormat, a: &tm_data::gpuinfo::GpuAdapter, h: Option<&GpuHistory>) -> Details {
+    let hw = HwStrings::of(a.hw_type);
+    let [util, ded, shr, total] = gpu_values(nf, a, h);
+    let mut first = vec![dy(mui(41004), util)];
+    if !total.is_empty() {
+        first.push(dy(mui(hw.total), total));
     }
     let mut second = Vec::new();
-    if ded_cap > 0.0 {
-        second.push(dy(mui(hw.dedicated), gpu_memory_pair(nf, ded, ded_cap)));
+    if !ded.is_empty() {
+        second.push(dy(mui(hw.dedicated), ded));
     }
-    if shr_cap > 0.0 {
-        second.push(dy(mui(hw.shared), gpu_memory_pair(nf, shr, shr_cap)));
+    if !shr.is_empty() {
+        second.push(dy(mui(hw.shared), shr));
     }
     if a.temperature != 0 {
         second.push(dy(mui(45024), mui(41041).replace("%d", &a.temperature.to_string())));
@@ -2385,10 +2885,12 @@ fn net_rings(d: &UiData, slot: usize, samples: u64) -> ([f64; POINTS], [f64; POI
     (scale::ring(&r, samples), scale::ring(&s, samples))
 }
 
-/// `AtmBaseView::GetAvailableSideBarTextWidth(chart width, -1)` in DIPs: the sidebar's 218 DIPs
-/// in pixels, less 96 / dpi x 10 (pixels, as written), the 60 DIP chart and 40, at least 40.
-fn sidebar_text_width(scale: f32) -> f32 {
-    let w = (scale * 218.0) as i32 - ((1.0 / scale) * 10.0) as i32 - (60.0 * scale).round() as i32 - 40;
+/// `AtmBaseView::GetAvailableSideBarTextWidth(chart width, width)` in DIPs: the sidebar's 218
+/// DIPs in pixels (in the summary view the resize's width), less 96 / dpi x 10 (pixels, as
+/// written), the 60 DIP chart and 40, at least 40.
+fn sidebar_text_width(scale: f32, width: Option<i32>) -> f32 {
+    let base = width.unwrap_or((scale * 218.0) as i32);
+    let w = base - ((1.0 / scale) * 10.0) as i32 - (60.0 * scale).round() as i32 - 40;
     w.max(40) as f32 / scale
 }
 
@@ -2523,6 +3025,58 @@ mod tests {
         assert_eq!(cpu_tip(&cpu("1,3", false), 2, false), "CPU 3 (Node 1)");
         assert_eq!(cpu_tip(&cpu("1", false), 2, true), "NUMA node 1");
         assert_eq!(dimension(2), (1, 2));
+    }
+
+    #[test]
+    fn copy_report_format() {
+        // FormatTitle, FormatTable (a blank line before the first dynamic row) and OnCopy's
+        // closing line, as the original's CPU report.
+        let mut r = Report::default();
+        r.title("CPU", Some("13th Gen"));
+        r.row("Base speed:", "3.50 GHz", false);
+        r.row("Utilization", "20%", true);
+        let s = String::from_utf16(&r.finish().unwrap()).unwrap();
+        assert_eq!(s, "CPU\r\n\r\n\t13th Gen\r\n\r\n\tBase speed:\t3.50 GHz\r\n\r\n\tUtilization\t20%\r\n\r\n");
+        // A row is cut at 127 characters (its 128-character buffer), the report at 1023; a report
+        // with no room for the closing line copies nothing.
+        let mut r = Report::default();
+        r.title("T", None);
+        r.row(&"x".repeat(200), "v", false);
+        assert_eq!(r.buf.len(), "T\r\n\r\n".len() + 127);
+        for _ in 0..10 {
+            r.row(&"y".repeat(120), "", false);
+        }
+        assert_eq!(r.buf.len(), 1023);
+        assert!(r.finish().is_none());
+    }
+
+    #[test]
+    fn hidden_graphs_and_summary_geometry() {
+        let e = |lines: usize| Entry {
+            kind: Kind::Disk,
+            slot: 0,
+            key: 0,
+            name: String::new(),
+            lines: vec![Vec::new(); lines],
+            series: [0.0; POINTS],
+            second: None,
+            reference: None,
+            adapter_line: false,
+            max: 100.0,
+        };
+        // Measured: 60/66 px with charts, 51/66 with dots.
+        assert_eq!((entry_h(&e(1), false), entry_h(&e(2), false)), (60.0, 66.0));
+        assert_eq!((entry_h(&e(1), true), entry_h(&e(2), true)), (51.0, 66.0));
+        // Adapter names: 108 px normally, the client width's share in the summary view (268 px
+        // client: 158).
+        assert_eq!(sidebar_text_width(1.0, None), 108.0);
+        assert_eq!(sidebar_text_width(1.0, Some(268)), 158.0);
+        assert_eq!(dot_id(Kind::Cpu, false, Mode::Dark), 31229);
+        assert_eq!(dot_id(Kind::Network, true, Mode::Light), 31240);
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+        }
+        assert!(png_resource(31229).and_then(|p| decode_png(&p)).is_some_and(|(w, h, _)| (w, h) == (16, 16)));
     }
 
     #[test]
