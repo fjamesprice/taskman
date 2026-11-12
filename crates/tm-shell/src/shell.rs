@@ -163,6 +163,8 @@ enum Ev {
     Wheel(PageId, i16, bool),
     /// Mouse wheel over the Performance page: delta and position.
     PerfWheel(i16, f32, f32),
+    /// A key in the Performance page's DirectUIHWND: virtual key, Shift held.
+    PerfKey(u16, bool),
     Header(PageId, PtrKind, f32, f32),
     GridFocus(PageId, bool),
     /// Tab from the XAML content reached the page's list (true: forward, onto its header).
@@ -630,6 +632,10 @@ fn on_getting_focus(a: &tm_xaml::Windows::UI::Xaml::Input::GettingFocusEventArgs
         let sel: Option<tm_xaml::Windows::UI::Xaml::DependencyObject> = t.nav.as_ref().and_then(|n| n.SelectedItem().ok()).and_then(|i| i.cast().ok());
         let menu_item = |e: &Option<tm_xaml::Windows::UI::Xaml::DependencyObject>| e.as_ref().and_then(|e| e.cast::<NavigationViewItemBase>().ok()).is_some() && !within(e, &settings);
         let entering_menu = menu_item(&new) && !menu_item(&old) && sel.is_some() && !within(&new, &sel);
+        // Performance and Settings have no search box (collapsed): Settings and the command bar
+        // follow each other (observed on Performance: Settings, Run new task).
+        let filter_on = t.filter.as_ref().and_then(|f| f.cast::<UIElement>().ok()).and_then(|e| e.Visibility().ok()).is_some_and(|v| v == Visibility::Visible);
+        let bar_first = || t.command_bar.as_ref().and_then(|c| FocusManager::FindFirstFocusableElement(c).ok());
         let enter = |header: bool| -> Result<()> {
             a.TryCancel()?;
             post(Ev::EnterList(header));
@@ -638,7 +644,9 @@ fn on_getting_focus(a: &tm_xaml::Windows::UI::Xaml::Input::GettingFocusEventArgs
         if entering_menu {
             redirect(sel.clone())?;
         } else if next {
-            if within(&old, &settings) {
+            if within(&old, &settings) && !filter_on {
+                redirect(bar_first())?;
+            } else if within(&old, &settings) {
                 redirect(t.filter.clone())?;
             } else if within(&old, &t.filter) && !within(&new, &t.proxy) {
                 redirect(t.proxy.clone())?;
@@ -647,6 +655,8 @@ fn on_getting_focus(a: &tm_xaml::Windows::UI::Xaml::Input::GettingFocusEventArgs
             } else if within(&old, &t.command_bar) && !within(&new, &t.command_bar) && t.list {
                 enter(true)?;
             }
+        } else if within(&old, &t.command_bar) && !within(&new, &t.command_bar) && !filter_on {
+            redirect(settings)?;
         } else if within(&old, &t.command_bar) && !within(&new, &t.command_bar) {
             redirect(t.proxy.clone())?;
         } else if within(&old, &t.proxy) && !within(&new, &t.filter) {
@@ -1175,10 +1185,11 @@ impl Shell {
         }
         if let Some(pg) = self.pages.get(&p) {
             let bar = find::<FrameworkElement>(&pg.root, "CommandBar").ok().and_then(|b| b.cast().ok());
-            let list = matches!(pg.content, Content::Grid(_) | Content::Details(_));
+            let list = matches!(pg.content, Content::Grid(_) | Content::Details(_) | Content::Perf(_));
             let list_window = match &pg.content {
                 Content::Grid(g) => g.focus_window(),
                 Content::Details(l) => l.focus_window(),
+                Content::Perf(pp) => pp.focus_window(),
                 _ => HWND::default(),
             };
             TAB_STOPS.with(|t| {
@@ -1195,6 +1206,12 @@ impl Shell {
         match self.pages.get_mut(&p).map(|pg| &mut pg.content) {
             Some(Content::Grid(g)) => g.focus(),
             Some(Content::Details(l)) => l.focus(),
+            // AtmDashboard::OnNavigateTo: the selected sidebar entry (observed: the Memory entry
+            // focused after a navigation to its view).
+            Some(Content::Perf(pp)) => {
+                pp.focus_selected();
+                pp.focus();
+            }
             _ => {}
         }
         // Only the list pages need the process rows (see DataPump::set_lists_wanted).
@@ -1587,6 +1604,8 @@ impl Shell {
         let page = !matches!(self.current, Some(PageId::Performance | PageId::Settings));
         let box_on = page && (!minimal || self.search_expanded);
         let _ = self.filter.SetVisibility(vis(box_on));
+        // Its second Tab stop goes with it.
+        let _ = find::<UIElement>(&self.root, "FilterControl_ProxyStop").and_then(|e| e.SetVisibility(vis(box_on)));
         let _ = find::<UIElement>(&self.root, "FilterControl_SearchGlyph").and_then(|e| e.SetVisibility(vis(box_on)));
         let button = find::<FrameworkElement>(&self.root, "FilterControl_SearchButton");
         let _ = button.as_ref().map(|b| b.SetVisibility(vis(page && minimal && !self.search_expanded)));
@@ -1728,14 +1747,6 @@ impl Shell {
     }
 
     /// The keyboard focus is in a XAML text box (the filter box).
-    fn text_box_focused(&self) -> bool {
-        self.root
-            .XamlRoot()
-            .ok()
-            .and_then(|r| tm_xaml::Windows::UI::Xaml::Input::FocusManager::GetFocusedElement2(&r).ok())
-            .is_some_and(|f| f.cast::<TextBox>().is_ok())
-    }
-
     /// A left press on the Performance page: whether it is the second press of a double-click
     /// (the system's time and distance).
     fn perf_double_click(&mut self) -> bool {
@@ -1797,6 +1808,9 @@ impl Shell {
         use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongPtrW, SetWindowLongPtrW, GWL_STYLE};
         let hwnd = self.hwnd;
         let Some(Page { content: Content::Perf(pp), .. }) = self.pages.get_mut(&PageId::Performance) else { return };
+        // The XAML views are hidden in the summary view: the page keeps the keyboard focus (Ctrl+C
+        // still copies there).
+        pp.focus();
         let mut wr = RECT::default();
         unsafe {
             let _ = GetWindowRect(hwnd, &mut wr);
@@ -2059,32 +2073,23 @@ impl Shell {
                     }
                     if let Some(Page { content: Content::Perf(pp), .. }) = self.pages.get_mut(&p) {
                         match kind {
-                            PtrKind::Pressed => pp.pointer_pressed(x, y),
-                            PtrKind::Released => pp.pointer_released(hwnd, x, y),
+                            PtrKind::Pressed => {
+                                pp.pointer_pressed(x, y);
+                                pp.focus();
+                            }
+                            // XAML gives its island the window focus after the press; the
+                            // page's DirectUIHWND takes it back.
+                            PtrKind::Released => {
+                                pp.pointer_released(hwnd, x, y);
+                                pp.focus();
+                            }
                             PtrKind::Moved => pp.pointer_moved(x, y),
                             PtrKind::Exited => pp.pointer_exited(),
                             PtrKind::RightTap => change = pp.context_menu(hwnd, x, y),
                             _ => {}
                         }
                     }
-                    match change {
-                        Some(crate::perf::PerfChange::Copy) => self.perf_copy(),
-                        Some(crate::perf::PerfChange::Snap(s)) => self.toggle_snap(s),
-                        Some(crate::perf::PerfChange::Graphs { turned_off, overridden }) => {
-                            self.settings.set_bool("SidebarChartTurnedOff", turned_off);
-                            self.settings.set_bool("SidebarChartDisableOverridden", overridden);
-                            self.save_settings();
-                        }
-                        Some(crate::perf::PerfChange::CpuMode(m)) => {
-                            self.settings.set_u64("CpuMode", m as u64);
-                            self.save_settings();
-                        }
-                        Some(crate::perf::PerfChange::KernelTimes(on)) => {
-                            self.settings.set_bool("DashboardKernelTimeOn", on);
-                            self.save_settings();
-                        }
-                        None => {}
-                    }
+                    self.perf_change(change);
                     return;
                 }
                 let mut out = Outcome::default();
@@ -2102,6 +2107,19 @@ impl Shell {
                 }
                 self.update_commands();
                 self.grid_outcome(p, out);
+            }
+            Ev::PerfKey(vk, shift) => {
+                let hwnd = self.hwnd;
+                let Some(Page { content: Content::Perf(pp), .. }) = self.pages.get_mut(&PageId::Performance) else { return };
+                match pp.key(vk, shift) {
+                    crate::perf::PerfKey::Leave(back) => self.leave_list(back),
+                    crate::perf::PerfKey::Menu(x, y) => {
+                        let change = pp.context_menu(hwnd, x, y);
+                        self.perf_change(change);
+                    }
+                    crate::perf::PerfKey::Selector(j) => pp.open_selector(hwnd, j),
+                    crate::perf::PerfKey::None => {}
+                }
             }
             Ev::PerfWheel(delta, x, _y) => {
                 if let Some(Page { content: Content::Perf(pp), .. }) = self.pages.get_mut(&PageId::Performance) {
@@ -2233,6 +2251,10 @@ impl Shell {
                         g.enter(header);
                         g.focus();
                     }
+                    Some(Content::Perf(pp)) => {
+                        pp.enter(header);
+                        pp.focus();
+                    }
                     Some(Content::Details(l)) => {
                         if header {
                             l.focus_header();
@@ -2322,6 +2344,36 @@ impl Shell {
 
     /// Tab out of the list into the XAML content (observed): forward to the navigation toggle,
     /// backward to the command bar's last element ("More app bar").
+    /// A setting or command from the Performance page's menus.
+    fn perf_change(&mut self, change: Option<crate::perf::PerfChange>) {
+        match change {
+            Some(crate::perf::PerfChange::Copy) => self.perf_copy(),
+            Some(crate::perf::PerfChange::Snap(s)) => self.toggle_snap(s),
+            Some(crate::perf::PerfChange::Graphs { turned_off, overridden }) => {
+                self.settings.set_bool("SidebarChartTurnedOff", turned_off);
+                self.settings.set_bool("SidebarChartDisableOverridden", overridden);
+                self.save_settings();
+            }
+            Some(crate::perf::PerfChange::CpuMode(m)) => {
+                self.settings.set_u64("CpuMode", m as u64);
+                self.save_settings();
+            }
+            Some(crate::perf::PerfChange::KernelTimes(on)) => {
+                self.settings.set_bool("DashboardKernelTimeOn", on);
+                self.save_settings();
+            }
+            None => {}
+        }
+    }
+
+    /// The Performance page's DirectUIHWND has the window focus.
+    fn perf_focused(&self) -> bool {
+        match self.pages.get(&PageId::Performance) {
+            Some(Page { content: Content::Perf(pp), .. }) => unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetFocus() == pp.focus_window() },
+            _ => false,
+        }
+    }
+
     fn leave_list(&mut self, back: bool) {
         self.list_had_focus = false;
         if let Some(g) = self.current.and_then(|p| self.grid_mut(p)) {
@@ -2797,7 +2849,7 @@ fn handle_accelerator(msg: &MSG) -> bool {
     }
     // WdcMonitor::OnInput: Ctrl+C on the Performance page copies its report (a text box keeps
     // its own Ctrl+C).
-    if ctrl && !down(VK_MENU.0) && vk == u16::from(b'C') && with_shell(|sh| sh.current == Some(PageId::Performance) && !sh.text_box_focused()).unwrap_or(false) {
+    if ctrl && !down(VK_MENU.0) && vk == u16::from(b'C') && with_shell(|sh| sh.current == Some(PageId::Performance) && sh.perf_focused()).unwrap_or(false) {
         post(Ev::PerfCopy);
         return true;
     }
@@ -2901,6 +2953,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     match sh.current.and_then(|p| sh.pages.get(&p)).map(|pg| &pg.content) {
                         Some(Content::Grid(g)) if to_list => g.focus(),
                         Some(Content::Details(l)) if to_list => l.focus(),
+                        Some(Content::Perf(pp)) if to_list => pp.focus(),
                         _ => {
                             let _ = SetFocus(Some(sh.island));
                         }
@@ -2979,6 +3032,41 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                         g.wheel(delta, horizontal);
                     }
                 });
+                LRESULT(0)
+            }
+            crate::perfuia::WM_APP_PERF_KEY => {
+                // Keys in the Performance page's DirectUIHWND (WdcMonitor::OnInput).
+                let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
+                post(Ev::PerfKey(wp.0 as u16, shift));
+                drain_events();
+                LRESULT(0)
+            }
+            crate::perfuia::WM_APP_PERF_FOCUS => {
+                let on = wp.0 != 0;
+                with_shell(|sh| {
+                    if let Some(Page { content: Content::Perf(pp), .. }) = sh.pages.get_mut(&PageId::Performance) {
+                        pp.set_window_focus(on);
+                    }
+                    if on {
+                        sh.list_had_focus = true;
+                    } else if GetForegroundWindow() == sh.hwnd {
+                        sh.list_had_focus = false;
+                    }
+                });
+                drain_events();
+                LRESULT(0)
+            }
+            crate::perfuia::WM_APP_PERF_UIA => {
+                with_shell(|sh| {
+                    let hwnd = sh.hwnd;
+                    if let Some(Page { content: Content::Perf(pp), .. }) = sh.pages.get_mut(&PageId::Performance) {
+                        pp.access_wanted();
+                        for a in crate::perfuia::take_actions() {
+                            pp.uia_action(hwnd, a);
+                        }
+                    }
+                });
+                drain_events();
                 LRESULT(0)
             }
             crate::uia::WM_APP_UIA => {

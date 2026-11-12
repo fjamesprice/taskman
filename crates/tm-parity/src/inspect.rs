@@ -345,6 +345,12 @@ pub fn cmd_keys(args: &[String]) {
         u.AddFocusChangedEventHandler(None, &handler).expect("focus handler");
         activate(h);
         std::thread::sleep(std::time::Duration::from_millis(500));
+        // --keep: show the focus events of the activation itself.
+        if args.iter().any(|a| a == "--keep") {
+            for e in std::mem::take(&mut *EVENTS.lock().unwrap()) {
+                println!("activation event: {e}");
+            }
+        }
         EVENTS.lock().unwrap().clear();
         if let Ok(f) = u.GetFocusedElement() {
             println!("start: {}", describe(&f));

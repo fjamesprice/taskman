@@ -194,6 +194,9 @@ impl BarHost {
             let host = duihost::create(duihost::NATIVE_HWND_HOST, WS_EX_LAYERED | WS_EX_NOACTIVATE, WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN, w!("TaskManagerMain"), main, duihost::host_proc)?;
             let _ = SetLayeredWindowAttributes(host, windows::Win32::Foundation::COLORREF(0), 255, LWA_ALPHA);
             let _ = windows::Win32::Graphics::Gdi::SetWindowRgn(host, Some(windows::Win32::Graphics::Gdi::CreateRectRgn(0, 0, 0, 0)), false);
+            // The page's DirectUI root: the original's content host is named "Task Manager"
+            // through Dynamic Annotation (see `duihost::set_acc_name`).
+            duihost::set_acc_name(host, tm_res::mui(32420));
             let hwnd = duihost::create(duihost::DIRECT_UI_HWND, WS_EX_NOACTIVATE, WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN, windows::core::PCWSTR::null(), host, bar_host_proc)?;
             Ok(BarHost { host, hwnd, region: Vec::new(), placed: None })
         }
@@ -240,6 +243,26 @@ unsafe extern "system" fn bar_host_proc(hwnd: HWND, msg: u32, wp: windows::Win32
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
             WM_ERASEBKGND => LRESULT(1),
             WM_VSCROLL | WM_HSCROLL | WM_CTLCOLORSCROLLBAR => SendMessageW(GetAncestor(hwnd, GA_ROOT), msg, Some(wp), Some(lp)),
+            // The Performance page's automation tree and keyboard focus live here, as the
+            // original's live in its DirectUIHWND (`perfuia`).
+            WM_GETOBJECT => crate::perfuia::get_object(hwnd, wp, lp).unwrap_or_else(|| DefWindowProcW(hwnd, msg, wp, lp)),
+            WM_KEYDOWN | WM_SYSKEYDOWN => {
+                let _ = PostMessageW(Some(GetAncestor(hwnd, GA_ROOT)), crate::perfuia::WM_APP_PERF_KEY, wp, windows::Win32::Foundation::LPARAM(0));
+                if msg == WM_SYSKEYDOWN {
+                    DefWindowProcW(hwnd, msg, wp, lp)
+                } else {
+                    LRESULT(0)
+                }
+            }
+            WM_SETFOCUS | WM_KILLFOCUS => {
+                crate::perfuia::WINDOW_FOCUS.store(msg == WM_SETFOCUS, std::sync::atomic::Ordering::Relaxed);
+                if msg == WM_SETFOCUS {
+                    crate::perfuia::window_got_focus(hwnd);
+                }
+                let _ = PostMessageW(Some(GetAncestor(hwnd, GA_ROOT)), crate::perfuia::WM_APP_PERF_FOCUS, windows::Win32::Foundation::WPARAM((msg == WM_SETFOCUS) as usize), windows::Win32::Foundation::LPARAM(0));
+                LRESULT(0)
+            }
+            WM_GETDLGCODE => LRESULT((DLGC_WANTARROWS | DLGC_WANTCHARS | DLGC_WANTTAB) as isize),
             _ => DefWindowProcW(hwnd, msg, wp, lp),
         }
     }

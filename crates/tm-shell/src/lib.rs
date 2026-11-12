@@ -14,6 +14,7 @@ pub mod grid;
 pub mod mdd;
 pub mod menus;
 pub mod perf;
+pub mod perfuia;
 pub mod profile;
 pub mod scale;
 pub mod scrollbars;

@@ -5,6 +5,7 @@
 //! GDI/GDI+ (`chartv.rs`), and copied in as bitmaps. Findings: `taskmgr-exe.md` section 15.
 
 use crate::chartv::{self, Canvas, Chart, ChartColors, Grid, Reference, Secondary, POINTS};
+use crate::perfuia::{El, Kind as Ax};
 use crate::data::{GpuHistory, Series, UiData};
 use crate::scale::{self, AutoScale};
 use crate::gfx::{rect, utf16, Gfx, Surface};
@@ -266,6 +267,9 @@ pub struct PerfPage {
     /// Refreshes seen: the original's history position (the slot order of its rings).
     samples: u64,
     nf: NumberFormat,
+    /// The UI Automation tree (`perfuia`), served from the bar host's DirectUIHWND (dropped
+    /// before it).
+    access: Option<crate::perfuia::Access>,
     /// The sidebar's vertical and the tables page's horizontal `CCVScrollBar`/`CCHScrollBar`.
     bar_host: Option<crate::scrollbars::BarHost>,
     bars: Option<crate::scrollbars::ScrollBars>,
@@ -305,7 +309,53 @@ pub struct PerfPage {
     dots: HashMap<u32, Option<ID2D1Bitmap1>>,
     /// Bottom of the view's charts in the last layout (chartAndTitle's height, `CalculateSnapSize`).
     chart_bottom: f32,
+    /// DirectUI's keyboard focus on the page, whether the focused element shows the focus border
+    /// (`SetBorderUponNavigatingIntoElement` after keyboard navigation; mouse input and Tab clear
+    /// it, `ClearAllKeyboardFocusBorders`), and whether the page's DirectUIHWND has the window
+    /// focus.
+    kfocus: Option<KFocus>,
+    kborder: bool,
+    kwindow: bool,
+    /// The spoken names of the sidebar entries whose view has been current
+    /// (`SetSidebarAccessibleName` renames the current view's entry each render; the name stays
+    /// when the view changes). Others are named by their title.
+    acc_names: HashMap<(Kind, u64), String>,
+    /// The elements being built this frame (`render`), and chartInfo's index in them.
+    ax: crate::perfuia::Builder,
+    ax_ci: usize,
+    /// The top of chartInfo's content (1 px lower while chartInfo shows the focus border).
+    ci_top: f32,
+    /// Fills drawn over the images (the focused selector's frames).
+    over_fills: Vec<(D2D_RECT_F, Rgba)>,
+    /// The resource title's description, set by the GPU view and kept.
+    title_desc: String,
+    /// The last press on the page (a focus it gives is not bordered).
+    last_press: Option<std::time::Instant>,
     dirty: bool,
+}
+
+/// DirectUI's keyboard focus on the page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KFocus {
+    /// A sidebar entry, by resource.
+    Entry(Kind, u64),
+    /// chartInfo ("Resource Chart View").
+    Chart,
+    /// The GPU view's k-th engine selector (in layout order).
+    Selector(usize),
+}
+
+/// What a key press on the page asks of the shell.
+pub enum PerfKey {
+    None,
+    /// Tab past the page's last element (false) or Shift+Tab past its first (true): the focus
+    /// goes on to the XAML content (`TMSetFocusOnWindow`).
+    Leave(bool),
+    /// The context menu key or Shift+F10: the menu for the focused element, at its bottom left
+    /// (`WdcMonitor::OnInput` posts 0x4e3 with `DUI_GetElementBounds`), host DIPs.
+    Menu(f32, f32),
+    /// Enter or Space on an engine selector: its menu (`open_selector`).
+    Selector(usize),
 }
 
 /// A setting changed from the page's context menus, for the shell to save, or a command for the
@@ -406,6 +456,7 @@ impl PerfPage {
     pub fn new(gfx: &Gfx, host: &FrameworkElement, main: windows::Win32::Foundation::HWND, dark: bool, cpu_mode: CpuMode, kernel_times: bool, charts_turned_off: bool, charts_override: bool) -> Result<Self> {
         let bar_host = crate::scrollbars::BarHost::new(main).ok();
         let bars = bar_host.as_ref().map(|h| crate::scrollbars::ScrollBars::new(h.hwnd, dark));
+        let access = bar_host.as_ref().map(|h| crate::perfuia::Access::new(h.hwnd));
         Ok(PerfPage {
             surface: Surface::new_opaque(gfx, host)?,
             data: None,
@@ -469,6 +520,17 @@ impl PerfPage {
             gpu_dots: Default::default(),
             dots: HashMap::new(),
             chart_bottom: 0.0,
+            kfocus: None,
+            kborder: false,
+            kwindow: false,
+            acc_names: HashMap::new(),
+            access,
+            ax: Default::default(),
+            ax_ci: 0,
+            ci_top: CHART_Y,
+            over_fills: Vec::new(),
+            title_desc: String::new(),
+            last_press: None,
             dirty: true,
         })
     }
@@ -702,13 +764,24 @@ impl PerfPage {
     }
 
     /// Sidebar entries (scrolled), each as wide as the last layout made it.
+    /// The entry with the focus border, which is 2 px taller (the 1 px border is added to its
+    /// extent, observed) and moves the entries under it down.
+    fn bordered_entry(&self) -> Option<usize> {
+        if self.kborder {
+            self.focus_entry()
+        } else {
+            None
+        }
+    }
+
     fn entry_rects(&self) -> Vec<D2D_RECT_F> {
         let mut y = BTN_Y - self.sb_scroll;
+        let b = self.bordered_entry();
         self.entries
             .iter()
             .enumerate()
             .map(|(i, e)| {
-                let h = entry_h(e, self.dotted(e));
+                let h = entry_h(e, self.dotted(e)) + if b == Some(i) { 2.0 } else { 0.0 };
                 let r = rect(BTN_X, y, BTN_X + self.entry_w.get(i).copied().unwrap_or(BTN_W), y + h);
                 y += h;
                 r
@@ -752,8 +825,10 @@ impl PerfPage {
                 self.selected = i;
                 self.dirty = true;
             }
+            self.press_focus(Some(i), x);
             return;
         }
+        self.press_focus(None, x);
         self.pressed_selector = self.selector_at(x, y);
     }
 
@@ -850,6 +925,10 @@ impl PerfPage {
     /// tables page does not scroll sideways with the wheel.
     pub fn wheel(&mut self, delta: i16, x: f32) {
         use windows::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETWHEELSCROLLLINES, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS};
+        // AtmDashboard::OnInput (the wheel) clears the focus borders.
+        if std::mem::take(&mut self.kborder) {
+            self.dirty = true;
+        }
         let tables = x >= self.tb_x() && self.snap != Some(Snap::Sidebar);
         let Some((view, content)) = (if tables { self.tb_vover } else { self.sb_over }) else { return };
         let mut n = 3u32;
@@ -902,9 +981,12 @@ impl PerfPage {
         };
         let s = self.surface.scale.max(0.5);
         let px = |d: f32| (d * s).round() as i32;
-        let full = windows::Win32::Foundation::RECT { left: px(origin.X), top: px(origin.Y), right: px(origin.X + w), bottom: px(origin.Y + h) };
+        // The DirectUI host starts 1 px right of the page host (measured: TmWindow at the
+        // sidebar page's left edge); the bars' rectangles are relative to it.
+        let off = px(origin.X + 1.0) - px(origin.X);
+        let full = windows::Win32::Foundation::RECT { left: px(origin.X) + off, top: px(origin.Y), right: px(origin.X + w), bottom: px(origin.Y + h) };
         let t = crate::scrollbars::ScrollBars::thickness(host.hwnd);
-        let r = |l: f32, tp: f32, rt: f32, b: f32| windows::Win32::Foundation::RECT { left: px(l), top: px(tp), right: px(rt), bottom: px(b) };
+        let r = |l: f32, tp: f32, rt: f32, b: f32| windows::Win32::Foundation::RECT { left: px(l) - off, top: px(tp), right: px(rt) - off, bottom: px(b) };
         // The sidebar's bar: the viewer's right 17 px, from its top to the page bottom.
         let v = self.sb_over.map(|(view, content)| {
             let rc = r(sb_r - t as f32 / s, BTN_Y, sb_r, h);
@@ -929,7 +1011,7 @@ impl PerfPage {
             tb.place(vb, None, self.visible);
             all.extend_from_slice(tb.rects());
         }
-        let cut = self.overlay.map(|p| px(p - origin.X)).unwrap_or(i32::MIN);
+        let cut = self.overlay.map(|p| px(p - origin.X) - off).unwrap_or(i32::MIN);
         let shown: Vec<windows::Win32::Foundation::RECT> = all.iter().map(|r| windows::Win32::Foundation::RECT { left: r.left.max(cut), ..*r }).filter(|r| r.left < r.right).collect();
         host.place(full, self.visible, &shown);
     }
@@ -1157,15 +1239,15 @@ impl PerfPage {
         let text_x = |dot: bool| if dot { SB_TEXT_X - 38.0 } else { SB_TEXT_X };
         let bar = self.bar_dip();
         let sb_view = (h - BTN_Y).max(0.0);
-        let sb_content: f32 = self.entries.iter().zip(&dots).map(|(e, d)| entry_h(e, *d)).sum();
+        let sb_content: f32 = self.entries.iter().zip(&dots).map(|(e, d)| entry_h(e, *d)).sum::<f32>() + if self.bordered_entry().is_some() { 2.0 } else { 0.0 };
         self.sb_over = (sb_shown && sb_content > sb_view).then_some((sb_view, sb_content));
         self.sb_scroll = self.sb_scroll.clamp(0.0, (sb_content - sb_view).max(0.0));
         let avail = sb_view_r - BTN_X - (SB_VIEW_R - BTN_X - BTN_W) - if self.sb_over.is_some() { bar } else { 0.0 };
         let entries = std::mem::take(&mut self.entries);
-        self.entry_w = entries
+        // Each entry's text column, as wide as its widest line, gives its width.
+        let cols: Vec<f32> = entries
             .iter()
-            .zip(&dots)
-            .map(|(e, dot)| {
+            .map(|e| {
                 let mut col = self.measure(gfx, &e.name, 16.0);
                 for (k, l) in e.lines.iter().enumerate() {
                     let lw: f32 = match name_w(e) {
@@ -1174,9 +1256,10 @@ impl PerfPage {
                     };
                     col = col.max(lw);
                 }
-                avail.max((text_x(*dot) + col.ceil() + 9.0).ceil())
+                col.ceil()
             })
             .collect();
+        self.entry_w = cols.iter().zip(&dots).map(|(col, dot)| avail.max((text_x(*dot) + col + 9.0).ceil())).collect();
         self.entries = entries;
         // The tables page keeps detailInfo's 402 px and scrolls under its viewer (17 px in).
         let tb_view = (w - tb_x - PAD_L).max(0.0);
@@ -1196,17 +1279,99 @@ impl PerfPage {
             Mode::HighContrast => (pal.text, pal.text, pal.row_selected),
         };
 
+        // UI Automation: the DirectUI root (1 px right of the page host) and its pages.
+        let mut focus_el: Option<usize> = None;
+        let focus_idx = self.focus_entry();
+        // Only while a UI Automation client is around (`perfuia::wanted`).
+        let mut ax = crate::perfuia::Builder { on: crate::perfuia::wanted(), ..Default::default() };
+        ax.els[0].rect = [SB_X, 0.0, w, h_full];
+        let graphs = (sb_shown && ax.on).then(|| ax.add(0, El::new(Ax::Page, mui(34223), "performancetab_graphs", [SB_X, 0.0, if snap == Some(Snap::Sidebar) { w } else { SB_X + SB_W }, h_full])));
+
         // Sidebar.
         let rects = self.entry_rects();
+        let bordered = self.bordered_entry();
+        // A key-focused entry takes the selection colour while the page has the window focus
+        // (`SetSelectionColorForButton` on KeyFocused).
+        let key_entry = if self.kwindow { self.focus_entry() } else { None };
+        // `SetSidebarAccessibleName`: the current view's entry is renamed each render, without a
+        // name-change event (observed: Narrator reads the focused CPU entry once, though its name
+        // changes every second).
+        if let Some(e) = self.entries.get(self.selected) {
+            let n = self.spoken_name(e);
+            self.acc_names.insert((e.kind, e.key), n);
+        }
         let entries = std::mem::take(&mut self.entries);
         let mut sb_images: Vec<(D2D_RECT_F, ID2D1Bitmap1)> = Vec::new();
         for (i, (e, r)) in entries.iter().zip(&rects).enumerate() {
+            // The focus border moves the content 1 px right and down.
+            let (bx, by) = if bordered == Some(i) { (1.0, 1.0) } else { (0.0, 0.0) };
+            if let Some(g) = graphs {
+                let ids = self.entry_ids(e);
+                let name = self.acc_names.get(&(e.kind, e.key)).cloned().unwrap_or_else(|| e.name.clone());
+                let mut be = El::new(Ax::Button, &name, &ids.button, [r.left, r.top, r.right, r.bottom]).help(&ids.help);
+                be.offscreen = r.bottom <= BTN_Y || r.top >= h;
+                let b = ax.add(g, be);
+                if focus_idx == Some(i) {
+                    focus_el = Some(b);
+                }
+                let off = r.bottom <= BTN_Y || r.top >= h;
+                if !dots[i] {
+                    let mut c = El::new(Ax::Chart, &ids.chart_name, &ids.chart, [r.left + 10.0 + bx, r.top + 10.0 + by, r.left + 70.0 + bx, r.top + 10.0 + by + chart_h(e)]).help(&ids.chart_help);
+                    c.offscreen = off;
+                    ax.add(b, c);
+                }
+                let tx = r.left + text_x(dots[i]) + bx;
+                let ty = r.top + 5.0 + by;
+                // Element widths (measured against GDI's): a line element without left padding
+                // is its text plus 1 px, one with padding the padding plus its text; the title
+                // and the single-element lines span the widest line.
+                let mut run_w: Vec<Vec<f32>> = Vec::new();
+                for line in &e.lines {
+                    let mut v = Vec::new();
+                    for (s, pad) in line {
+                        let tw = self.measure(gfx, s, 12.0).ceil();
+                        v.push(if *pad > 0.0 { pad + tw } else { tw + 1.0 });
+                    }
+                    run_w.push(v);
+                }
+                let mut col = self.measure(gfx, &e.name, 16.0).ceil();
+                for (k, v) in run_w.iter().enumerate() {
+                    col = col.max(match name_w(e) {
+                        Some(nw) if k == 0 && e.adapter_line => nw,
+                        _ => v.iter().sum(),
+                    });
+                }
+                let mut t = El::new(Ax::Text, &e.name, &ids.name, [tx, ty, tx + col, ty + 21.0]);
+                // The original reports a title equal to its adapter name as not a content element.
+                t.content = e.lines.first().and_then(|l| l.first()).is_none_or(|f| f.0 != e.name);
+                t.offscreen = off;
+                ax.add(b, t);
+                for (k, line) in e.lines.iter().enumerate() {
+                    let y = ty + 21.0 + 15.0 * k as f32;
+                    let mut x = tx;
+                    for (n, (s, _)) in line.iter().enumerate() {
+                        let aid = ids.lines.get(k).and_then(|l| l.get(n)).cloned().unwrap_or_default();
+                        let x1 = if line.len() == 1 { tx + col } else { x + run_w[k][n] };
+                        let mut v = El::new(Ax::Edit, s, &aid, [x, y, x1, y + 15.0]);
+                        v.offscreen = off;
+                        ax.add(b, v);
+                        x = x1;
+                    }
+                }
+            }
             if !sb_shown || r.bottom <= BTN_Y || r.top >= h {
                 continue;
             }
-            if i == self.selected || self.hover == Some(i) {
+            if i == self.selected || self.hover == Some(i) || key_entry == Some(i) {
                 fills.push((rect(r.left, r.top, r.right.min(sb_view_r), r.bottom), sel_fill));
             }
+            if bordered == Some(i) {
+                // SetBorderUponNavigatingIntoElement: 1 px of palette colour 0x15.
+                for b in [rect(r.left, r.top, r.right, r.top + 1.0), rect(r.left, r.bottom - 1.0, r.right, r.bottom), rect(r.left, r.top, r.left + 1.0, r.bottom), rect(r.right - 1.0, r.top, r.right, r.bottom)] {
+                    fills.push((b, pal.focus));
+                }
+            }
+            let r = &rect(r.left + bx, r.top + by, r.right, r.bottom);
             if dots[i] {
                 // The entry's dot (`DotIconStyle`: 16 x 16, 5 px down in the button's padding).
                 let inactive = e.kind == Kind::Network && self.data.as_ref().and_then(|d| d.snap.network.adapters.get(e.slot)).is_some_and(|a| !a.connected);
@@ -1251,6 +1416,8 @@ impl PerfPage {
         self.entries = entries;
 
         let sidebar_items = (texts.len(), jobs.len(), fills.len());
+        let tables = (tb_shown && ax.on).then(|| ax.add(0, El::new(Ax::Page, mui(34224), "performancetab_tables", [tb_x, 0.0, w, h_full])));
+        let ax_tables = ax.els.len();
 
         // Selected resource.
         let left = tb_x + PAD_L - self.tb_scroll;
@@ -1288,14 +1455,35 @@ impl PerfPage {
             texts.push(Text::new(&title, TITLE_FONT, left, TITLE_Y, right, primary));
             let title_w = self.measure(gfx, &title, TITLE_FONT);
             texts.push(Text::right(&name, 16.0, left + title_w + 15.0, TITLE_Y + 14.0, right, primary));
+            // The title element is as wide as the title's 28 px text (measured against GDI's
+            // extents); the resource name fills the rest of the row, 15 px after it. The GPU
+            // view's title has the hardware type's title as description.
+            let tp = tables.unwrap_or(0);
+            let tw = title_w.ceil();
+            // `AtmGpuView::ResetStaticContent` sets the shared title element's description to the
+            // hardware type's title and no other view clears it (observed: "GPU" on the CPU view
+            // after a GPU view was shown).
+            if e.kind == Kind::Gpu {
+                self.title_desc = title.clone();
+            }
+            let help = self.title_desc.clone();
+            ax.add(tp, El::new(Ax::Text, &title, "resourceTitle", [left, TITLE_Y, left + tw, TITLE_Y + TITLE_H]).help(&help));
+            ax.add(tp, El::new(Ax::Text, &name, "resourceName", [left + tw + 15.0, TITLE_Y, right, TITLE_Y + TITLE_H]));
             let cc = self.chart_colors(e.kind, false, pal);
             let legend = |dashed: bool| legend_color(pal.mode, e.kind, Rgba::from_colorref(if dashed { cc.line2 } else { cc.line }));
             let info_top = (lay_h - PAD_B - info_h).floor();
             let chart_bottom = info_top - INFO_GAP;
             self.chart_info = rect(left, CHART_Y, right, chart_bottom);
             self.chart_bottom = chart_bottom;
+            let ci = ax.add(tp, El::new(Ax::Group, mui(34494), "chartInfo", [left, CHART_Y, right, chart_bottom]));
+            if self.kfocus == Some(KFocus::Chart) {
+                focus_el = Some(ci);
+            }
             let inner = left + 2.0;
             let mut dyn_right = inner;
+            // dynamicInfo and staticInfo, as tall as the taller of the two (hidden in the view's
+            // summary view); their widths are known after the rows.
+            let dyn_el = (snap.is_none() && ax.on).then(|| ax.add(tp, El::new(Ax::Pane, mui(34492), "dynamicInfo", [inner, info_top, inner, info_top + info_h])));
             let mut y = info_top;
             // The GPU view's values stand in columns, each as wide as its widest label or value.
             let mut col_x = inner;
@@ -1305,6 +1493,11 @@ impl PerfPage {
                     let ty = info_top + k as f32 * DYN_ROW;
                     texts.push(Text::new(label, 12.0, col_x, ty, col_x + cw + 1.0, secondary));
                     texts.push(Text::new(value, VALUE_FONT, col_x, ty + DYN_LABEL_H, col_x + cw + 1.0, primary));
+                    if let Some(p) = dyn_el {
+                        let (la, va, _, help) = dyn_ids(e.kind, label);
+                        ax.add(p, El::new(Ax::Text, label, la, [col_x, ty, col_x + cw, ty + DYN_LABEL_H]).help(if help { label.as_str() } else { "" }));
+                        ax.add(p, El::new(Ax::Edit, value, va, [col_x, ty + DYN_LABEL_H, col_x + cw, ty + DYN_LABEL_H + DYN_VALUE_H]));
+                    }
                 }
                 col_x += cw + DYN_GAP;
                 dyn_right = dyn_right.max(col_x - DYN_GAP);
@@ -1312,6 +1505,12 @@ impl PerfPage {
             for row in dynamic.iter().filter(|_| !columns) {
                 let mut x = inner;
                 for (label, value, dashed) in row {
+                    let (la, va, lg, _) = dyn_ids(e.kind, label);
+                    if let (Some(p), Some(_)) = (dyn_el, dashed) {
+                        let mut l = El::new(Ax::Legend, "", lg, [x, y, x + 2.0, y + DYN_LABEL_H + DYN_VALUE_H]);
+                        l.content = false;
+                        ax.add(p, l);
+                    }
                     // The legend bar: 2 px wide, from 3 px under the label's top to the end of
                     // the value (40 px), solid or in 3 px dashes; the text starts 8 px further.
                     if let Some(dashed) = dashed {
@@ -1328,6 +1527,10 @@ impl PerfPage {
                     let cw = self.measure(gfx, label, 12.0).max(self.measure(gfx, value, VALUE_FONT)).ceil();
                     texts.push(Text::new(label, 12.0, x, y, x + cw + 1.0, secondary));
                     texts.push(Text::new(value, VALUE_FONT, x, y + DYN_LABEL_H, x + cw + 1.0, primary));
+                    if let Some(p) = dyn_el {
+                        ax.add(p, El::new(Ax::Text, label, la, [x, y, x + cw, y + DYN_LABEL_H]));
+                        ax.add(p, El::new(Ax::Edit, value, va, [x, y + DYN_LABEL_H, x + cw, y + DYN_LABEL_H + DYN_VALUE_H]));
+                    }
                     x += cw + DYN_GAP;
                     dyn_right = dyn_right.max(x - DYN_GAP);
                 }
@@ -1340,8 +1543,20 @@ impl PerfPage {
             // Static labels and values are drawn 2 px into elements 4 px wider than their text.
             let signal_label = mui(34564);
             let label_w = statics.iter().map(|(l, _)| l.as_str()).chain(signal.map(|_| signal_label)).map(|l| self.measure(gfx, l, 12.0).ceil()).fold(0.0, f32::max) + 4.0;
+            if let Some(p) = dyn_el {
+                ax.els[p].rect[2] = dyn_right;
+            }
+            let stat_el = (snap.is_none() && ax.on).then(|| ax.add(tp, El::new(Ax::Pane, mui(34493), "staticInfo", [dyn_right, info_top, right, info_top + info_h])));
+            let vx = dyn_right + 10.0 + label_w + 10.0;
             for (k, (l, v)) in statics.iter().enumerate() {
                 let y = info_top + k as f32 * STAT_ROW;
+                if let Some(p) = stat_el {
+                    let (la, va) = static_ids(l);
+                    let lw = self.measure(gfx, l, 12.0).ceil() + 4.0;
+                    ax.add(p, El::new(Ax::Text, l, la, [dyn_right + 10.0, y, dyn_right + 10.0 + lw, y + STAT_ROW]));
+                    let vw = (self.measure(gfx, v, 12.0).ceil() + 4.0).min((right - vx).max(0.0));
+                    ax.add(p, El::new(Ax::Edit, v, va, [vx, y, vx + vw, y + STAT_ROW]).help(&self.static_help(e.kind, l)));
+                }
                 texts.push(Text::new(l, 12.0, dyn_right + 10.0 + 2.0, y, right, secondary));
                 // A value too long for the page ends in an ellipsis 4 px inside its edge
                 // (measured on the narrow GPU view).
@@ -1352,6 +1567,11 @@ impl PerfPage {
             // "Signal strength:" and its icon, at the value element's top left.
             if let Some(bars) = signal {
                 let y = info_top + statics.len() as f32 * STAT_ROW;
+                if let Some(p) = stat_el {
+                    let lw = self.measure(gfx, signal_label, 12.0).ceil() + 4.0;
+                    ax.add(p, El::new(Ax::Text, signal_label, "signal_Label", [dyn_right + 10.0, y, dyn_right + 10.0 + lw, y + STAT_ROW]));
+                    ax.add(p, El::new(Ax::Edit, "", "signal", [vx, y, vx + 16.0, y + STAT_ROW + 1.0]));
+                }
                 texts.push(Text::new(signal_label, 12.0, dyn_right + 10.0 + 2.0, y, right, secondary));
                 let key = (bars, dpi, pal.background.d2d().r.to_bits() ^ pal.background.d2d().g.to_bits().rotate_left(8) ^ pal.background.d2d().b.to_bits().rotate_left(16));
                 if !self.icons.contains_key(&key) {
@@ -1367,7 +1587,23 @@ impl PerfPage {
                 }
             }
             self.gpu_selectors.clear();
-            self.layout_charts(gfx, &e, &d, left, right, chart_bottom, pal, secondary, &mut texts, &mut jobs, &mut fills, &mut images);
+            // chartInfo with the focus border: 1 px of palette colour 0x15 inside its edges, its
+            // content laid out 1 px in on every side (measured).
+            let ci_border = self.kborder && self.kfocus == Some(KFocus::Chart);
+            let i = if ci_border { 1.0 } else { 0.0 };
+            if ci_border {
+                for b in [rect(left, CHART_Y, right, CHART_Y + 1.0), rect(left, chart_bottom - 1.0, right, chart_bottom), rect(left, CHART_Y, left + 1.0, chart_bottom), rect(right - 1.0, CHART_Y, right, chart_bottom)] {
+                    fills.push((b, pal.focus));
+                }
+            }
+            self.ci_top = CHART_Y + i;
+            self.ax = std::mem::take(&mut ax);
+            self.ax_ci = ci;
+            self.layout_charts(gfx, &e, &d, left + i, right - i, chart_bottom - i, pal, secondary, &mut texts, &mut jobs, &mut fills, &mut images);
+            ax = std::mem::take(&mut self.ax);
+            if let Some(KFocus::Selector(j)) = self.kfocus {
+                focus_el = ax.els.iter().enumerate().filter(|(_, x)| x.aid.starts_with("sel_eng_")).nth(j).map(|(k, _)| k);
+            }
         }
 
         // The tables page scrolled down.
@@ -1383,8 +1619,20 @@ impl PerfPage {
             images.iter_mut().for_each(|i| up(&mut i.0));
             self.gpu_selectors.iter_mut().for_each(|s| up(&mut s.0));
             self.tips.iter_mut().for_each(|s| up(&mut s.0));
+            self.over_fills.iter_mut().for_each(|s| up(&mut s.0));
             up(&mut self.chart_info);
+            for el in ax.els.iter_mut().skip(ax_tables) {
+                el.rect[1] -= dy;
+                el.rect[3] -= dy;
+            }
         }
+        // Elements outside the tables viewer are offscreen.
+        for el in ax.els.iter_mut().skip(ax_tables) {
+            if el.rect[3] <= 0.0 || el.rect[1] >= h || el.rect[2] <= tb_x + PAD_L || el.rect[0] >= w {
+                el.offscreen = true;
+            }
+        }
+        self.publish_access(ax, focus_el);
 
         // Charts: drawn with GDI/GDI+ at device pixels while the frame is drawn, each copied into
         // a bitmap shared by every chart of its size (Direct2D flushes before a bitmap that a
@@ -1423,6 +1671,7 @@ impl PerfPage {
             }
         }
         let mut buf = std::mem::take(&mut self.text);
+        let over_fills = std::mem::take(&mut self.over_fills);
         let r = self.surface.draw(gfx, |dc, _w, _h| unsafe {
             dc.Clear(Some(&pal.background.d2d()));
             let brush = dc.CreateSolidColorBrush(&pal.text.d2d(), None)?;
@@ -1471,6 +1720,12 @@ impl PerfPage {
                     dc.DrawBitmap(b, Some(r), 1.0, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None, None);
                     dc.PopAxisAlignedClip();
                 }
+            }
+            for (r, c) in &over_fills {
+                dc.PushAxisAlignedClip(&clips[1], D2D1_ANTIALIAS_MODE_ALIASED);
+                brush.SetColor(&c.d2d());
+                dc.FillRectangle(r, &brush);
+                dc.PopAxisAlignedClip();
             }
             for (k, t) in texts.iter().enumerate() {
                 dc.PushAxisAlignedClip(&clips[group(k, sidebar_items.0)], D2D1_ANTIALIAS_MODE_ALIASED);
@@ -1778,11 +2033,13 @@ impl PerfPage {
                 let numa = self.cpu_mode == CpuMode::Numa;
                 let (series, kernels, list) = if numa { (&h.per_node, &h.per_node_kernel, &d.snap.cpu.per_node) } else { (&h.per_cpu, &h.per_cpu_kernel, &d.snap.cpu.per_cpu) };
                 let (l, r) = (left + 2.0, right - 2.0);
-                texts.push(Text::new(over_title, 11.0, l, CHART_Y, r, secondary));
-                texts.push(Text::right(mui(33836), 11.0, l, CHART_Y, r, secondary));
+                texts.push(Text::new(over_title, 11.0, l, self.ci_top, r, secondary));
+                texts.push(Text::right(mui(33836), 11.0, l, self.ci_top, r, secondary));
+                let host = self.ax.add(self.ax_ci, El::new(Ax::Pane, mui(if numa { 34483 } else { 34482 }), if numa { "numaCpuHost" } else { "logicalCpuHost" }, [left, self.ci_top, right, bottom]));
+                self.ax_row(gfx, host, (over_title, if numa { "CpuChartTitleNuma" } else { "CpuChartTitleLogical" }), (mui(33836), if numa { "cpuMaxLabelNuma" } else { "cpuMaxLabelLogical" }), l, r, self.ci_top);
                 let n = series.len();
                 let (rows, cols) = dimension(n);
-                let top = CHART_Y + LABEL_H + 3.0;
+                let top = self.ci_top + LABEL_H + 3.0;
                 let gb_ = bottom - LABEL_H - 2.0;
                 let (gw, gh) = (r - l, gb_ - top);
                 let nodes = d.snap.cpu.per_node.len();
@@ -1797,34 +2054,55 @@ impl PerfPage {
                     if n > 8 {
                         self.static_grids.insert(key.clone());
                     }
-                    if let Some(item) = list.get(k) {
-                        self.tips.push((rect(x0, y0, x1, y1), key.clone(), cpu_tip(item, nodes, numa)));
+                    let tip = list.get(k).map(|item| cpu_tip(item, nodes, numa)).unwrap_or_default();
+                    if list.get(k).is_some() {
+                        self.tips.push((rect(x0, y0, x1, y1), key.clone(), tip.clone()));
                     }
+                    // The charts are named by their processor ("CPU" index node), or node.
+                    let cname = match list.get(k) {
+                        Some(item) if !numa => {
+                            let (node, index) = tm_data::cpu::numa_id(&item.0);
+                            format!("CPU{index}{node}")
+                        }
+                        _ => format!("NUMA{k}"),
+                    };
+                    self.ax.add(host, El::new(Ax::Chart, &cname, &cname, [x0, y0, x1, y1]).help(&tip));
                     jobs.push(ChartJob { key, r: rect(x0, y0, x1, y1), kind: Kind::Cpu, sidebar: false, data: series[k].points(), second: kernel.map(|k| (k, true)), max: 100.0, reference: None });
                 }
+                self.ax.add(host, El::new(Ax::Text, " ", "cpuBottom", [l, bottom - LABEL_H, r, bottom]));
             }
             Kind::Cpu => {
-                texts.push(Text::new(mui(34280), 11.0, left, CHART_Y, right, secondary));
-                texts.push(Text::right(mui(33836), 11.0, left, CHART_Y, right, secondary));
+                texts.push(Text::new(mui(34280), 11.0, left, self.ci_top, right, secondary));
+                texts.push(Text::right(mui(33836), 11.0, left, self.ci_top, right, secondary));
                 let cb = bottom - LABEL_H - 2.0;
                 let kernel = self.kernel_times.then(|| h.cpu_kernel.points());
-                jobs.push(ChartJob { key: "cpu".into(), r: rect(left, CHART_Y + LABEL_H + 3.0, right, cb), kind: Kind::Cpu, sidebar: false, data: e.series, second: kernel.map(|k| (k, true)), max: 100.0, reference: None });
+                jobs.push(ChartJob { key: "cpu".into(), r: rect(left, self.ci_top + LABEL_H + 3.0, right, cb), kind: Kind::Cpu, sidebar: false, data: e.series, second: kernel.map(|k| (k, true)), max: 100.0, reference: None });
                 texts.push(Text::new(rate_label, 11.0, left, cb + 2.0, right, secondary));
                 texts.push(Text::right(mui(33824), 11.0, left, cb + 2.0, right, secondary));
+                let host = self.ax.add(self.ax_ci, El::new(Ax::Pane, mui(34481), "overallCpuHost", [left, self.ci_top, right, bottom]));
+                self.ax_row(gfx, host, (mui(34280), "cpuChartTitle"), (mui(33836), "cpuMaxLabel"), left, right, self.ci_top);
+                self.ax.add(host, El::new(Ax::Chart, mui(33845), "primaryCpuChart", [left, self.ci_top + LABEL_H + 3.0, right, cb]).help(mui(34650)));
+                self.ax_row(gfx, host, (rate_label, "RateLabelCpu"), (mui(33824), "cpuMinLabel"), left, right, cb + 2.0);
             }
             Kind::Memory => {
                 let m = &d.snap.memory;
-                texts.push(Text::new(mui(34360), 11.0, left, CHART_Y, right, secondary));
-                texts.push(Text::right(&bytes_text(m.total), 11.0, left, CHART_Y, right, secondary));
+                texts.push(Text::new(mui(34360), 11.0, left, self.ci_top, right, secondary));
+                texts.push(Text::right(&bytes_text(m.total), 11.0, left, self.ci_top, right, secondary));
                 // memAvailabilityBar: 84 px at the bottom of chartInfo, 6 px under the rate
                 // label: an 18 px title row, then the 52 px bar box (rect(1rp,1rp,1rp,1rp)).
                 let bar_top = bottom - 84.0;
                 let rate_y = bar_top - 6.0 - LABEL_H;
                 let cb = rate_y - 2.0;
-                jobs.push(ChartJob { key: "mem".into(), r: rect(left, CHART_Y + LABEL_H + 3.0, right, cb), kind: Kind::Memory, sidebar: false, data: e.series, second: None, max: 100.0, reference: None });
+                jobs.push(ChartJob { key: "mem".into(), r: rect(left, self.ci_top + LABEL_H + 3.0, right, cb), kind: Kind::Memory, sidebar: false, data: e.series, second: None, max: 100.0, reference: None });
                 texts.push(Text::new(rate_label, 11.0, left, rate_y, right, secondary));
                 texts.push(Text::right(mui(33818), 11.0, left, rate_y, right, secondary));
                 texts.push(Text::new(mui(34361), 11.0, left, bar_top, right, secondary));
+                let ci = self.ax_ci;
+                self.ax_row(gfx, ci, (mui(34360), "memoryUsageTitle"), (bytes_text(m.total).as_str(), "memory_size"), left, right, self.ci_top);
+                self.ax.add(ci, El::new(Ax::Chart, mui(34360), "memoryUsageGraph", [left, self.ci_top + LABEL_H + 3.0, right, cb]).help(mui(34355)));
+                self.ax_row(gfx, ci, (rate_label, "RateLabelMem"), (mui(33818), "memoryMinLabel"), left, right, rate_y);
+                let bar = self.ax.add(ci, El::new(Ax::Pane, mui(33803), "memAvailabilityBar", [left, bar_top, right, bar_top + 84.0]));
+                self.ax.add(bar, El::new(Ax::Text, mui(34361), "BarTopLabel", [left, bar_top, right, bar_top + 18.0]));
                 // BarchartMemoryHolder: a 1 px box (TASKMANAGER part 23) below the 18 px title;
                 // inside it In use, Modified, Standby and Free (`SetBarWidths`: each
                 // round(width x share), Free the rest), In use and Modified filled with parts 21
@@ -1841,6 +2119,22 @@ impl PerfPage {
                 let w_free = cx as f32 - w_use - w_mod - w_sb;
                 fills.push((rect(bx0, by0, bx1, by1), border));
                 let mut x = bx0 + 1.0;
+                // The segments' elements and their descriptions (shown as tooltips): the sizes in
+                // MB, with the compression store's figures for In use.
+                let mb = |b: u64| ((b + 524288) / 1048576).to_string();
+                // Line breaks as the string table has them (CR LF).
+                let crlf = |s: String| s.replace("\r\n", "\n").replace('\n', "\r\n");
+                let in_use_help = if m.compression_enabled {
+                    fmt(mui(33617), &[&mb(m.in_use), &mb(m.compressed_in_use), &mb(m.compressed_data), &mb(m.compressed_data.saturating_sub(m.compressed_in_use))])
+                } else {
+                    fmt(mui(33611), &[&mb(m.in_use), "0"])
+                };
+                let segs = [(33852, "BarchartInuse", crlf(in_use_help)), (33841, "BarchartModified", crlf(fmt(mui(33612), &[&mb(m.modified)]))), (33853, "BarchartStandby", crlf(fmt(mui(33613), &[&mb(m.standby)]))), (33854, "BarchartFree", crlf(fmt(mui(33614), &[&mb(m.free)])))];
+                let mut sx = x;
+                for ((id, aid, help), wseg) in segs.iter().zip([w_use, w_mod, w_sb, w_free]) {
+                    self.ax.add(bar, El::new(Ax::Image, mui(*id), aid, [sx, by0 + 1.0, sx + wseg.max(0.0), by1 - 1.0]).help(help));
+                    sx += wseg.max(0.0);
+                }
                 for (k, (wseg, fill)) in [(w_use, use_fill), (w_mod, mod_fill), (w_sb, bg), (w_free, bg)].into_iter().enumerate() {
                     if wseg <= 0.0 {
                         continue;
@@ -1861,11 +2155,15 @@ impl PerfPage {
                 let rate_top = rate_bottom - 67.0;
                 let rate_title_y = rate_top - LABEL_H - 3.0;
                 let time_label_y = rate_title_y - 6.0 - LABEL_H;
-                texts.push(Text::new(mui(34461), 11.0, left, CHART_Y, right, secondary));
-                texts.push(Text::right(mui(34462), 11.0, left, CHART_Y, right, secondary));
-                jobs.push(ChartJob { key: format!("diskt{num}"), r: rect(left, CHART_Y + LABEL_H + 3.0, right, time_label_y - 2.0), kind: Kind::Disk, sidebar: false, data: e.series, second: None, max: 100.0, reference: None });
+                texts.push(Text::new(mui(34461), 11.0, left, self.ci_top, right, secondary));
+                texts.push(Text::right(mui(34462), 11.0, left, self.ci_top, right, secondary));
+                jobs.push(ChartJob { key: format!("diskt{num}"), r: rect(left, self.ci_top + LABEL_H + 3.0, right, time_label_y - 2.0), kind: Kind::Disk, sidebar: false, data: e.series, second: None, max: 100.0, reference: None });
                 texts.push(Text::new(rate_label, 11.0, left, time_label_y, right, secondary));
                 texts.push(Text::right(mui(34478), 11.0, left, time_label_y, right, secondary));
+                let ci = self.ax_ci;
+                self.ax_row(gfx, ci, (mui(34461), "diskTimeTitle"), (mui(34462), "diskMaxLabel"), left, right, self.ci_top);
+                self.ax.add(ci, El::new(Ax::Chart, mui(34461), &format!("disk_time_{num}"), [left, self.ci_top + LABEL_H + 3.0, right, time_label_y - 2.0]).help(mui(34653)));
+                self.ax_row(gfx, ci, (rate_label, "RateLabelDiskTime"), (mui(34478), "diskMinLabel"), left, right, time_label_y);
                 // The chart is created when the view is first shown and rendered at once.
                 if !self.disk_scales.contains_key(&num) {
                     let mut sc = AutoScale::default();
@@ -1876,6 +2174,9 @@ impl PerfPage {
                 let sc = scale::DISK_RATE[self.disk_scales[&num].current.unwrap_or(0)];
                 texts.push(Text::new(mui(34460), 11.0, left, rate_title_y, right, secondary));
                 texts.push(Text::right(mui(sc.label), 11.0, left, rate_title_y, right, secondary));
+                self.ax_row(gfx, ci, (mui(34460), "diskRateTitle"), (mui(sc.label), "disk_rate_unit"), left, right, rate_title_y);
+                self.ax.add(ci, El::new(Ax::Chart, mui(34460), &format!("disk_util_{num}"), [left, rate_top, right, rate_bottom]).help(mui(34652)));
+                self.ax_row(gfx, ci, (rate_label, "RateLabelDiskRate"), (mui(34478), "diskRateMinLabel"), left, right, rate_label_y);
                 let f = sc.factor();
                 let read = h.disk_read.get(e.slot).map(Series::points).unwrap_or([0.0; POINTS]).map(|v| v * f);
                 let write = h.disk_write.get(e.slot).map(Series::points).unwrap_or([0.0; POINTS]).map(|v| v * f);
@@ -1906,9 +2207,16 @@ impl PerfPage {
                     self.net_scales.insert(luid, sc);
                 }
                 let sc = scale::NET_RATE[self.net_scales[&luid].current.unwrap_or(0)];
-                texts.push(Text::new(mui(34560), 11.0, left, CHART_Y, right, secondary));
-                texts.push(Text::right(mui(sc.label), 11.0, left, CHART_Y, right, secondary));
+                texts.push(Text::new(mui(34560), 11.0, left, self.ci_top, right, secondary));
+                texts.push(Text::right(mui(sc.label), 11.0, left, self.ci_top, right, secondary));
                 let cb = bottom - LABEL_H - 2.0;
+                let ci = self.ax_ci;
+                let ad = d.snap.network.adapters.get(e.slot);
+                let bluetooth = ad.is_some_and(|a| a.flags & 8 != 0);
+                let index = ad.map_or(e.slot as u32, |a| a.index);
+                self.ax_row(gfx, ci, (mui(34560), "netChartTitle"), (mui(sc.label), "netChartMax"), left, right, self.ci_top);
+                self.ax.add(ci, El::new(Ax::Chart, mui(34560), &format!("net_activity_{index}"), [left, self.ci_top + LABEL_H + 3.0, right, cb]).help(mui(if bluetooth { 34656 } else { 34654 })));
+                self.ax_row(gfx, ci, (rate_label, "RateLabelNet"), (mui(33819), "netChartMin"), left, right, cb + 2.0);
                 let f = sc.factor();
                 let nh = h.net.iter().find(|x| x.luid == luid);
                 let recv = nh.map(|x| x.recv.points()).unwrap_or([0.0; POINTS]).map(|v| v * f);
@@ -1916,7 +2224,7 @@ impl PerfPage {
                 let text = if sc.reference != 0 { mui(sc.reference).to_string() } else { String::new() };
                 jobs.push(ChartJob {
                     key: format!("net{luid}"),
-                    r: rect(left, CHART_Y + LABEL_H + 3.0, right, cb),
+                    r: rect(left, self.ci_top + LABEL_H + 3.0, right, cb),
                     kind: Kind::Network,
                     sidebar: false,
                     data: recv,
@@ -1928,7 +2236,7 @@ impl PerfPage {
                 texts.push(Text::right(mui(33819), 11.0, left, cb + 2.0, right, secondary));
             }
             Kind::Gpu => {
-                self.layout_gpu(gfx, e, d, left - 2.0, right, bottom, pal, secondary, texts, jobs, images);
+                self.layout_gpu(gfx, e, d, left - 2.0, right, bottom, pal, secondary, texts, jobs, fills, images);
             }
         }
     }
@@ -1938,7 +2246,7 @@ impl PerfPage {
     /// engine chart), and under them the dedicated and shared memory charts (`gpuMemoryCharts`,
     /// each shown when its cap is not 0). `l` is chartInfo's left edge.
     #[allow(clippy::too_many_arguments)]
-    fn layout_gpu(&mut self, gfx: &Gfx, e: &Entry, d: &UiData, l: f32, r: f32, bottom: f32, pal: &Palette, secondary: Rgba, texts: &mut Vec<Text>, jobs: &mut Vec<ChartJob>, images: &mut Vec<(D2D_RECT_F, ID2D1Bitmap1)>) {
+    fn layout_gpu(&mut self, gfx: &Gfx, e: &Entry, d: &UiData, l: f32, r: f32, bottom: f32, pal: &Palette, secondary: Rgba, texts: &mut Vec<Text>, jobs: &mut Vec<ChartJob>, fills: &mut Vec<(D2D_RECT_F, Rgba)>, images: &mut Vec<(D2D_RECT_F, ID2D1Bitmap1)>) {
         let Some(a) = d.snap.gpu.adapters.get(e.slot).cloned() else { return };
         let key = a.key();
         let h = d.history.gpu.iter().find(|x| x.key == key).cloned().unwrap_or_default();
@@ -1948,13 +2256,23 @@ impl PerfPage {
         let hw = HwStrings::of(a.hw_type);
         let mem: Vec<(u32, u64, &Series, &str)> = [(hw.dedicated, a.dedicated_cap(), &h.dedicated, "ded"), (hw.shared, a.shared_system, &h.shared, "shr")].into_iter().filter(|m| m.1 > 0).collect();
         let mem_h = if mem.is_empty() { 0.0 } else { 7.0 + 83.0 * mem.len() as f32 + 4.0 * (mem.len() - 1) as f32 };
-        let grid_top = CHART_Y + 2.0;
+        let grid_top = self.ci_top + 2.0;
         let grid_bottom = bottom - mem_h;
         let mut y = grid_bottom + 5.0;
+        let ids = format!("{}_{}_{}", a.phys, a.luid >> 32, a.luid & 0xffff_ffff);
+        // The engine grid's pane (`gpu_chart_m_...`): from 2 px in to chartInfo's right edge, 2
+        // px over the memory block (measured); its elements are added after the memory charts'
+        // in the tree order below.
+        let pane = self.ax.add(self.ax_ci, El::new(Ax::Pane, mui(if self.gpu_single_view { 41027 } else { 41028 }), &format!("gpu_chart_{}_{ids}", if self.gpu_single_view { "s" } else { "m" }), [l + 2.0, self.ci_top, r, grid_bottom - 2.0]));
+        let mut mem_els = Vec::new();
         for (title, cap, series, tag) in mem {
             texts.push(Text::new(mui(title), 11.0, l + 4.0, y, r - 2.0, secondary));
             texts.push(Text::right(&gpu_size_text(&self.nf, cap), 11.0, l + 4.0, y, r - 2.0, secondary));
             jobs.push(ChartJob { key: format!("gpu{tag}{key}"), r: rect(l + 4.0, y + LABEL_H + 3.0, r - 2.0, y + LABEL_H + 3.0 + 67.0), kind: Kind::Gpu, sidebar: false, data: series.points(), second: None, max: 100.0, reference: None });
+            // The elements keep the UIFILE's names ("Dedicated GPU memory usage") and take the
+            // hardware type's label as description.
+            let (name, aid) = if tag == "ded" { (41012, "gpuMemUsageTitle") } else { (41013, "gpuMemUsageShared") };
+            mem_els.push((mui(name), aid, mui(title), gpu_size_text(&self.nf, cap), format!("{tag}_mem_{ids}"), y));
             y += LABEL_H + 3.0 + 67.0 + 4.0;
         }
         // Engine charts: the grid from 2 px in to chartInfo's right edge, cells split evenly,
@@ -1974,30 +2292,65 @@ impl PerfPage {
         let (gx, gw, gh) = (l + 2.0, r - (l + 2.0), grid_bottom - grid_top);
         let scale = self.surface.scale.max(1.0);
         let expander = self.expander(gfx, pal, scale);
-        for (k, id) in ids.iter().enumerate() {
+        let engine_ids = ids;
+        let ids = format!("{}_{}", a.phys, a.luid & 0xffff_ffff);
+        // The focused selector with the border: 2 px wider and taller, its content 1 px in,
+        // its chart 2 px lower (measured).
+        let focused_sel = match self.kfocus {
+            Some(KFocus::Selector(j)) if self.kborder => Some(j),
+            _ => None,
+        };
+        for (k, id) in engine_ids.iter().enumerate() {
             let Some(id) = *id else { continue };
             let Some(eng) = a.engines.iter().find(|x| x.id == id) else { continue };
             let (row, col) = (k / cols, k % cols);
             let (x0, x1, y0, y1, gap) = if self.gpu_single_view {
-                (l + 2.0, r, CHART_Y, grid_bottom, 4.0)
+                (l + 2.0, r, self.ci_top, grid_bottom, 4.0)
             } else {
                 let x0 = gx + (col as f32 * gw / cols as f32).floor() + 2.0;
                 let x1 = gx + ((col + 1) as f32 * gw / cols as f32).floor() - 2.0;
                 (x0, x1, grid_top + (row as f32 * gh / rows as f32).floor(), grid_top + ((row + 1) as f32 * gh / rows as f32).floor(), 6.0)
             };
+            let j = self.gpu_selectors.len();
+            let fb = if focused_sel == Some(j) { 1.0 } else { 0.0 };
             // Selector: the expander (13 px, the header sort arrow centred in it), the engine
             // name, and the engine's utilization right-aligned.
-            if let Some((b, w, hh)) = expander.clone() {
-                images.push((rect(x0, y0, x0 + w, y0 + hh), b));
+            let ex = if fb > 0.0 { self.expander_on(gfx, pal, scale, selector_colors(pal).1) } else { expander.clone() };
+            if let Some((b, w, hh)) = ex {
+                images.push((rect(x0 + fb, y0 + fb, x0 + fb + w, y0 + fb + hh), b));
             }
             // engineTitle: 10 pt; the rate 11 px, 1 px lower (measured).
             let tx = x0 + 13.0 + 2.0;
-            texts.push(Text::new(&eng.name, 13.0, tx, y0, x1, secondary));
+            texts.push(Text::new(&eng.name, 13.0, tx + fb, y0 + fb, x1, secondary));
             let tw = self.measure(gfx, &eng.name, 13.0);
-            self.gpu_selectors.push((rect(x0, y0, tx + tw + 4.0, y0 + 17.0), key, (!self.gpu_single_view).then_some(k)));
-            texts.push(Text::right(&format!("{:.0}%", eng.utilization), 11.0, x0, y0 + 2.0, x1, secondary));
+            // The selector element: the expander, 2 px, the name, 2 px (measured with GDI).
+            let sel_r = rect(x0, y0, tx + tw.ceil() + 2.0 + 2.0 * fb, y0 + 17.0 + 2.0 * fb);
+            if fb > 0.0 {
+                // SetBorderUponNavigatingIntoElement over the button's keyfocused look.
+                let mut over = std::mem::take(&mut self.over_fills);
+                self.selector_focus_look(pal, sel_r, fills, &mut over);
+                self.over_fills = over;
+            }
+            self.gpu_selectors.push((sel_r, key, (!self.gpu_single_view).then_some(k)));
+            let rate = format!("{:.0}%", eng.utilization);
+            texts.push(Text::right(&rate, 11.0, x0, y0 + 2.0 + fb, x1, secondary));
             let data = h.engine(id).map(Series::points).unwrap_or([0.0; POINTS]);
-            jobs.push(ChartJob { key: format!("gpue{key}_{k}_{}", self.gpu_single_view as u8), r: rect(x0 + 2.0, y0 + 22.0, x1 - 2.0, y1 - gap), kind: Kind::Gpu, sidebar: false, data, second: None, max: 100.0, reference: None });
+            let cr = rect(x0 + 2.0, y0 + 22.0 + 2.0 * fb, x1 - 2.0, y1 - gap);
+            jobs.push(ChartJob { key: format!("gpue{key}_{k}_{}", self.gpu_single_view as u8), r: cr, kind: Kind::Gpu, sidebar: false, data, second: None, max: 100.0, reference: None });
+            if self.ax.on {
+                let rw = self.measure(gfx, &rate, 11.0).ceil();
+                self.ax.add(pane, El::new(Ax::Button, &eng.name, &format!("sel_eng_{ids}_{id}"), [sel_r.left, sel_r.top, sel_r.right, sel_r.bottom]));
+                self.ax.add(pane, El::new(Ax::Text, &rate, "engineUtilizationRate", [x1 - rw, y0, x1, sel_r.bottom]));
+                self.ax.add(pane, El::new(Ax::Chart, "", &format!("{}_eng_{ids}_{id}", if self.gpu_single_view { "sin" } else { "mul" }), [cr.left, cr.top, cr.right, cr.bottom]));
+            }
+        }
+        let ci = self.ax_ci;
+        let on = self.ax.on;
+        for (name, aid, help, cap, chart, y) in mem_els.into_iter().filter(|_| on) {
+            let cw = self.measure(gfx, &cap, 11.0).ceil();
+            self.ax.add(ci, El::new(Ax::Text, name, aid, [l + 4.0, y, r - 2.0 - cw, y + LABEL_H]).help(help));
+            self.ax.add(ci, El::new(Ax::Text, &cap, "gpuMemoryMax", [r - 2.0 - cw, y, r - 2.0, y + LABEL_H]));
+            self.ax.add(ci, El::new(Ax::Chart, name, &chart, [l + 4.0, y + LABEL_H + 3.0, r - 2.0, y + LABEL_H + 3.0 + 67.0]).help(help));
         }
     }
 
@@ -2018,7 +2371,7 @@ impl PerfPage {
         let dpi = (96.0 * scale).round() as u32;
         // The grid ends 2 px above chartInfo's bottom (measured: its border at 846 where the
         // overall chart's frame ends at 833 with its 15 px label row under it).
-        let top = CHART_Y + LABEL_H + 3.0;
+        let top = self.ci_top + LABEL_H + 3.0;
         let (w, h) = (right - left, bottom - 2.0 - top);
         let block_w = heat_block_width(dpi, self.kernel_times) as f32 / scale;
         let (_, _, cells) = heat_cells(list.len(), w, h, block_w);
@@ -2037,7 +2390,9 @@ impl PerfPage {
         };
         // Unlike the other chart titles, this one is in the text colour (measured: #FFFFFF in
         // dark, #000000 in light).
-        texts.push(Text::new(mui(34278), 11.0, left, CHART_Y, right, text_color));
+        texts.push(Text::new(mui(34278), 11.0, left, self.ci_top, right, text_color));
+        let host = self.ax.add(self.ax_ci, El::new(Ax::Pane, "", "heatMapCpuHost", [left, self.ci_top, right, bottom]));
+        self.ax.add(host, El::new(Ax::Text, mui(34278), "heatMapTitle", [left, self.ci_top, right, self.ci_top + LABEL_H]));
         fills.push((rect(left, top, right, top + h), Rgba::hex(0x117DBB)));
         fills.push((rect(left + 1.0, top + 1.0, right - 1.0, top + h - 1.0), pal.background));
         let nodes = d.snap.cpu.per_node.len();
@@ -2088,8 +2443,13 @@ impl PerfPage {
     /// Header) in a 13 x 17 element over the page background. Returns the bitmap and its size
     /// in DIPs.
     fn expander(&mut self, gfx: &Gfx, pal: &Palette, scale: f32) -> Option<(ID2D1Bitmap1, f32, f32)> {
+        self.expander_on(gfx, pal, scale, pal.background)
+    }
+
+    /// The expander drawn over `background` (the keyfocused selector's fill).
+    fn expander_on(&mut self, gfx: &Gfx, pal: &Palette, scale: f32, background: Rgba) -> Option<(ID2D1Bitmap1, f32, f32)> {
         let (w, h) = ((13.0 * scale).round() as i32, (17.0 * scale).round() as i32);
-        let bg = pal.background.d2d();
+        let bg = background.d2d();
         let key = (pal.mode as u8, scale.to_bits(), bg.r.to_bits() ^ bg.g.to_bits().rotate_left(8) ^ bg.b.to_bits().rotate_left(16));
         if !self.expanders.contains_key(&key) {
             let class = match pal.mode {
@@ -2097,11 +2457,561 @@ impl PerfPage {
                 Mode::Dark => w!("DarkMode_ItemsView::Header"),
                 Mode::Light => w!("ItemsView::Header"),
             };
-            let b = theme_part_bitmap(gfx, class, 4, 2, w, h, pal.background)?;
+            let b = theme_part_bitmap(gfx, class, 4, 2, w, h, background)?;
             self.expanders.insert(key, b);
         }
         self.expanders.get(&key).map(|b| (b.clone(), w as f32 / scale, h as f32 / scale))
     }
+}
+
+/// Keyboard focus (`WdcMonitor::OnInput`, `AtmDashboard::OnInput`, `HandleTabNavigation`,
+/// `OnSidebarUpDownNavigationEvent`, `UpdateDashboardKeyFocus`, `SetSelectionOnSidebar`,
+/// `ClearAllKeyboardFocusBorders`, `SetBorderUponNavigatingIntoElement`; observed on the real app
+/// with `tm-parity keys`, `taskmgr-exe.md` section 15 "Keyboard").
+impl PerfPage {
+    /// The page's DirectUIHWND, which holds the page's keyboard focus.
+    pub fn focus_window(&self) -> windows::Win32::Foundation::HWND {
+        self.bar_host.as_ref().map(|h| h.hwnd).unwrap_or_default()
+    }
+
+    /// Publishes the keyboard focus to UI Automation at once (the elements are those of the last
+    /// render; the next render publishes it again).
+    fn sync_focus(&self) {
+        let Some(acc) = self.access.as_ref() else { return };
+        let key = {
+            let Ok(m) = acc.model.lock() else { return };
+            let aid = match self.kfocus {
+                Some(KFocus::Entry(..)) => self.focus_entry().and_then(|i| self.entries.get(i)).map(|e| self.entry_ids(e).button),
+                Some(KFocus::Chart) => Some("chartInfo".to_string()),
+                Some(KFocus::Selector(j)) => m.els.iter().filter(|e| e.aid.starts_with("sel_eng_")).nth(j).map(|e| e.aid.clone()),
+                None => None,
+            };
+            aid.and_then(|a| m.els.iter().find(|e| e.aid == a && matches!(e.kind, Ax::Button | Ax::Group)).map(|e| e.key.clone()))
+        };
+        acc.set_focus(key);
+    }
+
+    /// Gives the DirectUIHWND the window focus.
+    pub fn focus(&self) {
+        self.sync_focus();
+        let h = self.focus_window();
+        if !h.is_invalid() {
+            unsafe {
+                let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(h));
+            }
+        }
+    }
+
+    /// A UI Automation client turned up: the next render builds the element list.
+    pub fn access_wanted(&mut self) {
+        self.dirty = true;
+    }
+
+    /// The DirectUIHWND gained or lost the window focus. Losing it clears the borders; gaining
+    /// it other than by a press on the page (the window activated, Alt+Tab, the title bar)
+    /// borders the focused element (observed: the CPU entry 62 px tall after a title-bar click).
+    pub fn set_window_focus(&mut self, on: bool) {
+        if self.kwindow != on {
+            self.kwindow = on;
+            let pressed = self.last_press.is_some_and(|t| t.elapsed().as_millis() < 500);
+            self.kborder = on && !pressed && self.kfocus.is_some();
+            self.dirty = true;
+        }
+    }
+
+    /// `AtmDashboard::OnNavigateTo` and a click on the sidebar: the selected entry takes the
+    /// keyboard focus, without the border (`SetSelectionOnSidebar`).
+    pub fn focus_selected(&mut self) {
+        self.kfocus = self.entries.get(self.selected).map(|e| KFocus::Entry(e.kind, e.key));
+        self.kborder = false;
+        self.dirty = true;
+    }
+
+    fn focus_entry(&self) -> Option<usize> {
+        match self.kfocus {
+            Some(KFocus::Entry(k, key)) => self.entries.iter().position(|e| e.kind == k && e.key == key),
+            _ => None,
+        }
+    }
+
+    /// Tab from the XAML content into the page (`TMSetFocusOnWindow` back to DirectUI): forward
+    /// to the first sidebar entry, backward to the last element (the last engine selector, or
+    /// chartInfo), with the border.
+    pub fn enter(&mut self, forward: bool) {
+        self.kfocus = if forward {
+            self.entries.first().map(|e| KFocus::Entry(e.kind, e.key))
+        } else if !self.gpu_selectors.is_empty() {
+            Some(KFocus::Selector(self.gpu_selectors.len() - 1))
+        } else {
+            Some(KFocus::Chart)
+        };
+        self.kborder = self.kfocus.is_some();
+        self.dirty = true;
+    }
+
+    /// The sidebar's tab groups as observed: Tab and Shift+Tab move between the CPU, Memory and
+    /// disk entries, between the network entries and between the GPU entries, and stop at a
+    /// group's end, except that Tab goes on from the last entry to chartInfo and Shift+Tab from
+    /// the first entry to the XAML content.
+    fn tab_group(k: Kind) -> u8 {
+        match k {
+            Kind::Cpu | Kind::Memory | Kind::Disk => 0,
+            Kind::Network => 1,
+            Kind::Gpu => 2,
+        }
+    }
+
+    /// A key press on the page (`vk`, Shift held or not).
+    pub fn key(&mut self, vk: u16, shift: bool) -> PerfKey {
+        let out = self.key_inner(vk, shift);
+        self.sync_focus();
+        out
+    }
+
+    fn key_inner(&mut self, vk: u16, shift: bool) -> PerfKey {
+        use windows::Win32::UI::Input::KeyboardAndMouse::*;
+        let k = VIRTUAL_KEY(vk);
+        if k == VK_APPS || (k == VK_F10 && shift) {
+            return self.menu_point().map_or(PerfKey::None, |(x, y)| PerfKey::Menu(x, y));
+        }
+        let Some(focus) = self.kfocus else {
+            // Nothing focused yet: the selected entry takes it.
+            self.focus_selected();
+            return PerfKey::None;
+        };
+        let n = self.entries.len();
+        let at = self.focus_entry();
+        match k {
+            VK_TAB => {
+                // In the summary view the tab keys do nothing (observed).
+                if self.snap.is_some() {
+                    return PerfKey::None;
+                }
+                // AtmDashboard::OnInput clears every border first; a move sets it on the new
+                // element.
+                self.kborder = false;
+                self.dirty = true;
+                let sel = self.gpu_selectors.len();
+                let groups: Vec<u8> = self.entries.iter().map(|e| Self::tab_group(e.kind)).collect();
+                let entry = |j: usize| Some(KFocus::Entry(self.entries[j].kind, self.entries[j].key));
+                let to = match (focus, shift) {
+                    (KFocus::Entry(..), back) => match at.map(|i| sidebar_tab(&groups, i, back)) {
+                        Some(SidebarTab::Entry(j)) => entry(j),
+                        Some(SidebarTab::Chart) => Some(KFocus::Chart),
+                        Some(SidebarTab::Leave) => return PerfKey::Leave(true),
+                        Some(SidebarTab::Stay) | None => None,
+                    },
+                    (KFocus::Chart, false) if sel > 0 => Some(KFocus::Selector(0)),
+                    (KFocus::Chart, false) => return PerfKey::Leave(false),
+                    (KFocus::Chart, true) => self.entries.last().map(|e| KFocus::Entry(e.kind, e.key)),
+                    (KFocus::Selector(j), false) if j + 1 < sel => Some(KFocus::Selector(j + 1)),
+                    (KFocus::Selector(_), false) => return PerfKey::Leave(false),
+                    (KFocus::Selector(0), true) => Some(KFocus::Chart),
+                    (KFocus::Selector(j), true) => Some(KFocus::Selector(j - 1)),
+                };
+                if let Some(t) = to {
+                    self.kfocus = Some(t);
+                    self.kborder = true;
+                }
+                PerfKey::None
+            }
+            // DirectUI's KeyboardNavigate up and down on a sidebar entry (the next entry in the
+            // sidebar, stopping at the ends; `OnSidebarUpDownNavigationEvent` takes the border off
+            // the entry left); left and right are swallowed.
+            VK_UP | VK_DOWN => {
+                if let Some(i) = at {
+                    let j = if k == VK_UP { i.checked_sub(1) } else { (i + 1 < n).then_some(i + 1) };
+                    if let Some(j) = j {
+                        self.kfocus = Some(KFocus::Entry(self.entries[j].kind, self.entries[j].key));
+                    }
+                    self.kborder = true;
+                    self.dirty = true;
+                }
+                PerfKey::None
+            }
+            // Enter (`SwitchDashboardView` on the focused element) and Space (the button's
+            // click) switch to a focused entry's view; on a selector they open its menu.
+            VK_RETURN | VK_SPACE => {
+                if let KFocus::Selector(j) = focus {
+                    return PerfKey::Selector(j);
+                }
+                if let Some(i) = at {
+                    if i != self.selected {
+                        self.selected = i;
+                        self.dirty = true;
+                    }
+                }
+                PerfKey::None
+            }
+            _ => PerfKey::None,
+        }
+    }
+
+    /// A chart's title row (or label row) as elements: the left text from `l` to the right
+    /// label, which is as wide as its text and ends at `r` (13 px rows; measured "% Utilization"
+    /// 675 px and "100%" 27 px on a 702 px chart).
+    #[allow(clippy::too_many_arguments)]
+    fn ax_row(&mut self, gfx: &Gfx, parent: usize, title: (&str, &str), label: (&str, &str), l: f32, r: f32, y: f32) {
+        if !self.ax.on {
+            return;
+        }
+        let w = self.measure(gfx, label.0, 11.0).ceil();
+        self.ax.add(parent, El::new(Ax::Text, title.0, title.1, [l, y, r - w, y + LABEL_H]));
+        self.ax.add(parent, El::new(Ax::Text, label.0, label.1, [r - w, y, r, y + LABEL_H]));
+    }
+
+    /// The automation ids of a sidebar entry's elements, as `AddSidebarEntry` names them: the
+    /// button, its chart, the title and each line's elements, and the descriptions.
+    fn entry_ids(&self, e: &Entry) -> EntryIds {
+        let s = |v: &str| v.to_string();
+        let d = self.data.as_ref();
+        match e.kind {
+            Kind::Cpu => EntryIds { button: s("dashSidebarCpuButton"), chart: s("dashSidebarCpuChart"), chart_name: s(mui(33845)), chart_help: String::new(), name: s("sidebar_cpu_name"), lines: vec![vec![s("sidebar_cpu_util"), s("sidebar_cpu_speed")]], help: s(mui(34650)) },
+            Kind::Memory => EntryIds { button: s("dashSidebarMemoryButton"), chart: s("dashSidebarMemoryChart"), chart_name: s(mui(33855)), chart_help: String::new(), name: s("sidebar_mem_name"), lines: vec![vec![s("sidebar_mem_util")]], help: s(mui(34355)) },
+            Kind::Disk => {
+                let n = e.key;
+                EntryIds { button: format!("disk_entry_{n}"), chart: format!("dashSidebarDiskChart_{n}"), chart_name: s(mui(33847)), chart_help: String::new(), name: format!("sidebar_disk_name_{n}"), lines: vec![vec![s("sidebar_disk_type")], vec![format!("sidebar_disk_util_{n}")]], help: s(mui(34653)) }
+            }
+            Kind::Network => {
+                // The adapter's index in the original's adapter table.
+                let a = d.and_then(|d| d.snap.network.adapters.get(e.slot));
+                let n = a.map_or(e.slot as u32, |a| a.index);
+                let bluetooth = a.is_some_and(|a| a.flags & 8 != 0);
+                EntryIds {
+                    button: format!("net_entry_{n}"),
+                    chart: format!("dashSidebarNetChart_{n}"),
+                    chart_name: s(mui(33859)),
+                    chart_help: String::new(),
+                    name: format!("sidebar_net_name_{n}"),
+                    lines: vec![vec![format!("sidebar_net_adapter_name_{n}")], vec![s("sidebar_net_s"), format!("sidebar_net_send_{n}"), s("sidebar_net_r"), format!("sidebar_net_recv_{n}")]],
+                    help: s(mui(if bluetooth { 34656 } else { 34654 })),
+                }
+            }
+            Kind::Gpu => {
+                let a = d.and_then(|d| d.snap.gpu.adapters.get(e.slot));
+                let (phys, luid, hw) = a.map(|a| (a.phys, a.luid, a.hw_type)).unwrap_or_default();
+                let ids = format!("{phys}_{}_{}", luid >> 32, luid & 0xffff_ffff);
+                // The description and the chart's name by hardware type (34655/45009/45014,
+                // 33860/45000/45011); the chart has the description too.
+                let help = s(mui(match hw {
+                    1 => 45009,
+                    2 => 45014,
+                    _ => 34655,
+                }));
+                let chart_name = s(mui(match hw {
+                    1 => 45000,
+                    2 => 45011,
+                    _ => 33860,
+                }));
+                EntryIds { button: format!("gpu_entry_{ids}"), chart: format!("dashSidebarGpuChart_{ids}"), chart_name, chart_help: help.clone(), name: s("sidebar_gpu_name"), lines: vec![vec![s("sidebar_gpu_adapter")], vec![s("sidebar_gpu_util"), s("sidebar_gpu_temp")]], help }
+            }
+        }
+    }
+
+    /// A static value's description: on "Slots used" each memory slot in SMBIOS order, "Slot
+    /// %1!u!: empty" (34386) or "Slot %1!u!: %2!s!, %3!hu! MT/s" (48193), a line each.
+    fn static_help(&self, kind: Kind, label: &str) -> String {
+        if kind != Kind::Memory || label != mui(34350) {
+            return String::new();
+        }
+        let Some(m) = self.data.as_ref().map(|d| &d.snap.memory) else { return String::new() };
+        let lines: Vec<String> = m
+            .slots
+            .iter()
+            .enumerate()
+            .map(|(i, &(kb, speed))| {
+                let n = (i + 1).to_string();
+                if kb == 0 {
+                    fmt(mui(34386), &[&n])
+                } else {
+                    fmt(mui(48193), &[&n, &bytes_text(kb * 1024), &speed.to_string()])
+                }
+            })
+            .collect();
+        lines.join("\r\n")
+    }
+
+    /// The engine selector's keyfocused look as measured: the expander (its glyph over #1D3746)
+    /// and the name (over #1B2931) each in a 1 px accent frame (#0078D4) sharing a column, and
+    /// the 1 px focus border around both. The frames are drawn over the expander's bitmap
+    /// (`over`, drawn after the images).
+    fn selector_focus_look(&self, pal: &Palette, r: D2D_RECT_F, fills: &mut Vec<(D2D_RECT_F, Rgba)>, over: &mut Vec<(D2D_RECT_F, Rgba)>) {
+        let (accent, _, fill_t) = selector_colors(pal);
+        let i = rect(r.left + 1.0, r.top + 1.0, r.right - 1.0, r.bottom - 1.0);
+        fills.push((rect(i.left + 13.0, i.top + 1.0, i.right - 1.0, i.bottom - 1.0), fill_t));
+        let outline = |o: &mut Vec<(D2D_RECT_F, Rgba)>, b: D2D_RECT_F, c: Rgba| {
+            for l in [rect(b.left, b.top, b.right, b.top + 1.0), rect(b.left, b.bottom - 1.0, b.right, b.bottom), rect(b.left, b.top, b.left + 1.0, b.bottom), rect(b.right - 1.0, b.top, b.right, b.bottom)] {
+                o.push((l, c));
+            }
+        };
+        outline(over, r, pal.focus);
+        outline(over, i, accent);
+        over.push((rect(i.left + 12.0, i.top, i.left + 13.0, i.bottom), accent));
+    }
+
+    /// Publishes the frame's elements to UI Automation and moves its focus.
+    fn publish_access(&mut self, els: crate::perfuia::Builder, focus_el: Option<usize>) {
+        if !els.on {
+            return;
+        }
+        let Some(origin) = self.host_origin() else { return };
+        let s = self.surface.scale.max(0.5);
+        let main = self.bar_host.as_ref().map(|h| unsafe { windows::Win32::UI::WindowsAndMessaging::GetAncestor(h.hwnd, windows::Win32::UI::WindowsAndMessaging::GA_ROOT) });
+        let mut pt = windows::Win32::Foundation::POINT { x: 0, y: 0 };
+        if let Some(m) = main {
+            unsafe {
+                let _ = windows::Win32::Graphics::Gdi::ClientToScreen(m, &mut pt);
+            }
+        }
+        let screen = (pt.x as f32 + origin.0 * s, pt.y as f32 + origin.1 * s);
+        // The chart windows sit in the DirectUIHWND, which starts 1 px right of the page host.
+        let off = ((origin.0 + 1.0) * s).round() - (origin.0 * s).round();
+        let visible = self.visible;
+        let Some(acc) = self.access.as_mut() else { return };
+        acc.publish(els.els, screen, (off as i32, 0), s, visible);
+        let key = focus_el.and_then(|i| acc.model.lock().ok().and_then(|m| m.els.get(i).map(|e| e.key.clone())));
+        acc.set_focus(key);
+    }
+
+    /// The focused selector whose menu Enter or Space opens: its button, adapter and chart.
+    pub fn focused_selector(&self) -> Option<usize> {
+        match self.kfocus {
+            Some(KFocus::Selector(j)) if j < self.gpu_selectors.len() => Some(j),
+            _ => None,
+        }
+    }
+
+    /// Opens the engine menu of selector `j` (a key press or UI Automation Invoke).
+    pub fn open_selector(&mut self, hwnd: windows::Win32::Foundation::HWND, j: usize) {
+        if let Some(&(r, key, chart)) = self.gpu_selectors.get(j) {
+            self.engine_menu(hwnd, r, key, chart);
+        }
+    }
+
+    /// The focused element's bottom left in host DIPs, where the keyboard's context menu opens.
+    fn menu_point(&self) -> Option<(f32, f32)> {
+        match self.kfocus? {
+            KFocus::Entry(..) => {
+                let i = self.focus_entry()?;
+                let r = self.entry_rects().get(i).copied()?;
+                Some((r.left, r.bottom))
+            }
+            KFocus::Chart => Some((self.chart_info.left, self.chart_info.bottom - 1.0)),
+            KFocus::Selector(j) => self.gpu_selectors.get(j).map(|s| (s.0.left, s.0.bottom)),
+        }
+    }
+
+    /// A press on the page (`WdcMonitor::OnInput` -> `UpdateDashboardKeyFocus`): on the sidebar the
+    /// pressed entry, anywhere else chartInfo, takes the keyboard focus; mouse input clears the
+    /// borders.
+    fn press_focus(&mut self, entry: Option<usize>, x: f32) {
+        self.last_press = Some(std::time::Instant::now());
+        self.kfocus = match entry {
+            Some(i) => self.entries.get(i).map(|e| KFocus::Entry(e.kind, e.key)),
+            // Elsewhere in the sidebar: `SetSelectionOnSidebar`, the selected entry.
+            None if self.snap == Some(Snap::Sidebar) || (self.snap.is_none() && x < TB_X) => self.entries.get(self.selected).map(|e| KFocus::Entry(e.kind, e.key)),
+            None => Some(KFocus::Chart),
+        };
+        self.kborder = false;
+        self.dirty = true;
+    }
+
+    /// UI Automation actions: Invoke on a sidebar entry switches the view (and focuses it, as a
+    /// button's click does, with the border: Invoke is not mouse input), on a selector opens its
+    /// menu; SetFocus moves the keyboard focus.
+    pub fn uia_action(&mut self, hwnd: windows::Win32::Foundation::HWND, a: crate::perfuia::Action) {
+        use crate::perfuia::Action;
+        let key = match &a {
+            Action::Invoke(k) | Action::Focus(k) => k.clone(),
+        };
+        let Some(target) = self.ax_target(&key) else { return };
+        match (a, target) {
+            (Action::Invoke(_), KFocus::Entry(k, rk)) => {
+                if let Some(i) = self.entries.iter().position(|e| e.kind == k && e.key == rk) {
+                    self.selected = i;
+                    self.kfocus = Some(KFocus::Entry(k, rk));
+                    self.kborder = true;
+                    self.dirty = true;
+                }
+            }
+            (Action::Invoke(_), KFocus::Selector(j)) => self.open_selector(hwnd, j),
+            (Action::Focus(_), t) => {
+                self.kfocus = Some(t);
+                self.kborder = true;
+                self.focus();
+                self.dirty = true;
+            }
+            _ => {}
+        }
+    }
+
+    /// The focus target an element key names (a sidebar button, chartInfo, a selector).
+    fn ax_target(&self, key: &str) -> Option<KFocus> {
+        let m = self.access.as_ref()?.model.lock().ok()?;
+        let i = *m.index.get(key)?;
+        let e = m.els.get(i)?;
+        if e.aid == "chartInfo" {
+            return Some(KFocus::Chart);
+        }
+        if e.aid.starts_with("sel_eng_") {
+            let sels: Vec<usize> = m.els.iter().enumerate().filter(|(_, x)| x.aid.starts_with("sel_eng_")).map(|(k, _)| k).collect();
+            return sels.iter().position(|&k| k == i).map(KFocus::Selector);
+        }
+        let buttons: Vec<usize> = m.els.iter().enumerate().filter(|(_, x)| x.kind == crate::perfuia::Kind::Button && !x.aid.starts_with("sel_eng_")).map(|(k, _)| k).collect();
+        let n = buttons.iter().position(|&k| k == i)?;
+        self.entries.get(n).map(|e| KFocus::Entry(e.kind, e.key))
+    }
+
+    /// `SetSidebarAccessibleName` for the current view's entry: CPU "%1 %2 %3" (title,
+    /// utilization, speed), Memory and Disk "%1 %2" (title, the sidebar's value), Network
+    /// "%1 %2 %3 %4 %5" (title, "Send", the view's send rate, "Receive", its receive rate), GPU
+    /// "%1 %2 %3" (name, adapter, utilization).
+    fn spoken_name(&self, e: &Entry) -> String {
+        let line = |k: usize, r: usize| e.lines.get(k).and_then(|l| l.get(r)).map(|x| x.0.clone()).unwrap_or_default();
+        match e.kind {
+            Kind::Cpu => fmt(mui(36106), &[&e.name, &line(0, 0), &line(0, 1)]),
+            Kind::Memory => fmt(mui(36105), &[&e.name, &line(0, 0)]),
+            Kind::Disk => fmt(mui(36105), &[&e.name, &line(1, 0)]),
+            Kind::Network => {
+                let a = self.data.as_ref().and_then(|d| d.snap.network.adapters.get(e.slot).cloned()).unwrap_or_default();
+                fmt(mui(36107), &[&e.name, mui(34562), &net_speed_text(&self.nf, a.send_bps), mui(34561), &net_speed_text(&self.nf, a.receive_bps)])
+            }
+            Kind::Gpu => fmt(mui(36106), &[&e.name, &line(0, 0), &line(1, 0)]),
+        }
+    }
+}
+
+/// The keyfocused selector's colours: accent frame, expander fill, name fill (measured in dark
+/// and light mode; high contrast not compared).
+fn selector_colors(pal: &Palette) -> (Rgba, Rgba, Rgba) {
+    match pal.mode {
+        Mode::Dark => (Rgba::hex(0x0078D4), Rgba::hex(0x1D3746), Rgba::hex(0x1B2931)),
+        _ => (Rgba::hex(0x0078D4), Rgba::hex(0xCEE8F7), Rgba::hex(0xE5F3FB)),
+    }
+}
+
+/// Where Tab (or Shift+Tab) goes from a sidebar entry.
+#[derive(Debug, PartialEq, Eq)]
+enum SidebarTab {
+    Entry(usize),
+    /// On to chartInfo (Tab from the last entry).
+    Chart,
+    /// Back to the XAML content (Shift+Tab from the first entry).
+    Leave,
+    /// Nowhere: the end of a tab group (observed: the last disk, the last network adapter going
+    /// forward, the first network or GPU entry going back).
+    Stay,
+}
+
+/// The sidebar's Tab moves from entry `i`, `groups` giving each entry's tab group
+/// (`PerfPage::tab_group`).
+fn sidebar_tab(groups: &[u8], i: usize, back: bool) -> SidebarTab {
+    let n = groups.len();
+    if back {
+        match i {
+            0 => SidebarTab::Leave,
+            _ if groups[i - 1] == groups[i] => SidebarTab::Entry(i - 1),
+            _ => SidebarTab::Stay,
+        }
+    } else if i + 1 == n {
+        SidebarTab::Chart
+    } else if groups[i + 1] == groups[i] {
+        SidebarTab::Entry(i + 1)
+    } else {
+        SidebarTab::Stay
+    }
+}
+
+/// The automation ids and descriptions of a sidebar entry's elements (`entry_ids`).
+struct EntryIds {
+    button: String,
+    chart: String,
+    chart_name: String,
+    chart_help: String,
+    name: String,
+    lines: Vec<Vec<String>>,
+    help: String,
+}
+
+/// A dynamic value's automation ids by its label: the label's (most have none), the value's,
+/// the legend bar's, and whether the label has itself as description (the GPU memory labels).
+fn dyn_ids(kind: Kind, label: &str) -> (&'static str, &'static str, &'static str, bool) {
+    let is = |id: u32| label == mui(id);
+    match kind {
+        Kind::Cpu if is(34270) => ("", "cpuUsage", "", false),
+        Kind::Cpu if is(34271) => ("", "cpuSpeed", "", false),
+        Kind::Cpu if is(34273) => ("", "process", "", false),
+        Kind::Cpu if is(34274) => ("", "thread", "", false),
+        Kind::Cpu if is(34275) => ("", "handle", "", false),
+        Kind::Cpu if is(34272) => ("", "cpuUptime", "", false),
+        Kind::Memory if is(34399) => ("", "memory_inuse", "", false),
+        Kind::Memory if is(34352) => ("", "memory_avai", "", false),
+        Kind::Memory if is(34354) => ("", "memory_commit", "", false),
+        Kind::Memory if is(34353) => ("", "memory_cache", "", false),
+        Kind::Memory if is(34356) => ("", "memory_paged", "", false),
+        Kind::Memory if is(34358) => ("", "memory_non_paged", "", false),
+        Kind::Disk if is(34461) => ("", "disk_time", "", false),
+        Kind::Disk if is(34459) => ("", "disk_response", "", false),
+        Kind::Disk if is(34457) => ("", "disk_read", "diskReadLegend", false),
+        Kind::Disk if is(34458) => ("", "disk_write", "diskWriteLegend", false),
+        Kind::Network if is(34562) => ("", "netSend", "netSendLegend", false),
+        Kind::Network if is(34561) => ("", "netReceive", "netReceiveLegend", false),
+        Kind::Gpu if is(41004) => ("", "gpuUsage", "", false),
+        Kind::Gpu if is(45024) => ("", "gpuTemperatureValue", "", false),
+        Kind::Gpu if is(41011) || is(45010) => ("totalMemory", "memValue", "", true),
+        Kind::Gpu if is(41034) || is(45005) => ("gpuDedicatedMemLabel", "memValue", "", true),
+        Kind::Gpu if is(41035) || is(45006) => ("gpuSharedMemLabel", "memValue", "", true),
+        _ => ("", "", "", false),
+    }
+}
+
+/// A static row's automation ids (label, value) by its label (`s_Static` and the views'
+/// tables; `ShowStaticEntry` finds a label as the value's id plus "_Label", case-insensitively,
+/// so the rows not seen on this machine take that form).
+fn static_ids(label: &str) -> (&'static str, &'static str) {
+    const T: [(u32, &str, &str); 30] = [
+        (34250, "maxspeed_label", "maxspeed"),
+        (34251, "socket_label", "socket"),
+        (34264, "core_Label", "core"),
+        (34252, "logicalproc_label", "logicalproc"),
+        (34254, "hostLogical_Label", "hostLogical"),
+        (34255, "virtual_Label", "virtual"),
+        (34266, "hyperV_Label", "hyperV"),
+        (34265, "vProc_Label", "vProc"),
+        (34256, "vm_Label", "vm"),
+        (34257, "l1_label", "l1"),
+        (34258, "l2_Label", "l2"),
+        (34259, "l3_Label", "l3"),
+        (34349, "memory_speed_Label", "memory_speed"),
+        (34350, "slot_used_Label", "slot_used"),
+        (34380, "form_factor_Label", "form_factor"),
+        (34381, "reserved_Label", "reserved"),
+        (34453, "disk_capacity_Label", "disk_capacity"),
+        (34454, "disk_formatted_label", "disk_formatted"),
+        (34455, "disk_sys_label", "disk_sys"),
+        (34456, "disk_pagefile_label", "disk_pagefile"),
+        (34451, "disk_type_label", "disk_type"),
+        (34549, "adapter_Label", "adapter"),
+        (34558, "wifi_Label", "wifi"),
+        (34551, "netType_label", "netType"),
+        (34552, "ipv4_Label", "ipv4"),
+        (34553, "ipv6_Label", "ipv6"),
+        (41001, "gpudriverversion_label", "gpudriverversion"),
+        (41002, "gpudriverdate_label", "gpudriverdate"),
+        (41003, "gpudxversion_label", "gpudxversion"),
+        (41032, "gpulocation_label", "gpulocation"),
+    ];
+    if let Some(&(_, l, v)) = T.iter().find(|(id, ..)| label == mui(*id)) {
+        return (l, v);
+    }
+    // The DNS, domain and device name rows share one element; hardware reserved GPU memory.
+    if [34554, 34555, 34557].iter().any(|&id| label == mui(id)) {
+        return ("netname_Label", "netname");
+    }
+    if label == mui(41033) {
+        return ("gpuhwreservedmem_label", "gpuhwreservedmem");
+    }
+    ("", "")
 }
 
 /// `AtmCpuView::GetDimension`: (rows, columns) for `n` charts; 32, 40 and 60 are fixed.
@@ -2950,6 +3860,41 @@ fn signal_icon(gfx: &Gfx, bars: u8, dpi: u32, bg: Rgba) -> Option<(ID2D1Bitmap1,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The sidebar's Tab order as observed on the original with UI Automation focus tracking:
+    /// CPU, Memory and the disks form one group, the network adapters another, the GPUs a
+    /// third; Tab stops at the end of the first two, goes on from the last GPU to chartInfo,
+    /// Shift+Tab leaves from CPU and stops at the start of the other groups.
+    #[test]
+    fn sidebar_tab_order() {
+        // CPU, Memory, 4 disks, 2 adapters, 2 GPUs
+        let g = [0u8, 0, 0, 0, 0, 0, 1, 1, 2, 2];
+        assert_eq!(sidebar_tab(&g, 0, false), SidebarTab::Entry(1));
+        assert_eq!(sidebar_tab(&g, 4, false), SidebarTab::Entry(5));
+        assert_eq!(sidebar_tab(&g, 5, false), SidebarTab::Stay);
+        assert_eq!(sidebar_tab(&g, 6, false), SidebarTab::Entry(7));
+        assert_eq!(sidebar_tab(&g, 7, false), SidebarTab::Stay);
+        assert_eq!(sidebar_tab(&g, 8, false), SidebarTab::Entry(9));
+        assert_eq!(sidebar_tab(&g, 9, false), SidebarTab::Chart);
+        assert_eq!(sidebar_tab(&g, 2, true), SidebarTab::Entry(1));
+        assert_eq!(sidebar_tab(&g, 0, true), SidebarTab::Leave);
+        assert_eq!(sidebar_tab(&g, 7, true), SidebarTab::Entry(6));
+        assert_eq!(sidebar_tab(&g, 6, true), SidebarTab::Stay);
+        assert_eq!(sidebar_tab(&g, 8, true), SidebarTab::Stay);
+    }
+
+    /// Automation ids of the views' dynamic and static rows, by their labels.
+    #[test]
+    fn element_ids() {
+        assert_eq!(dyn_ids(Kind::Cpu, mui(34270)), ("", "cpuUsage", "", false));
+        assert_eq!(dyn_ids(Kind::Disk, mui(34458)), ("", "disk_write", "diskWriteLegend", false));
+        assert_eq!(dyn_ids(Kind::Network, mui(34562)), ("", "netSend", "netSendLegend", false));
+        assert_eq!(dyn_ids(Kind::Gpu, mui(41011)), ("totalMemory", "memValue", "", true));
+        assert_eq!(static_ids(mui(34250)), ("maxspeed_label", "maxspeed"));
+        assert_eq!(static_ids(mui(34350)), ("slot_used_Label", "slot_used"));
+        assert_eq!(static_ids(mui(34554)), ("netname_Label", "netname"));
+        assert_eq!(static_ids(mui(41033)), ("gpuhwreservedmem_label", "gpuhwreservedmem"));
+    }
 
     #[test]
     fn dimensions() {

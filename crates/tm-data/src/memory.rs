@@ -35,6 +35,9 @@ pub struct Memory {
     pub ram_speed: u32,
     pub slots_used: u32,
     pub total_slots: u32,
+    /// Each SMBIOS memory slot in table order: size in KB (0 when empty) and speed, for the
+    /// Performance page's "Slots used" description (`AtmMemoryView::SetStaticInfo`).
+    pub slots: Vec<(u64, u16)>,
     pub form_factor: u8,
     pub memory_type: u8,
 }
@@ -62,6 +65,7 @@ impl MemoryCollector {
         st.hardware_reserved = installed.saturating_sub(total);
         let slots = smbios_slots();
         st.total_slots = slots.len() as u32;
+        st.slots = slots.iter().map(|s| (s.size_kb, s.speed)).collect();
         let populated: Vec<_> = slots.iter().filter(|s| s.size_kb != 0).collect();
         st.slots_used = populated.len() as u32;
         if let Some(s) = populated.last() {
