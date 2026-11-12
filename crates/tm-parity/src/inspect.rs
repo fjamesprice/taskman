@@ -171,6 +171,11 @@ fn opt(args: &[String], name: &str) -> Option<String> {
 }
 
 pub fn cmd_uia(args: &[String]) {
+    // Per-monitor aware, so rectangles are physical pixels at every scale (unaware, UI
+    // Automation hands out coordinates virtualized to 96 DPI).
+    unsafe {
+        let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
     let process = args.first().expect("process name");
     let h = find_main_window(process).expect("no window for that process");
     let u = uia();

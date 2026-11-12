@@ -29,43 +29,211 @@ use windows::Win32::UI::Controls::{CloseThemeData, GetThemeColor, GetThemeInt, O
 // frame x 242 / y 104 at 100 %). Sidebar page: 1 px in, 218 wide; its scroll viewer
 // (rect(3rp,7rp,0,0)) shows 210 px (an 8 px divider graphic follows); buttons 204 wide
 // (padding rect(10rp,5rp,9rp,10rp)); charts 60 x 40, or 60 x 46 with three text lines.
-const SB_X: f32 = 1.0;
-const SB_W: f32 = 218.0;
-const SB_VIEW_R: f32 = SB_X + 210.0;
-const BTN_X: f32 = SB_X + 3.0;
-const BTN_Y: f32 = 7.0;
-const BTN_W: f32 = 204.0;
-const SB_TEXT_X: f32 = 80.0;
+//
+// DirectUI lays the page out in device pixels (measured at 150 %, `taskmgr-exe.md` section 15
+// "Scaling"): every rp length is MulDiv(v, dpi, 96) on its own, so sums of rp lengths are sums
+// of rounded parts; a theme font of h px is MulDiv(h, dpi, 96) truncated to whole points and
+// back (29 gives 28 px at 100 % and 44 at 150 %); a text element is as tall as the GDI
+// tmHeight of its font. The functions below give those lengths in DIPs of the current scale
+// (`set_dui_scale`), so at 100 % they are the measured constants.
+thread_local! {
+    static DUI_SCALE: std::cell::Cell<f32> = const { std::cell::Cell::new(1.0) };
+    static DUI_LINES: std::cell::RefCell<HashMap<i32, i32>> = std::cell::RefCell::new(HashMap::new());
+}
+
+fn set_dui_scale(s: f32) {
+    DUI_SCALE.with(|c| c.set(s.max(1.0)));
+}
+
+fn dui_scale() -> f32 {
+    DUI_SCALE.with(|c| c.get())
+}
+
+fn dui_dpi() -> i64 {
+    (96.0 * dui_scale() as f64).round() as i64
+}
+
+/// MulDiv: a x b / c rounded to the nearest, halves away from zero.
+fn mul_div(a: i64, b: i64, c: i64) -> i64 {
+    ((a as f64 * b as f64) / c as f64).round() as i64
+}
+
+/// An rp length (`MulDiv(v, dpi, 96)` device pixels) in DIPs.
+fn rp(v: f32) -> f32 {
+    mul_div(v as i64, dui_dpi(), 96) as f32 / dui_scale()
+}
+
+/// The device pixel size DirectUI draws a theme font of `h` px (at 96 DPI) with.
+fn font_px(h: f32) -> i64 {
+    let d = dui_dpi();
+    let hd = mul_div(h as i64, d, 96);
+    mul_div(hd * 72 / d, d, 72)
+}
+
+/// That font's size in DIPs.
+fn fsize(h: f32) -> f32 {
+    font_px(h) as f32 / dui_scale()
+}
+
+/// A text element's height for that font (GDI tmHeight of Segoe UI), in DIPs.
+fn lh(h: f32) -> f32 {
+    tm_line(font_px(h) as i32)
+}
+
+/// A font given in points in the UIFILE ("10pt"): its size in DIPs.
+fn pt_size(pt: f32) -> f32 {
+    mul_div(pt as i64, dui_dpi(), 72) as f32 / dui_scale()
+}
+
+/// That font's line height in DIPs.
+fn pt_lh(pt: f32) -> f32 {
+    tm_line(mul_div(pt as i64, dui_dpi(), 72) as i32)
+}
+
+/// GDI tmHeight of Segoe UI at `px` device pixels, in DIPs.
+fn tm_line(px: i32) -> f32 {
+    let tm = DUI_LINES.with(|m| {
+        *m.borrow_mut().entry(px).or_insert_with(|| unsafe {
+            use windows::Win32::Graphics::Gdi::*;
+            let dc = GetDC(None);
+            let f = CreateFontW(-px, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, w!("Segoe UI"));
+            let old = SelectObject(dc, f.into());
+            let mut tm = TEXTMETRICW::default();
+            let _ = GetTextMetricsW(dc, &mut tm);
+            SelectObject(dc, old);
+            let _ = DeleteObject(f.into());
+            ReleaseDC(None, dc);
+            if tm.tmHeight > 0 { tm.tmHeight } else { (px as f32 * 1.33).round() as i32 }
+        })
+    });
+    tm as f32 / dui_scale()
+}
+
+/// The DirectUI root's offset in the page host: 2 px right of the content area, whose card
+/// border the page host is inside (1 px at 100 %, 2 px at 150 %), so 1 px at 100 % and 0 at
+/// 150 % (measured).
+#[allow(non_snake_case)]
+fn SB_X() -> f32 {
+    let s = dui_scale();
+    (2.0 - (s as f64).round() as f32).max(0.0) / s
+}
+#[allow(non_snake_case)]
+fn SB_W() -> f32 {
+    rp(218.0)
+}
+#[allow(non_snake_case)]
+fn SB_VIEW_R() -> f32 {
+    SB_X() + rp(210.0)
+}
+#[allow(non_snake_case)]
+fn BTN_X() -> f32 {
+    SB_X() + rp(3.0)
+}
+#[allow(non_snake_case)]
+fn BTN_Y() -> f32 {
+    rp(7.0)
+}
+/// The viewer less the 3 rp margins on both sides (305 px at 150 %).
+#[allow(non_snake_case)]
+fn BTN_W() -> f32 {
+    rp(210.0) - 2.0 * rp(3.0)
+}
+/// The button's 10 rp padding, the 60 rp chart and its 10 rp margin.
+#[allow(non_snake_case)]
+fn SB_TEXT_X() -> f32 {
+    rp(10.0) + rp(60.0) + rp(10.0)
+}
 /// Tables page: from the sidebar's right edge to the host's right edge; its content
 /// (`detailInfo`, rect(0rp,10rp,24rp,20rp) inside a 17 px left padding).
-const TB_X: f32 = SB_X + SB_W;
-const PAD_L: f32 = 17.0;
-const PAD_R: f32 = 24.0;
-const PAD_B: f32 = 20.0;
-const TITLE_Y: f32 = 10.0;
-const TITLE_H: f32 = 38.0;
+#[allow(non_snake_case)]
+fn TB_X() -> f32 {
+    SB_X() + SB_W()
+}
+#[allow(non_snake_case)]
+fn PAD_L() -> f32 {
+    rp(17.0)
+}
+#[allow(non_snake_case)]
+fn PAD_R() -> f32 {
+    rp(24.0)
+}
+#[allow(non_snake_case)]
+fn PAD_B() -> f32 {
+    rp(20.0)
+}
+#[allow(non_snake_case)]
+fn TITLE_Y() -> f32 {
+    rp(10.0)
+}
+/// The title element: the theme's 29 px font's line (38 px at 100 %, 60 at 150 %).
+#[allow(non_snake_case)]
+fn TITLE_H() -> f32 {
+    lh(29.0)
+}
 /// chartInfo starts 5 px under the title row and ends 10 px over the info blocks.
-const CHART_Y: f32 = TITLE_Y + TITLE_H + 5.0;
-const INFO_GAP: f32 = 10.0;
+#[allow(non_snake_case)]
+fn CHART_Y() -> f32 {
+    TITLE_Y() + TITLE_H() + rp(5.0)
+}
+#[allow(non_snake_case)]
+fn INFO_GAP() -> f32 {
+    rp(10.0)
+}
 /// Dynamic block: label rows 15 px, value rows 28 px, 8 px between the pairs, 20 px between
 /// columns; static block: 18 px rows, 10 px in and 10 px between label and value columns.
-const DYN_LABEL_H: f32 = 15.0;
-const DYN_VALUE_H: f32 = 28.0;
-const DYN_ROW: f32 = DYN_LABEL_H + DYN_VALUE_H + 8.0;
-const DYN_GAP: f32 = 20.0;
-const STAT_ROW: f32 = 18.0;
+#[allow(non_snake_case)]
+fn DYN_LABEL_H() -> f32 {
+    lh(12.0)
+}
+#[allow(non_snake_case)]
+fn DYN_VALUE_H() -> f32 {
+    lh(21.0)
+}
+#[allow(non_snake_case)]
+fn DYN_PAIR_GAP() -> f32 {
+    rp(8.0)
+}
+#[allow(non_snake_case)]
+fn DYN_ROW() -> f32 {
+    DYN_LABEL_H() + DYN_VALUE_H() + DYN_PAIR_GAP()
+}
+#[allow(non_snake_case)]
+fn DYN_GAP() -> f32 {
+    rp(20.0)
+}
+/// A static row: the 12 px font's line and 3 rp (18 px at 100 %, 30 at 150 %).
+#[allow(non_snake_case)]
+fn STAT_ROW() -> f32 {
+    lh(12.0) + rp(3.0)
+}
 /// detailInfo's width in the UIFILE (402rp): narrower tables pages keep it and scroll
 /// horizontally (`AtmDashboard::AdjustDashboardLayout`).
-const MIN_CONTENT_W: f32 = 402.0;
+#[allow(non_snake_case)]
+fn MIN_CONTENT_W() -> f32 {
+    rp(402.0)
+}
 /// Scroll steps: an arrow click 10 px, a wheel line 10 px (the system's 3 lines a notch).
-const SCROLL_LINE: f32 = 10.0;
-/// Chart titles and min/max labels: 13 px rows, the chart 3 px under the title.
-const LABEL_H: f32 = 13.0;
-/// The title and the dynamic values: the theme's parts 14 and 19 give 29 and 21 px fonts
-/// and the elements are laid out for those, but the glyphs on screen are those of 28 and
-/// 20 px (measured: "CPU" 49 px wide, "4.75 GHz" 79).
-const TITLE_FONT: f32 = 28.0;
-const VALUE_FONT: f32 = 20.0;
+#[allow(non_snake_case)]
+fn SCROLL_LINE() -> f32 {
+    rp(10.0)
+}
+/// Chart titles and min/max labels: the 11 px font's line (13 px at 100 %), the chart 3 px
+/// under the title.
+#[allow(non_snake_case)]
+fn LABEL_H() -> f32 {
+    lh(11.0)
+}
+/// The title and the dynamic values: the theme's parts 14 and 19 give 29 and 21 px fonts,
+/// drawn with 28 and 20 px at 100 % (measured: "CPU" 49 px wide, "4.75 GHz" 79) and 44 and
+/// 32 at 150 %.
+#[allow(non_snake_case)]
+fn TITLE_FONT() -> f32 {
+    fsize(29.0)
+}
+#[allow(non_snake_case)]
+fn VALUE_FONT() -> f32 {
+    fsize(21.0)
+}
 /// Vertical offset of the drawn text in its box (none with GDI-classic measuring).
 const TEXT_DY: f32 = 0.0;
 
@@ -260,6 +428,8 @@ pub struct PerfPage {
     static_grids: std::collections::HashSet<String>,
     /// The heat map's colours per level (`CpuHeatMap::RefreshColors`) for a theme mode.
     heat_colors: Option<(Mode, [Rgba; 6])>,
+    /// High contrast: the sidebar entries' hover and selection backgrounds (`hc_list_colors`).
+    hc_list: Option<[(Rgba, Rgba); 2]>,
     /// The parking state per processor as of the refresh before the latest: `AtmCpuView::Update`
     /// runs `CpuHeatMap::UpdateData` (the borders) before `UpdateCPUParkingStatus` updates the
     /// bits it reads.
@@ -496,6 +666,7 @@ impl PerfPage {
             tip: crate::tooltip::Tip::new(main),
             static_grids: Default::default(),
             heat_colors: None,
+            hc_list: None,
             parked_prev: Vec::new(),
             samples: 0,
             nf: NumberFormat::from_user_locale(),
@@ -527,7 +698,7 @@ impl PerfPage {
             access,
             ax: Default::default(),
             ax_ci: 0,
-            ci_top: CHART_Y,
+            ci_top: CHART_Y(),
             over_fills: Vec::new(),
             title_desc: String::new(),
             last_press: None,
@@ -583,7 +754,7 @@ impl PerfPage {
     pub fn snap_target(&self, x: f32) -> Snap {
         match self.snap {
             Some(s) => s,
-            None if x < TB_X => Snap::Sidebar,
+            None if x < TB_X() => Snap::Sidebar,
             None => Snap::Tables,
         }
     }
@@ -609,11 +780,11 @@ impl PerfPage {
         match s {
             Snap::Sidebar => {
                 let entries: f32 = self.entries.iter().map(|e| entry_h(e, self.dotted(e))).sum();
-                (SB_W, if entries <= h { entries + 35.0 } else { h })
+                (SB_W(), if entries <= h { entries + 35.0 } else { h })
             }
             Snap::Tables => {
                 let content = self.chart_bottom;
-                (w - TB_X, if content <= h { content + 35.0 } else { h })
+                (w - TB_X(), if content <= h { content + 35.0 } else { h })
             }
         }
     }
@@ -630,6 +801,7 @@ impl PerfPage {
     pub fn invalidate(&mut self) {
         self.colors.clear();
         self.heat_colors = None;
+        self.hc_list = None;
         self.dirty = true;
     }
 
@@ -775,14 +947,14 @@ impl PerfPage {
     }
 
     fn entry_rects(&self) -> Vec<D2D_RECT_F> {
-        let mut y = BTN_Y - self.sb_scroll;
+        let mut y = BTN_Y() - self.sb_scroll;
         let b = self.bordered_entry();
         self.entries
             .iter()
             .enumerate()
             .map(|(i, e)| {
-                let h = entry_h(e, self.dotted(e)) + if b == Some(i) { 2.0 } else { 0.0 };
-                let r = rect(BTN_X, y, BTN_X + self.entry_w.get(i).copied().unwrap_or(BTN_W), y + h);
+                let h = entry_h(e, self.dotted(e)) + if b == Some(i) { 2.0 * px1() } else { 0.0 };
+                let r = rect(BTN_X(), y, BTN_X() + self.entry_w.get(i).copied().unwrap_or(BTN_W()), y + h);
                 y += h;
                 r
             })
@@ -794,7 +966,7 @@ impl PerfPage {
     fn sb_view_r(&self) -> f32 {
         match self.snap {
             Some(Snap::Sidebar) => self.surface.size().0,
-            _ => SB_VIEW_R,
+            _ => SB_VIEW_R(),
         }
     }
 
@@ -802,14 +974,14 @@ impl PerfPage {
     /// original's DirectUI host starts (the sidebar is not laid out).
     fn tb_x(&self) -> f32 {
         match self.snap {
-            Some(Snap::Tables) => SB_X,
-            _ => TB_X,
+            Some(Snap::Tables) => SB_X(),
+            _ => TB_X(),
         }
     }
 
     fn hit(&self, x: f32, y: f32) -> Option<usize> {
         let bar = if self.sb_over.is_some() { self.bar_dip() } else { 0.0 };
-        if self.snap == Some(Snap::Tables) || x < SB_X || x >= self.sb_view_r() - bar || y < BTN_Y {
+        if self.snap == Some(Snap::Tables) || x < SB_X() || x >= self.sb_view_r() - bar || y < BTN_Y() {
             return None;
         }
         self.entry_rects().iter().position(|r| x >= r.left && x < r.right && y >= r.top && y < r.bottom)
@@ -935,7 +1107,7 @@ impl PerfPage {
         unsafe {
             let _ = SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, Some(&mut n as *mut u32 as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
         }
-        let step = if n == u32::MAX { view } else { n as f32 * SCROLL_LINE };
+        let step = if n == u32::MAX { view } else { n as f32 * SCROLL_LINE() };
         let pos = if tables { &mut self.tb_vscroll } else { &mut self.sb_scroll };
         let t = (*pos - delta as f32 / 120.0 * step).clamp(0.0, (content - view).max(0.0));
         if t != *pos {
@@ -962,7 +1134,7 @@ impl PerfPage {
         let over = [self.sb_over, self.tb_over, self.tb_vover][which];
         let Some((view, content)) = over else { return true };
         let pos = [&mut self.sb_scroll, &mut self.tb_scroll, &mut self.tb_vscroll].into_iter().nth(which).unwrap();
-        *pos = crate::scrollbars::target(code, *pos * s, SCROLL_LINE * s, view * s, (content - view).max(0.0) * s, si.nTrackPos) / s;
+        *pos = crate::scrollbars::target(code, *pos * s, SCROLL_LINE() * s, view * s, (content - view).max(0.0) * s, si.nTrackPos) / s;
         self.dirty = true;
         true
     }
@@ -983,18 +1155,18 @@ impl PerfPage {
         let px = |d: f32| (d * s).round() as i32;
         // The DirectUI host starts 1 px right of the page host (measured: TmWindow at the
         // sidebar page's left edge); the bars' rectangles are relative to it.
-        let off = px(origin.X + 1.0) - px(origin.X);
+        let off = (SB_X() * s).round() as i32;
         let full = windows::Win32::Foundation::RECT { left: px(origin.X) + off, top: px(origin.Y), right: px(origin.X + w), bottom: px(origin.Y + h) };
         let t = crate::scrollbars::ScrollBars::thickness(host.hwnd);
         let r = |l: f32, tp: f32, rt: f32, b: f32| windows::Win32::Foundation::RECT { left: px(l) - off, top: px(tp), right: px(rt) - off, bottom: px(b) };
         // The sidebar's bar: the viewer's right 17 px, from its top to the page bottom.
         let v = self.sb_over.map(|(view, content)| {
-            let rc = r(sb_r - t as f32 / s, BTN_Y, sb_r, h);
+            let rc = r(sb_r - t as f32 / s, BTN_Y(), sb_r, h);
             (rc, (px(self.sb_scroll), px(view).max(1), px(content) - 1))
         });
         // The tables page's bar: under its viewer (17 px in) along the page bottom.
         let hb = self.tb_over.map(|(view, content)| {
-            let rc = r(tb_x + PAD_L, h - t as f32 / s, w, h);
+            let rc = r(tb_x + PAD_L(), h - t as f32 / s, w, h);
             (rc, (px(self.tb_scroll), px(view).max(1), px(content) - 1))
         });
         bars.place(v, hb, self.visible);
@@ -1044,7 +1216,11 @@ impl PerfPage {
             return v.clone();
         }
         let mut out = s.to_string();
-        if self.measure(gfx, s, size) > avail {
+        if avail <= 0.0 {
+            // An element pushed past the page's edge has no width and shows nothing (observed:
+            // the narrow GPU view's values when "Hardware reserved memory:" fills the row).
+            out.clear();
+        } else if self.measure(gfx, s, size) > avail {
             let chars: Vec<char> = s.chars().collect();
             let mut n = chars.len();
             loop {
@@ -1081,7 +1257,7 @@ impl PerfPage {
         let sidebar = match self.snap {
             Some(Snap::Sidebar) => true,
             Some(Snap::Tables) => false,
-            None => x >= SB_X && x < TB_X,
+            None => x >= SB_X() && x < TB_X(),
         };
         let id = if sidebar {
             30207
@@ -1221,6 +1397,7 @@ impl PerfPage {
         let (w, h) = self.surface.size();
         let h_full = h;
         let scale = self.surface.scale.max(1.0);
+        set_dui_scale(scale);
         let sized = self.sized.clone();
         let name_w = |e: &Entry| sized.get(&(e.kind, e.key)).copied();
         let dpi = (96.0 * scale).round() as u32;
@@ -1236,13 +1413,13 @@ impl PerfPage {
         let tb_x = self.tb_x();
         let dots: Vec<bool> = self.entries.iter().map(|e| self.dotted(e)).collect();
         // With the graphs hidden the text follows the dot element (measured 38 px further left).
-        let text_x = |dot: bool| if dot { SB_TEXT_X - 38.0 } else { SB_TEXT_X };
+        let text_x = |dot: bool| if dot { SB_TEXT_X() - rp(38.0) } else { SB_TEXT_X() };
         let bar = self.bar_dip();
-        let sb_view = (h - BTN_Y).max(0.0);
-        let sb_content: f32 = self.entries.iter().zip(&dots).map(|(e, d)| entry_h(e, *d)).sum::<f32>() + if self.bordered_entry().is_some() { 2.0 } else { 0.0 };
+        let sb_view = (h - BTN_Y()).max(0.0);
+        let sb_content: f32 = self.entries.iter().zip(&dots).map(|(e, d)| entry_h(e, *d)).sum::<f32>() + if self.bordered_entry().is_some() { 2.0 * px1() } else { 0.0 };
         self.sb_over = (sb_shown && sb_content > sb_view).then_some((sb_view, sb_content));
         self.sb_scroll = self.sb_scroll.clamp(0.0, (sb_content - sb_view).max(0.0));
-        let avail = sb_view_r - BTN_X - (SB_VIEW_R - BTN_X - BTN_W) - if self.sb_over.is_some() { bar } else { 0.0 };
+        let avail = sb_view_r - BTN_X() - (SB_VIEW_R() - BTN_X() - BTN_W()) - if self.sb_over.is_some() { bar } else { 0.0 };
         let entries = std::mem::take(&mut self.entries);
         // Each entry's text column, as wide as its widest line, gives its width.
         let cols: Vec<f32> = entries
@@ -1252,19 +1429,19 @@ impl PerfPage {
                 for (k, l) in e.lines.iter().enumerate() {
                     let lw: f32 = match name_w(e) {
                         Some(nw) if k == 0 && e.adapter_line => nw,
-                        _ => l.iter().map(|(s, pad)| pad + self.measure(gfx, s, 12.0)).sum(),
+                        _ => l.iter().map(|(s, pad)| rp(*pad) + self.measure(gfx, s, 12.0)).sum(),
                     };
                     col = col.max(lw);
                 }
-                col.ceil()
+                ceil_px(col)
             })
             .collect();
-        self.entry_w = cols.iter().zip(&dots).map(|(col, dot)| avail.max((text_x(*dot) + col + 9.0).ceil())).collect();
+        self.entry_w = cols.iter().zip(&dots).map(|(col, dot)| avail.max(ceil_px(text_x(*dot) + col + rp(9.0)))).collect();
         self.entries = entries;
         // The tables page keeps detailInfo's 402 px and scrolls under its viewer (17 px in).
-        let tb_view = (w - tb_x - PAD_L).max(0.0);
-        self.tb_over = (tb_shown && tb_view < MIN_CONTENT_W).then_some((tb_view, MIN_CONTENT_W));
-        self.tb_scroll = self.tb_scroll.clamp(0.0, (MIN_CONTENT_W - tb_view).max(0.0));
+        let tb_view = (w - tb_x - PAD_L()).max(0.0);
+        self.tb_over = (tb_shown && tb_view < MIN_CONTENT_W()).then_some((tb_view, MIN_CONTENT_W()));
+        self.tb_scroll = self.tb_scroll.clamp(0.0, (MIN_CONTENT_W() - tb_view).max(0.0));
         let tb_h = h - if self.tb_over.is_some() { bar } else { 0.0 };
         let sb_bar = self.sb_over.is_some();
         let mut texts: Vec<Text> = Vec::new();
@@ -1284,8 +1461,8 @@ impl PerfPage {
         let focus_idx = self.focus_entry();
         // Only while a UI Automation client is around (`perfuia::wanted`).
         let mut ax = crate::perfuia::Builder { on: crate::perfuia::wanted(), ..Default::default() };
-        ax.els[0].rect = [SB_X, 0.0, w, h_full];
-        let graphs = (sb_shown && ax.on).then(|| ax.add(0, El::new(Ax::Page, mui(34223), "performancetab_graphs", [SB_X, 0.0, if snap == Some(Snap::Sidebar) { w } else { SB_X + SB_W }, h_full])));
+        ax.els[0].rect = [SB_X(), 0.0, w, h_full];
+        let graphs = (sb_shown && ax.on).then(|| ax.add(0, El::new(Ax::Page, mui(34223), "performancetab_graphs", [SB_X(), 0.0, if snap == Some(Snap::Sidebar) { w } else { SB_X() + SB_W() }, h_full])));
 
         // Sidebar.
         let rects = self.entry_rects();
@@ -1304,24 +1481,25 @@ impl PerfPage {
         let mut sb_images: Vec<(D2D_RECT_F, ID2D1Bitmap1)> = Vec::new();
         for (i, (e, r)) in entries.iter().zip(&rects).enumerate() {
             // The focus border moves the content 1 px right and down.
-            let (bx, by) = if bordered == Some(i) { (1.0, 1.0) } else { (0.0, 0.0) };
+            let (bx, by) = if bordered == Some(i) { (px1(), px1()) } else { (0.0, 0.0) };
             if let Some(g) = graphs {
                 let ids = self.entry_ids(e);
                 let name = self.acc_names.get(&(e.kind, e.key)).cloned().unwrap_or_else(|| e.name.clone());
                 let mut be = El::new(Ax::Button, &name, &ids.button, [r.left, r.top, r.right, r.bottom]).help(&ids.help);
-                be.offscreen = r.bottom <= BTN_Y || r.top >= h;
+                be.offscreen = r.bottom <= BTN_Y() || r.top >= h;
                 let b = ax.add(g, be);
                 if focus_idx == Some(i) {
                     focus_el = Some(b);
                 }
-                let off = r.bottom <= BTN_Y || r.top >= h;
+                let off = r.bottom <= BTN_Y() || r.top >= h;
                 if !dots[i] {
-                    let mut c = El::new(Ax::Chart, &ids.chart_name, &ids.chart, [r.left + 10.0 + bx, r.top + 10.0 + by, r.left + 70.0 + bx, r.top + 10.0 + by + chart_h(e)]).help(&ids.chart_help);
+                    let (cx, cy) = (r.left + rp(10.0) + bx, r.top + rp(5.0) + rp(5.0) + by);
+                    let mut c = El::new(Ax::Chart, &ids.chart_name, &ids.chart, [cx, cy, cx + rp(60.0), cy + chart_h(e)]).help(&ids.chart_help);
                     c.offscreen = off;
                     ax.add(b, c);
                 }
                 let tx = r.left + text_x(dots[i]) + bx;
-                let ty = r.top + 5.0 + by;
+                let ty = r.top + rp(5.0) + by;
                 // Element widths (measured against GDI's): a line element without left padding
                 // is its text plus 1 px, one with padding the padding plus its text; the title
                 // and the single-element lines span the widest line.
@@ -1329,45 +1507,63 @@ impl PerfPage {
                 for line in &e.lines {
                     let mut v = Vec::new();
                     for (s, pad) in line {
-                        let tw = self.measure(gfx, s, 12.0).ceil();
-                        v.push(if *pad > 0.0 { pad + tw } else { tw + 1.0 });
+                        let tw = ceil_px(self.measure(gfx, s, 12.0));
+                        v.push(if *pad > 0.0 { rp(*pad) + tw } else { tw + rp(1.0) });
                     }
                     run_w.push(v);
                 }
-                let mut col = self.measure(gfx, &e.name, 16.0).ceil();
+                let mut col = ceil_px(self.measure(gfx, &e.name, 16.0));
                 for (k, v) in run_w.iter().enumerate() {
                     col = col.max(match name_w(e) {
                         Some(nw) if k == 0 && e.adapter_line => nw,
                         _ => v.iter().sum(),
                     });
                 }
-                let mut t = El::new(Ax::Text, &e.name, &ids.name, [tx, ty, tx + col, ty + 21.0]);
+                let mut t = El::new(Ax::Text, &e.name, &ids.name, [tx, ty, tx + col, ty + lh(16.0)]);
                 // The original reports a title equal to its adapter name as not a content element.
                 t.content = e.lines.first().and_then(|l| l.first()).is_none_or(|f| f.0 != e.name);
                 t.offscreen = off;
                 ax.add(b, t);
                 for (k, line) in e.lines.iter().enumerate() {
-                    let y = ty + 21.0 + 15.0 * k as f32;
+                    let y = ty + lh(16.0) + lh(12.0) * k as f32;
                     let mut x = tx;
                     for (n, (s, _)) in line.iter().enumerate() {
                         let aid = ids.lines.get(k).and_then(|l| l.get(n)).cloned().unwrap_or_default();
                         let x1 = if line.len() == 1 { tx + col } else { x + run_w[k][n] };
-                        let mut v = El::new(Ax::Edit, s, &aid, [x, y, x1, y + 15.0]);
+                        let mut v = El::new(Ax::Edit, s, &aid, [x, y, x1, y + lh(12.0)]);
                         v.offscreen = off;
                         ax.add(b, v);
                         x = x1;
                     }
                 }
             }
-            if !sb_shown || r.bottom <= BTN_Y || r.top >= h {
+            if !sb_shown || r.bottom <= BTN_Y() || r.top >= h {
                 continue;
             }
-            if i == self.selected || self.hover == Some(i) || key_entry == Some(i) {
+            let chosen = i == self.selected || key_entry == Some(i);
+            if pal.mode == Mode::HighContrast && (chosen || self.hover == Some(i)) {
+                // The entry's background is a DTB of Explorer::ListView part 1 (hover state 2,
+                // selection state 3: a 1 px WindowText frame around Highlight in High Contrast
+                // Black), drawn inside the focus border (observed: 2 px of white around a
+                // focused selected entry). A key-focused entry that isn't selected has the
+                // hover look here (observed), not the selection colour.
+                let lc = *self.hc_list.get_or_insert_with(hc_list_colors);
+                let (frame, fill) = lc[(i == self.selected) as usize];
+                let k = if bordered == Some(i) { px1() } else { 0.0 };
+                let px = px1();
+                let (l, t, rr, b) = (r.left + k, r.top + k, r.right.min(sb_view_r) - k, r.bottom - k);
+                fills.push((rect(l, t, rr, b), frame));
+                fills.push((rect(l + px, t + px, rr - px, b - px), fill));
+            } else if chosen || self.hover == Some(i) {
                 fills.push((rect(r.left, r.top, r.right.min(sb_view_r), r.bottom), sel_fill));
             }
+            // High contrast: the selected entry's text is HighlightText (observed), a hovered one
+            // keeps WindowText.
+            let (primary, secondary) = if pal.mode == Mode::HighContrast && i == self.selected { (pal.selected_text, pal.selected_text) } else { (primary, secondary) };
             if bordered == Some(i) {
                 // SetBorderUponNavigatingIntoElement: 1 px of palette colour 0x15.
-                for b in [rect(r.left, r.top, r.right, r.top + 1.0), rect(r.left, r.bottom - 1.0, r.right, r.bottom), rect(r.left, r.top, r.left + 1.0, r.bottom), rect(r.right - 1.0, r.top, r.right, r.bottom)] {
+                let q = px1();
+                for b in [rect(r.left, r.top, r.right, r.top + q), rect(r.left, r.bottom - q, r.right, r.bottom), rect(r.left, r.top, r.left + q, r.bottom), rect(r.right - q, r.top, r.right, r.bottom)] {
                     fills.push((b, pal.focus));
                 }
             }
@@ -1376,15 +1572,15 @@ impl PerfPage {
                 // The entry's dot (`DotIconStyle`: 16 x 16, 5 px down in the button's padding).
                 let inactive = e.kind == Kind::Network && self.data.as_ref().and_then(|d| d.snap.network.adapters.get(e.slot)).is_some_and(|a| !a.connected);
                 if let Some(b) = self.dot(gfx, dot_id(e.kind, inactive, pal.mode)) {
-                    let x = ((r.left + 10.0) * scale).round() / scale;
-                    let y = ((r.top + 10.0) * scale).round() / scale;
-                    sb_images.push((rect(x, y, x + 16.0, y + 16.0), b));
+                    let x = ((r.left + rp(10.0)) * scale).round() / scale;
+                    let y = ((r.top + rp(5.0) + rp(5.0)) * scale).round() / scale;
+                    sb_images.push((rect(x, y, x + rp(16.0), y + rp(16.0)), b));
                 }
             } else {
                 let ch = chart_h(e);
                 jobs.push(ChartJob {
                     key: format!("sb{i}"),
-                    r: rect(r.left + 10.0, r.top + 10.0, r.left + 70.0, r.top + 10.0 + ch),
+                    r: rect(r.left + rp(10.0), r.top + rp(5.0) + rp(5.0), r.left + rp(10.0) + rp(60.0), r.top + rp(5.0) + rp(5.0) + ch),
                     kind: e.kind,
                     sidebar: true,
                     data: e.series,
@@ -1395,8 +1591,8 @@ impl PerfPage {
             }
             let tx = r.left + text_x(dots[i]);
             // The value lines are drawn 1 px right of their elements (measured).
-            texts.push(Text::new(&e.name, 16.0, tx, r.top + 5.0, sb_view_r, primary));
-            let mut y = r.top + 5.0 + 21.0;
+            texts.push(Text::new(&e.name, 16.0, tx, r.top + rp(5.0), sb_view_r, primary));
+            let mut y = r.top + rp(5.0) + lh(16.0);
             for (k, line) in e.lines.iter().enumerate() {
                 let mut x = tx + 1.0;
                 for (s, pad) in line {
@@ -1410,7 +1606,7 @@ impl PerfPage {
                     x += self.measure(gfx, s, 12.0);
                     texts.push(t);
                 }
-                y += 15.0;
+                y += lh(12.0);
             }
         }
         self.entries = entries;
@@ -1420,8 +1616,8 @@ impl PerfPage {
         let ax_tables = ax.els.len();
 
         // Selected resource.
-        let left = tb_x + PAD_L - self.tb_scroll;
-        let mut right = if self.tb_over.is_some() { left + MIN_CONTENT_W - PAD_R } else { (w - PAD_R).max(left + 100.0) };
+        let left = tb_x + PAD_L() - self.tb_scroll;
+        let mut right = if self.tb_over.is_some() { left + MIN_CONTENT_W() - PAD_R() } else { (w - PAD_R()).max(left + 100.0) };
         let h = tb_h;
         self.tb_vover = None;
         if let (true, Some(e), Some(d)) = (tb_shown, self.entries.get(self.selected).cloned(), self.data.clone()) {
@@ -1431,19 +1627,22 @@ impl PerfPage {
             let (dynamic, statics, signal) = if snap.is_some() { (Vec::new(), Vec::new(), None) } else { (dynamic, statics, signal) };
             // Info blocks: as tall as the taller of the two.
             // The signal strength row is the icon element's 19 px.
-            let stat_h = statics.len() as f32 * STAT_ROW + if signal.is_some() { STAT_ROW + 1.0 } else { 0.0 };
+            // The signal icon's row: the 16 rp icon and 3 rp (19 px at 100 %, 29 at 150 %), at
+            // least a text row.
+            let signal_h = rp(16.0) + rp(3.0);
+            let stat_h = statics.len() as f32 * STAT_ROW() + if signal.is_some() { STAT_ROW().max(signal_h) } else { 0.0 };
             let rows = if columns { dynamic.iter().map(Vec::len).max().unwrap_or(0) } else { dynamic.len() };
-            let dyn_h = rows as f32 * DYN_ROW - 8.0;
+            let dyn_h = rows as f32 * DYN_ROW() - DYN_PAIR_GAP();
             let dyn_h = {
                 let m = self.dyn_min_h.entry(e.kind).or_insert(0.0);
                 *m = m.max(dyn_h);
                 *m
             };
-            let info_h = if snap.is_some() { 0.0 } else { dyn_h.max(stat_h).ceil() };
+            let info_h = if snap.is_some() { 0.0 } else { ceil_px(dyn_h.max(stat_h)) };
             // A view whose charts have a minimum height and don't fit: the page keeps the
             // content's height and scrolls, its bar taking the right 17 px.
             let min_chart = self.min_chart_height(&e, &d);
-            let content_h = CHART_Y + min_chart + INFO_GAP + info_h + PAD_B;
+            let content_h = CHART_Y() + min_chart + INFO_GAP() + info_h + PAD_B();
             let lay_h = if min_chart > 0.0 && content_h > h {
                 self.tb_vover = Some((h, content_h));
                 right -= bar;
@@ -1452,14 +1651,14 @@ impl PerfPage {
                 h
             };
             self.tb_vscroll = self.tb_vscroll.clamp(0.0, (lay_h - h).max(0.0));
-            texts.push(Text::new(&title, TITLE_FONT, left, TITLE_Y, right, primary));
-            let title_w = self.measure(gfx, &title, TITLE_FONT);
-            texts.push(Text::right(&name, 16.0, left + title_w + 15.0, TITLE_Y + 14.0, right, primary));
+            texts.push(Text::new(&title, TITLE_FONT(), left, TITLE_Y(), right, primary));
+            let title_w = self.measure(gfx, &title, TITLE_FONT());
+            texts.push(Text::right(&name, 16.0, left + title_w + rp(15.0), TITLE_Y() + TITLE_H() - rp(3.0) - lh(16.0), right, primary));
             // The title element is as wide as the title's 28 px text (measured against GDI's
             // extents); the resource name fills the rest of the row, 15 px after it. The GPU
             // view's title has the hardware type's title as description.
             let tp = tables.unwrap_or(0);
-            let tw = title_w.ceil();
+            let tw = ceil_px(title_w);
             // `AtmGpuView::ResetStaticContent` sets the shared title element's description to the
             // hardware type's title and no other view clears it (observed: "GPU" on the CPU view
             // after a GPU view was shown).
@@ -1467,19 +1666,19 @@ impl PerfPage {
                 self.title_desc = title.clone();
             }
             let help = self.title_desc.clone();
-            ax.add(tp, El::new(Ax::Text, &title, "resourceTitle", [left, TITLE_Y, left + tw, TITLE_Y + TITLE_H]).help(&help));
-            ax.add(tp, El::new(Ax::Text, &name, "resourceName", [left + tw + 15.0, TITLE_Y, right, TITLE_Y + TITLE_H]));
+            ax.add(tp, El::new(Ax::Text, &title, "resourceTitle", [left, TITLE_Y(), left + tw, TITLE_Y() + TITLE_H()]).help(&help));
+            ax.add(tp, El::new(Ax::Text, &name, "resourceName", [left + tw + rp(15.0), TITLE_Y(), right, TITLE_Y() + TITLE_H()]));
             let cc = self.chart_colors(e.kind, false, pal);
             let legend = |dashed: bool| legend_color(pal.mode, e.kind, Rgba::from_colorref(if dashed { cc.line2 } else { cc.line }));
-            let info_top = (lay_h - PAD_B - info_h).floor();
-            let chart_bottom = info_top - INFO_GAP;
-            self.chart_info = rect(left, CHART_Y, right, chart_bottom);
+            let info_top = floor_px(lay_h - PAD_B() - info_h);
+            let chart_bottom = info_top - INFO_GAP();
+            self.chart_info = rect(left, CHART_Y(), right, chart_bottom);
             self.chart_bottom = chart_bottom;
-            let ci = ax.add(tp, El::new(Ax::Group, mui(34494), "chartInfo", [left, CHART_Y, right, chart_bottom]));
+            let ci = ax.add(tp, El::new(Ax::Group, mui(34494), "chartInfo", [left, CHART_Y(), right, chart_bottom]));
             if self.kfocus == Some(KFocus::Chart) {
                 focus_el = Some(ci);
             }
-            let inner = left + 2.0;
+            let inner = left + rp(2.0);
             let mut dyn_right = inner;
             // dynamicInfo and staticInfo, as tall as the taller of the two (hidden in the view's
             // summary view); their widths are known after the rows.
@@ -1488,26 +1687,26 @@ impl PerfPage {
             // The GPU view's values stand in columns, each as wide as its widest label or value.
             let mut col_x = inner;
             for col in dynamic.iter().filter(|_| columns) {
-                let cw = col.iter().map(|(l, v, _)| self.measure(gfx, l, 12.0).max(self.measure(gfx, v, VALUE_FONT))).fold(0.0, f32::max).ceil();
+                let cw = ceil_px(col.iter().map(|(l, v, _)| self.measure(gfx, l, 12.0).max(self.measure(gfx, v, VALUE_FONT()))).fold(0.0, f32::max));
                 for (k, (label, value, _)) in col.iter().enumerate() {
-                    let ty = info_top + k as f32 * DYN_ROW;
+                    let ty = info_top + k as f32 * DYN_ROW();
                     texts.push(Text::new(label, 12.0, col_x, ty, col_x + cw + 1.0, secondary));
-                    texts.push(Text::new(value, VALUE_FONT, col_x, ty + DYN_LABEL_H, col_x + cw + 1.0, primary));
+                    texts.push(Text::new(value, VALUE_FONT(), col_x, ty + DYN_LABEL_H(), col_x + cw + 1.0, primary));
                     if let Some(p) = dyn_el {
                         let (la, va, _, help) = dyn_ids(e.kind, label);
-                        ax.add(p, El::new(Ax::Text, label, la, [col_x, ty, col_x + cw, ty + DYN_LABEL_H]).help(if help { label.as_str() } else { "" }));
-                        ax.add(p, El::new(Ax::Edit, value, va, [col_x, ty + DYN_LABEL_H, col_x + cw, ty + DYN_LABEL_H + DYN_VALUE_H]));
+                        ax.add(p, El::new(Ax::Text, label, la, [col_x, ty, col_x + cw, ty + DYN_LABEL_H()]).help(if help { label.as_str() } else { "" }));
+                        ax.add(p, El::new(Ax::Edit, value, va, [col_x, ty + DYN_LABEL_H(), col_x + cw, ty + DYN_LABEL_H() + DYN_VALUE_H()]));
                     }
                 }
-                col_x += cw + DYN_GAP;
-                dyn_right = dyn_right.max(col_x - DYN_GAP);
+                col_x += cw + DYN_GAP();
+                dyn_right = dyn_right.max(col_x - DYN_GAP());
             }
             for row in dynamic.iter().filter(|_| !columns) {
                 let mut x = inner;
                 for (label, value, dashed) in row {
                     let (la, va, lg, _) = dyn_ids(e.kind, label);
                     if let (Some(p), Some(_)) = (dyn_el, dashed) {
-                        let mut l = El::new(Ax::Legend, "", lg, [x, y, x + 2.0, y + DYN_LABEL_H + DYN_VALUE_H]);
+                        let mut l = El::new(Ax::Legend, "", lg, [x, y, x + rp(2.0), y + DYN_LABEL_H() + DYN_VALUE_H()]);
                         l.content = false;
                         ax.add(p, l);
                     }
@@ -1516,25 +1715,25 @@ impl PerfPage {
                     if let Some(dashed) = dashed {
                         if *dashed {
                             for k in 0..7 {
-                                let t = y + 3.0 + 6.0 * k as f32;
-                                fills.push((rect(x, t, x + 2.0, t + 3.0), legend(true)));
+                                let t = y + rp(3.0) + rp(6.0) * k as f32;
+                                fills.push((rect(x, t, x + rp(2.0), t + rp(3.0)), legend(true)));
                             }
                         } else {
-                            fills.push((rect(x, y + 3.0, x + 2.0, y + 43.0), legend(false)));
+                            fills.push((rect(x, y + rp(3.0), x + rp(2.0), y + rp(43.0)), legend(false)));
                         }
-                        x += 8.0;
+                        x += rp(8.0);
                     }
-                    let cw = self.measure(gfx, label, 12.0).max(self.measure(gfx, value, VALUE_FONT)).ceil();
+                    let cw = ceil_px(self.measure(gfx, label, 12.0).max(self.measure(gfx, value, VALUE_FONT())));
                     texts.push(Text::new(label, 12.0, x, y, x + cw + 1.0, secondary));
-                    texts.push(Text::new(value, VALUE_FONT, x, y + DYN_LABEL_H, x + cw + 1.0, primary));
+                    texts.push(Text::new(value, VALUE_FONT(), x, y + DYN_LABEL_H(), x + cw + 1.0, primary));
                     if let Some(p) = dyn_el {
-                        ax.add(p, El::new(Ax::Text, label, la, [x, y, x + cw, y + DYN_LABEL_H]));
-                        ax.add(p, El::new(Ax::Edit, value, va, [x, y + DYN_LABEL_H, x + cw, y + DYN_LABEL_H + DYN_VALUE_H]));
+                        ax.add(p, El::new(Ax::Text, label, la, [x, y, x + cw, y + DYN_LABEL_H()]));
+                        ax.add(p, El::new(Ax::Edit, value, va, [x, y + DYN_LABEL_H(), x + cw, y + DYN_LABEL_H() + DYN_VALUE_H()]));
                     }
-                    x += cw + DYN_GAP;
-                    dyn_right = dyn_right.max(x - DYN_GAP);
+                    x += cw + DYN_GAP();
+                    dyn_right = dyn_right.max(x - DYN_GAP());
                 }
-                y += DYN_ROW;
+                y += DYN_ROW();
             }
             // The dynamic block keeps the widest extent its view has had.
             let min = self.dyn_min.entry(e.kind).or_insert(0.0);
@@ -1542,37 +1741,43 @@ impl PerfPage {
             let dyn_right = inner + *min;
             // Static labels and values are drawn 2 px into elements 4 px wider than their text.
             let signal_label = mui(34564);
-            let label_w = statics.iter().map(|(l, _)| l.as_str()).chain(signal.map(|_| signal_label)).map(|l| self.measure(gfx, l, 12.0).ceil()).fold(0.0, f32::max) + 4.0;
+            let label_w = statics.iter().map(|(l, _)| l.as_str()).chain(signal.map(|_| signal_label)).map(|l| ceil_px(self.measure(gfx, l, 12.0))).fold(0.0, f32::max) + rp(4.0);
             if let Some(p) = dyn_el {
                 ax.els[p].rect[2] = dyn_right;
             }
             let stat_el = (snap.is_none() && ax.on).then(|| ax.add(tp, El::new(Ax::Pane, mui(34493), "staticInfo", [dyn_right, info_top, right, info_top + info_h])));
-            let vx = dyn_right + 10.0 + label_w + 10.0;
+            let sx = dyn_right + rp(10.0);
+            let vx = sx + label_w + rp(10.0);
             for (k, (l, v)) in statics.iter().enumerate() {
-                let y = info_top + k as f32 * STAT_ROW;
+                let y = info_top + k as f32 * STAT_ROW();
                 if let Some(p) = stat_el {
                     let (la, va) = static_ids(l);
-                    let lw = self.measure(gfx, l, 12.0).ceil() + 4.0;
-                    ax.add(p, El::new(Ax::Text, l, la, [dyn_right + 10.0, y, dyn_right + 10.0 + lw, y + STAT_ROW]));
-                    let vw = (self.measure(gfx, v, 12.0).ceil() + 4.0).min((right - vx).max(0.0));
-                    ax.add(p, El::new(Ax::Edit, v, va, [vx, y, vx + vw, y + STAT_ROW]).help(&self.static_help(e.kind, l)));
+                    let lw = ceil_px(self.measure(gfx, l, 12.0)) + rp(4.0);
+                    ax.add(p, El::new(Ax::Text, l, la, [sx, y, sx + lw, y + STAT_ROW()]));
+                    let vw = (ceil_px(self.measure(gfx, v, 12.0)) + rp(4.0)).min((right - vx).max(0.0));
+                    ax.add(p, El::new(Ax::Edit, v, va, [vx, y, vx + vw, y + STAT_ROW()]).help(&self.static_help(e.kind, l)));
                 }
-                texts.push(Text::new(l, 12.0, dyn_right + 10.0 + 2.0, y, right, secondary));
-                // A value too long for the page ends in an ellipsis 4 px inside its edge
-                // (measured on the narrow GPU view).
-                let mut t = Text::new(v, 12.0, dyn_right + 10.0 + label_w + 10.0 + 2.0, y, right - 4.0, primary);
+                // The labels end in an ellipsis the same way (observed: "Hardware reserved ...").
+                let mut t = Text::new(l, 12.0, sx + rp(2.0), y, right - rp(2.0), secondary);
+                t.trim = true;
+                texts.push(t);
+                // A value too long for the page ends in an ellipsis inside its element, which
+                // is capped at the page's edge and draws its text 2 px in from each side
+                // (measured: "3.50 GHz" whole at 700 px, where the text ends 2-3 px before the
+                // edge; the narrow GPU view's values end in "..." up to 4 px inside it).
+                let mut t = Text::new(v, 12.0, vx + rp(2.0), y, right - rp(2.0), primary);
                 t.trim = true;
                 texts.push(t);
             }
             // "Signal strength:" and its icon, at the value element's top left.
             if let Some(bars) = signal {
-                let y = info_top + statics.len() as f32 * STAT_ROW;
+                let y = info_top + statics.len() as f32 * STAT_ROW();
                 if let Some(p) = stat_el {
-                    let lw = self.measure(gfx, signal_label, 12.0).ceil() + 4.0;
-                    ax.add(p, El::new(Ax::Text, signal_label, "signal_Label", [dyn_right + 10.0, y, dyn_right + 10.0 + lw, y + STAT_ROW]));
-                    ax.add(p, El::new(Ax::Edit, "", "signal", [vx, y, vx + 16.0, y + STAT_ROW + 1.0]));
+                    let lw = ceil_px(self.measure(gfx, signal_label, 12.0)) + rp(4.0);
+                    ax.add(p, El::new(Ax::Text, signal_label, "signal_Label", [sx, y, sx + lw, y + STAT_ROW()]));
+                    ax.add(p, El::new(Ax::Edit, "", "signal", [vx, y, vx + rp(16.0), y + rp(16.0) + rp(3.0)]));
                 }
-                texts.push(Text::new(signal_label, 12.0, dyn_right + 10.0 + 2.0, y, right, secondary));
+                texts.push(Text::new(signal_label, 12.0, sx + rp(2.0), y, right, secondary));
                 let key = (bars, dpi, pal.background.d2d().r.to_bits() ^ pal.background.d2d().g.to_bits().rotate_left(8) ^ pal.background.d2d().b.to_bits().rotate_left(16));
                 if !self.icons.contains_key(&key) {
                     if let Some((b, _)) = signal_icon(gfx, bars, dpi, pal.background) {
@@ -1581,7 +1786,7 @@ impl PerfPage {
                 }
                 if let Some(b) = self.icons.get(&key) {
                     let px = unsafe { b.GetPixelSize() };
-                    let x = ((dyn_right + 10.0 + label_w + 10.0) * scale).round() / scale;
+                    let x = (vx * scale).round() / scale;
                     let yy = (y * scale).round() / scale;
                     images.push((rect(x, yy, x + px.width as f32 / scale, yy + px.height as f32 / scale), b.clone()));
                 }
@@ -1590,13 +1795,14 @@ impl PerfPage {
             // chartInfo with the focus border: 1 px of palette colour 0x15 inside its edges, its
             // content laid out 1 px in on every side (measured).
             let ci_border = self.kborder && self.kfocus == Some(KFocus::Chart);
-            let i = if ci_border { 1.0 } else { 0.0 };
+            let i = if ci_border { px1() } else { 0.0 };
             if ci_border {
-                for b in [rect(left, CHART_Y, right, CHART_Y + 1.0), rect(left, chart_bottom - 1.0, right, chart_bottom), rect(left, CHART_Y, left + 1.0, chart_bottom), rect(right - 1.0, CHART_Y, right, chart_bottom)] {
+                let q = px1();
+                for b in [rect(left, CHART_Y(), right, CHART_Y() + q), rect(left, chart_bottom - q, right, chart_bottom), rect(left, CHART_Y(), left + q, chart_bottom), rect(right - q, CHART_Y(), right, chart_bottom)] {
                     fills.push((b, pal.focus));
                 }
             }
-            self.ci_top = CHART_Y + i;
+            self.ci_top = CHART_Y() + i;
             self.ax = std::mem::take(&mut ax);
             self.ax_ci = ci;
             self.layout_charts(gfx, &e, &d, left + i, right - i, chart_bottom - i, pal, secondary, &mut texts, &mut jobs, &mut fills, &mut images);
@@ -1628,7 +1834,7 @@ impl PerfPage {
         }
         // Elements outside the tables viewer are offscreen.
         for el in ax.els.iter_mut().skip(ax_tables) {
-            if el.rect[3] <= 0.0 || el.rect[1] >= h || el.rect[2] <= tb_x + PAD_L || el.rect[0] >= w {
+            if el.rect[3] <= 0.0 || el.rect[1] >= h || el.rect[2] <= tb_x + PAD_L() || el.rect[0] >= w {
                 el.offscreen = true;
             }
         }
@@ -1677,7 +1883,7 @@ impl PerfPage {
             let brush = dc.CreateSolidColorBrush(&pal.text.d2d(), None)?;
             // The sidebar draws inside its viewer (7 px down, to the bar), the tables page
             // inside its own (17 px in, above its bar).
-            let clips = [rect(SB_X, BTN_Y, sb_view_r - if sb_bar { bar } else { 0.0 }, h_full), rect(tb_x + PAD_L, 0.0, w, h)];
+            let clips = [rect(SB_X(), BTN_Y(), sb_view_r - if sb_bar { bar } else { 0.0 }, h_full), rect(tb_x + PAD_L(), 0.0, w, h)];
             let group = |k: usize, split: usize| (k >= split) as usize;
             for (k, (r, c)) in fills.iter().enumerate() {
                 dc.PushAxisAlignedClip(&clips[group(k, sidebar_items.2)], D2D1_ANTIALIAS_MODE_ALIASED);
@@ -1887,22 +2093,12 @@ impl PerfPage {
         if let Some(w) = self.widths.get(&key) {
             return *w;
         }
-        let f = self.format(gfx, size, DWRITE_TEXT_ALIGNMENT_LEADING);
-        let mut b = Vec::new();
-        utf16(s, &mut b);
-        let w = unsafe {
-            match gfx.dwrite.CreateGdiCompatibleTextLayout(&b, &f, 10000.0, 100.0, scale, None, false) {
-                Ok(l) => {
-                    let mut m = DWRITE_TEXT_METRICS::default();
-                    if l.GetMetrics(&mut m).is_ok() {
-                        m.widthIncludingTrailingWhitespace
-                    } else {
-                        0.0
-                    }
-                }
-                Err(_) => 0.0,
-            }
-        };
+        let _ = gfx;
+        // DirectUI measures with GDI (GetTextExtentPoint32 of Segoe UI at the device size);
+        // DirectWrite's GDI-classic widths agree at 100 % but come out 1 px short for some
+        // strings at 150 % ("Paged pool" 91 px against GDI's 92).
+        let px = (size * scale).round() as i32;
+        let w = gdi_text_width(s, px) as f32 / scale;
         if self.widths.len() > 256 {
             self.widths.clear();
         }
@@ -2021,7 +2217,7 @@ impl PerfPage {
         };
         let h = &d.history;
         // The chart hosts (overallCpuHost, logicalCpuHost, the memory chart) start 2 px in.
-        let left = left + 2.0;
+        let left = left + rp(2.0);
         match e.kind {
             Kind::Cpu if self.cpu_mode == CpuMode::HeatMap && !d.snap.cpu.per_cpu.is_empty() => {
                 self.layout_heat_map(d, left, right, bottom, pal, texts, fills);
@@ -2032,23 +2228,23 @@ impl PerfPage {
                 // node); a 13 px empty label row (cpuBottom) 2 px under the grid.
                 let numa = self.cpu_mode == CpuMode::Numa;
                 let (series, kernels, list) = if numa { (&h.per_node, &h.per_node_kernel, &d.snap.cpu.per_node) } else { (&h.per_cpu, &h.per_cpu_kernel, &d.snap.cpu.per_cpu) };
-                let (l, r) = (left + 2.0, right - 2.0);
-                texts.push(Text::new(over_title, 11.0, l, self.ci_top, r, secondary));
-                texts.push(Text::right(mui(33836), 11.0, l, self.ci_top, r, secondary));
+                let (l, r) = (left + rp(2.0), right - rp(2.0));
+                texts.push(Text::new(over_title, fsize(11.0), l, self.ci_top, r, secondary));
+                texts.push(Text::right(mui(33836), fsize(11.0), l, self.ci_top, r, secondary));
                 let host = self.ax.add(self.ax_ci, El::new(Ax::Pane, mui(if numa { 34483 } else { 34482 }), if numa { "numaCpuHost" } else { "logicalCpuHost" }, [left, self.ci_top, right, bottom]));
                 self.ax_row(gfx, host, (over_title, if numa { "CpuChartTitleNuma" } else { "CpuChartTitleLogical" }), (mui(33836), if numa { "cpuMaxLabelNuma" } else { "cpuMaxLabelLogical" }), l, r, self.ci_top);
                 let n = series.len();
                 let (rows, cols) = dimension(n);
-                let top = self.ci_top + LABEL_H + 3.0;
-                let gb_ = bottom - LABEL_H - 2.0;
+                let top = self.ci_top + LABEL_H() + rp(3.0);
+                let gb_ = bottom - LABEL_H() - rp(2.0);
                 let (gw, gh) = (r - l, gb_ - top);
                 let nodes = d.snap.cpu.per_node.len();
                 for k in 0..n {
                     let (row, col) = (k / cols, k % cols);
-                    let x0 = l + ((col as f32 * (gw + 4.0)) / cols as f32).floor();
-                    let x1 = l + (((col + 1) as f32 * (gw + 4.0)) / cols as f32).floor() - 4.0;
-                    let y0 = top + ((row as f32 * (gh + 4.0)) / rows as f32).floor();
-                    let y1 = top + (((row + 1) as f32 * (gh + 4.0)) / rows as f32).floor() - 4.0;
+                    let x0 = l + floor_px((col as f32 * (gw + rp(4.0))) / cols as f32);
+                    let x1 = l + floor_px(((col + 1) as f32 * (gw + rp(4.0))) / cols as f32) - rp(4.0);
+                    let y0 = top + floor_px((row as f32 * (gh + rp(4.0))) / rows as f32);
+                    let y1 = top + floor_px(((row + 1) as f32 * (gh + rp(4.0))) / rows as f32) - rp(4.0);
                     let kernel = self.kernel_times.then(|| kernels[k].points());
                     let key = if numa { format!("numa{k}") } else { format!("cpu{k}") };
                     if n > 8 {
@@ -2069,47 +2265,50 @@ impl PerfPage {
                     self.ax.add(host, El::new(Ax::Chart, &cname, &cname, [x0, y0, x1, y1]).help(&tip));
                     jobs.push(ChartJob { key, r: rect(x0, y0, x1, y1), kind: Kind::Cpu, sidebar: false, data: series[k].points(), second: kernel.map(|k| (k, true)), max: 100.0, reference: None });
                 }
-                self.ax.add(host, El::new(Ax::Text, " ", "cpuBottom", [l, bottom - LABEL_H, r, bottom]));
+                self.ax.add(host, El::new(Ax::Text, " ", "cpuBottom", [l, bottom - LABEL_H(), r, bottom]));
             }
             Kind::Cpu => {
-                texts.push(Text::new(mui(34280), 11.0, left, self.ci_top, right, secondary));
-                texts.push(Text::right(mui(33836), 11.0, left, self.ci_top, right, secondary));
-                let cb = bottom - LABEL_H - 2.0;
+                texts.push(Text::new(mui(34280), fsize(11.0), left, self.ci_top, right, secondary));
+                texts.push(Text::right(mui(33836), fsize(11.0), left, self.ci_top, right, secondary));
+                let cb = bottom - LABEL_H() - rp(2.0);
                 let kernel = self.kernel_times.then(|| h.cpu_kernel.points());
-                jobs.push(ChartJob { key: "cpu".into(), r: rect(left, self.ci_top + LABEL_H + 3.0, right, cb), kind: Kind::Cpu, sidebar: false, data: e.series, second: kernel.map(|k| (k, true)), max: 100.0, reference: None });
-                texts.push(Text::new(rate_label, 11.0, left, cb + 2.0, right, secondary));
-                texts.push(Text::right(mui(33824), 11.0, left, cb + 2.0, right, secondary));
+                jobs.push(ChartJob { key: "cpu".into(), r: rect(left, self.ci_top + LABEL_H() + rp(3.0), right, cb), kind: Kind::Cpu, sidebar: false, data: e.series, second: kernel.map(|k| (k, true)), max: 100.0, reference: None });
+                texts.push(Text::new(rate_label, fsize(11.0), left, cb + rp(2.0), right, secondary));
+                texts.push(Text::right(mui(33824), fsize(11.0), left, cb + rp(2.0), right, secondary));
                 let host = self.ax.add(self.ax_ci, El::new(Ax::Pane, mui(34481), "overallCpuHost", [left, self.ci_top, right, bottom]));
                 self.ax_row(gfx, host, (mui(34280), "cpuChartTitle"), (mui(33836), "cpuMaxLabel"), left, right, self.ci_top);
-                self.ax.add(host, El::new(Ax::Chart, mui(33845), "primaryCpuChart", [left, self.ci_top + LABEL_H + 3.0, right, cb]).help(mui(34650)));
-                self.ax_row(gfx, host, (rate_label, "RateLabelCpu"), (mui(33824), "cpuMinLabel"), left, right, cb + 2.0);
+                self.ax.add(host, El::new(Ax::Chart, mui(33845), "primaryCpuChart", [left, self.ci_top + LABEL_H() + rp(3.0), right, cb]).help(mui(34650)));
+                self.ax_row(gfx, host, (rate_label, "RateLabelCpu"), (mui(33824), "cpuMinLabel"), left, right, cb + rp(2.0));
             }
             Kind::Memory => {
                 let m = &d.snap.memory;
-                texts.push(Text::new(mui(34360), 11.0, left, self.ci_top, right, secondary));
-                texts.push(Text::right(&bytes_text(m.total), 11.0, left, self.ci_top, right, secondary));
+                texts.push(Text::new(mui(34360), fsize(11.0), left, self.ci_top, right, secondary));
+                texts.push(Text::right(&bytes_text(m.total), fsize(11.0), left, self.ci_top, right, secondary));
                 // memAvailabilityBar: 84 px at the bottom of chartInfo, 6 px under the rate
                 // label: an 18 px title row, then the 52 px bar box (rect(1rp,1rp,1rp,1rp)).
-                let bar_top = bottom - 84.0;
-                let rate_y = bar_top - 6.0 - LABEL_H;
-                let cb = rate_y - 2.0;
-                jobs.push(ChartJob { key: "mem".into(), r: rect(left, self.ci_top + LABEL_H + 3.0, right, cb), kind: Kind::Memory, sidebar: false, data: e.series, second: None, max: 100.0, reference: None });
-                texts.push(Text::new(rate_label, 11.0, left, rate_y, right, secondary));
-                texts.push(Text::right(mui(33818), 11.0, left, rate_y, right, secondary));
-                texts.push(Text::new(mui(34361), 11.0, left, bar_top, right, secondary));
+                let bar_top = bottom - (LABEL_H() + rp(5.0) + rp(52.0) + rp(14.0));
+                let rate_y = bar_top - rp(6.0) - LABEL_H();
+                let cb = rate_y - rp(2.0);
+                jobs.push(ChartJob { key: "mem".into(), r: rect(left, self.ci_top + LABEL_H() + rp(3.0), right, cb), kind: Kind::Memory, sidebar: false, data: e.series, second: None, max: 100.0, reference: None });
+                texts.push(Text::new(rate_label, fsize(11.0), left, rate_y, right, secondary));
+                texts.push(Text::right(mui(33818), fsize(11.0), left, rate_y, right, secondary));
+                texts.push(Text::new(mui(34361), fsize(11.0), left, bar_top, right, secondary));
                 let ci = self.ax_ci;
                 self.ax_row(gfx, ci, (mui(34360), "memoryUsageTitle"), (bytes_text(m.total).as_str(), "memory_size"), left, right, self.ci_top);
-                self.ax.add(ci, El::new(Ax::Chart, mui(34360), "memoryUsageGraph", [left, self.ci_top + LABEL_H + 3.0, right, cb]).help(mui(34355)));
+                self.ax.add(ci, El::new(Ax::Chart, mui(34360), "memoryUsageGraph", [left, self.ci_top + LABEL_H() + rp(3.0), right, cb]).help(mui(34355)));
                 self.ax_row(gfx, ci, (rate_label, "RateLabelMem"), (mui(33818), "memoryMinLabel"), left, right, rate_y);
-                let bar = self.ax.add(ci, El::new(Ax::Pane, mui(33803), "memAvailabilityBar", [left, bar_top, right, bar_top + 84.0]));
-                self.ax.add(bar, El::new(Ax::Text, mui(34361), "BarTopLabel", [left, bar_top, right, bar_top + 18.0]));
+                let bar = self.ax.add(ci, El::new(Ax::Pane, mui(33803), "memAvailabilityBar", [left, bar_top, right, bottom]));
+                self.ax.add(bar, El::new(Ax::Text, mui(34361), "BarTopLabel", [left, bar_top, right, bar_top + LABEL_H() + rp(5.0)]));
                 // BarchartMemoryHolder: a 1 px box (TASKMANAGER part 23) below the 18 px title;
                 // inside it In use, Modified, Standby and Free (`SetBarWidths`: each
                 // round(width x share), Free the rest), In use and Modified filled with parts 21
                 // and 22, the others with part 20; each segment's last column is a separator.
-                let (bx0, by0, bx1, by1) = (left, bar_top + 18.0, right, bar_top + 18.0 + 52.0);
+                let (bx0, by0, bx1, by1) = (left, bar_top + LABEL_H() + rp(5.0), right, bar_top + LABEL_H() + rp(5.0) + rp(52.0));
                 let [bg, use_fill, mod_fill, border] = memory_bar_colors(pal.mode);
-                let cx = (bx1 - bx0 - 2.0) as f64;
+                // The holder's 1 rp border on each side (2 px at 150 %); the split is in pixels.
+                let s = dui_scale();
+                let b1 = rp(1.0);
+                let cx = (((bx1 - bx0) * s).round() - 2.0 * (b1 * s).round()) as f64;
                 let total = m.total.max(1) as f64;
                 let used = m.total.saturating_sub(m.modified + m.standby + m.free) as f64;
                 let round = |v: f64| (v + 0.5).floor() as f32;
@@ -2117,8 +2316,9 @@ impl PerfPage {
                 let w_mod = round(cx * m.modified as f64 / total);
                 let w_sb = round(cx * m.standby as f64 / total);
                 let w_free = cx as f32 - w_use - w_mod - w_sb;
+                let (w_use, w_mod, w_sb, w_free) = (w_use / s, w_mod / s, w_sb / s, w_free / s);
                 fills.push((rect(bx0, by0, bx1, by1), border));
-                let mut x = bx0 + 1.0;
+                let mut x = bx0 + b1;
                 // The segments' elements and their descriptions (shown as tooltips): the sizes in
                 // MB, with the compression store's figures for In use.
                 let mb = |b: u64| ((b + 524288) / 1048576).to_string();
@@ -2132,16 +2332,16 @@ impl PerfPage {
                 let segs = [(33852, "BarchartInuse", crlf(in_use_help)), (33841, "BarchartModified", crlf(fmt(mui(33612), &[&mb(m.modified)]))), (33853, "BarchartStandby", crlf(fmt(mui(33613), &[&mb(m.standby)]))), (33854, "BarchartFree", crlf(fmt(mui(33614), &[&mb(m.free)])))];
                 let mut sx = x;
                 for ((id, aid, help), wseg) in segs.iter().zip([w_use, w_mod, w_sb, w_free]) {
-                    self.ax.add(bar, El::new(Ax::Image, mui(*id), aid, [sx, by0 + 1.0, sx + wseg.max(0.0), by1 - 1.0]).help(help));
+                    self.ax.add(bar, El::new(Ax::Image, mui(*id), aid, [sx, by0 + b1, sx + wseg.max(0.0), by1 - b1]).help(help));
                     sx += wseg.max(0.0);
                 }
                 for (k, (wseg, fill)) in [(w_use, use_fill), (w_mod, mod_fill), (w_sb, bg), (w_free, bg)].into_iter().enumerate() {
                     if wseg <= 0.0 {
                         continue;
                     }
-                    let inner_r = if k < 3 { x + wseg - 1.0 } else { x + wseg };
-                    fills.push((rect(x, by0 + 1.0, inner_r, by1 - 1.0), pal.background));
-                    fills.push((rect(x, by0 + 1.0, inner_r, by1 - 1.0), fill));
+                    let inner_r = if k < 3 { x + wseg - px1() } else { x + wseg };
+                    fills.push((rect(x, by0 + b1, inner_r, by1 - b1), pal.background));
+                    fills.push((rect(x, by0 + b1, inner_r, by1 - b1), fill));
                     x += wseg;
                 }
             }
@@ -2150,19 +2350,19 @@ impl PerfPage {
                 // (secondaryChart 67rp), each with a 13 px title row 3 px above it and a rate
                 // label row 2 px under it; 6 px between the first label row and the second title.
                 let num = d.snap.disks.get(e.slot).map(|x| x.index).unwrap_or(0);
-                let rate_label_y = bottom - LABEL_H;
-                let rate_bottom = rate_label_y - 2.0;
-                let rate_top = rate_bottom - 67.0;
-                let rate_title_y = rate_top - LABEL_H - 3.0;
-                let time_label_y = rate_title_y - 6.0 - LABEL_H;
-                texts.push(Text::new(mui(34461), 11.0, left, self.ci_top, right, secondary));
-                texts.push(Text::right(mui(34462), 11.0, left, self.ci_top, right, secondary));
-                jobs.push(ChartJob { key: format!("diskt{num}"), r: rect(left, self.ci_top + LABEL_H + 3.0, right, time_label_y - 2.0), kind: Kind::Disk, sidebar: false, data: e.series, second: None, max: 100.0, reference: None });
-                texts.push(Text::new(rate_label, 11.0, left, time_label_y, right, secondary));
-                texts.push(Text::right(mui(34478), 11.0, left, time_label_y, right, secondary));
+                let rate_label_y = bottom - LABEL_H();
+                let rate_bottom = rate_label_y - rp(2.0);
+                let rate_top = rate_bottom - rp(67.0);
+                let rate_title_y = rate_top - LABEL_H() - rp(3.0);
+                let time_label_y = rate_title_y - rp(6.0) - LABEL_H();
+                texts.push(Text::new(mui(34461), fsize(11.0), left, self.ci_top, right, secondary));
+                texts.push(Text::right(mui(34462), fsize(11.0), left, self.ci_top, right, secondary));
+                jobs.push(ChartJob { key: format!("diskt{num}"), r: rect(left, self.ci_top + LABEL_H() + rp(3.0), right, time_label_y - rp(2.0)), kind: Kind::Disk, sidebar: false, data: e.series, second: None, max: 100.0, reference: None });
+                texts.push(Text::new(rate_label, fsize(11.0), left, time_label_y, right, secondary));
+                texts.push(Text::right(mui(34478), fsize(11.0), left, time_label_y, right, secondary));
                 let ci = self.ax_ci;
                 self.ax_row(gfx, ci, (mui(34461), "diskTimeTitle"), (mui(34462), "diskMaxLabel"), left, right, self.ci_top);
-                self.ax.add(ci, El::new(Ax::Chart, mui(34461), &format!("disk_time_{num}"), [left, self.ci_top + LABEL_H + 3.0, right, time_label_y - 2.0]).help(mui(34653)));
+                self.ax.add(ci, El::new(Ax::Chart, mui(34461), &format!("disk_time_{num}"), [left, self.ci_top + LABEL_H() + rp(3.0), right, time_label_y - rp(2.0)]).help(mui(34653)));
                 self.ax_row(gfx, ci, (rate_label, "RateLabelDiskTime"), (mui(34478), "diskMinLabel"), left, right, time_label_y);
                 // The chart is created when the view is first shown and rendered at once.
                 if !self.disk_scales.contains_key(&num) {
@@ -2172,8 +2372,8 @@ impl PerfPage {
                     self.disk_scales.insert(num, sc);
                 }
                 let sc = scale::DISK_RATE[self.disk_scales[&num].current.unwrap_or(0)];
-                texts.push(Text::new(mui(34460), 11.0, left, rate_title_y, right, secondary));
-                texts.push(Text::right(mui(sc.label), 11.0, left, rate_title_y, right, secondary));
+                texts.push(Text::new(mui(34460), fsize(11.0), left, rate_title_y, right, secondary));
+                texts.push(Text::right(mui(sc.label), fsize(11.0), left, rate_title_y, right, secondary));
                 self.ax_row(gfx, ci, (mui(34460), "diskRateTitle"), (mui(sc.label), "disk_rate_unit"), left, right, rate_title_y);
                 self.ax.add(ci, El::new(Ax::Chart, mui(34460), &format!("disk_util_{num}"), [left, rate_top, right, rate_bottom]).help(mui(34652)));
                 self.ax_row(gfx, ci, (rate_label, "RateLabelDiskRate"), (mui(34478), "diskRateMinLabel"), left, right, rate_label_y);
@@ -2191,8 +2391,8 @@ impl PerfPage {
                     max: 100.0,
                     reference: Some((sc.pos, text)),
                 });
-                texts.push(Text::new(rate_label, 11.0, left, rate_label_y, right, secondary));
-                texts.push(Text::right(mui(34478), 11.0, left, rate_label_y, right, secondary));
+                texts.push(Text::new(rate_label, fsize(11.0), left, rate_label_y, right, secondary));
+                texts.push(Text::right(mui(34478), fsize(11.0), left, rate_label_y, right, secondary));
             }
             Kind::Network => {
                 // net_chart: "Throughput" and the scale's label over the chart, the rate label
@@ -2207,16 +2407,16 @@ impl PerfPage {
                     self.net_scales.insert(luid, sc);
                 }
                 let sc = scale::NET_RATE[self.net_scales[&luid].current.unwrap_or(0)];
-                texts.push(Text::new(mui(34560), 11.0, left, self.ci_top, right, secondary));
-                texts.push(Text::right(mui(sc.label), 11.0, left, self.ci_top, right, secondary));
-                let cb = bottom - LABEL_H - 2.0;
+                texts.push(Text::new(mui(34560), fsize(11.0), left, self.ci_top, right, secondary));
+                texts.push(Text::right(mui(sc.label), fsize(11.0), left, self.ci_top, right, secondary));
+                let cb = bottom - LABEL_H() - rp(2.0);
                 let ci = self.ax_ci;
                 let ad = d.snap.network.adapters.get(e.slot);
                 let bluetooth = ad.is_some_and(|a| a.flags & 8 != 0);
                 let index = ad.map_or(e.slot as u32, |a| a.index);
                 self.ax_row(gfx, ci, (mui(34560), "netChartTitle"), (mui(sc.label), "netChartMax"), left, right, self.ci_top);
-                self.ax.add(ci, El::new(Ax::Chart, mui(34560), &format!("net_activity_{index}"), [left, self.ci_top + LABEL_H + 3.0, right, cb]).help(mui(if bluetooth { 34656 } else { 34654 })));
-                self.ax_row(gfx, ci, (rate_label, "RateLabelNet"), (mui(33819), "netChartMin"), left, right, cb + 2.0);
+                self.ax.add(ci, El::new(Ax::Chart, mui(34560), &format!("net_activity_{index}"), [left, self.ci_top + LABEL_H() + rp(3.0), right, cb]).help(mui(if bluetooth { 34656 } else { 34654 })));
+                self.ax_row(gfx, ci, (rate_label, "RateLabelNet"), (mui(33819), "netChartMin"), left, right, cb + rp(2.0));
                 let f = sc.factor();
                 let nh = h.net.iter().find(|x| x.luid == luid);
                 let recv = nh.map(|x| x.recv.points()).unwrap_or([0.0; POINTS]).map(|v| v * f);
@@ -2224,7 +2424,7 @@ impl PerfPage {
                 let text = if sc.reference != 0 { mui(sc.reference).to_string() } else { String::new() };
                 jobs.push(ChartJob {
                     key: format!("net{luid}"),
-                    r: rect(left, self.ci_top + LABEL_H + 3.0, right, cb),
+                    r: rect(left, self.ci_top + LABEL_H() + rp(3.0), right, cb),
                     kind: Kind::Network,
                     sidebar: false,
                     data: recv,
@@ -2232,8 +2432,8 @@ impl PerfPage {
                     max: 100.0,
                     reference: Some((sc.pos, text)),
                 });
-                texts.push(Text::new(rate_label, 11.0, left, cb + 2.0, right, secondary));
-                texts.push(Text::right(mui(33819), 11.0, left, cb + 2.0, right, secondary));
+                texts.push(Text::new(rate_label, fsize(11.0), left, cb + rp(2.0), right, secondary));
+                texts.push(Text::right(mui(33819), fsize(11.0), left, cb + rp(2.0), right, secondary));
             }
             Kind::Gpu => {
                 self.layout_gpu(gfx, e, d, left - 2.0, right, bottom, pal, secondary, texts, jobs, fills, images);
@@ -2255,25 +2455,26 @@ impl PerfPage {
         // charts from 4 px in to 2 px from the right, the cap right-aligned in the title row.
         let hw = HwStrings::of(a.hw_type);
         let mem: Vec<(u32, u64, &Series, &str)> = [(hw.dedicated, a.dedicated_cap(), &h.dedicated, "ded"), (hw.shared, a.shared_system, &h.shared, "shr")].into_iter().filter(|m| m.1 > 0).collect();
-        let mem_h = if mem.is_empty() { 0.0 } else { 7.0 + 83.0 * mem.len() as f32 + 4.0 * (mem.len() - 1) as f32 };
-        let grid_top = self.ci_top + 2.0;
+        let mem_row = LABEL_H() + rp(3.0) + rp(67.0);
+        let mem_h = if mem.is_empty() { 0.0 } else { rp(5.0) + rp(2.0) + mem_row * mem.len() as f32 + rp(4.0) * (mem.len() - 1) as f32 };
+        let grid_top = self.ci_top + rp(2.0);
         let grid_bottom = bottom - mem_h;
-        let mut y = grid_bottom + 5.0;
+        let mut y = grid_bottom + rp(5.0);
         let ids = format!("{}_{}_{}", a.phys, a.luid >> 32, a.luid & 0xffff_ffff);
         // The engine grid's pane (`gpu_chart_m_...`): from 2 px in to chartInfo's right edge, 2
         // px over the memory block (measured); its elements are added after the memory charts'
         // in the tree order below.
-        let pane = self.ax.add(self.ax_ci, El::new(Ax::Pane, mui(if self.gpu_single_view { 41027 } else { 41028 }), &format!("gpu_chart_{}_{ids}", if self.gpu_single_view { "s" } else { "m" }), [l + 2.0, self.ci_top, r, grid_bottom - 2.0]));
+        let pane = self.ax.add(self.ax_ci, El::new(Ax::Pane, mui(if self.gpu_single_view { 41027 } else { 41028 }), &format!("gpu_chart_{}_{ids}", if self.gpu_single_view { "s" } else { "m" }), [l + rp(2.0), self.ci_top, r, grid_bottom - rp(2.0)]));
         let mut mem_els = Vec::new();
         for (title, cap, series, tag) in mem {
-            texts.push(Text::new(mui(title), 11.0, l + 4.0, y, r - 2.0, secondary));
-            texts.push(Text::right(&gpu_size_text(&self.nf, cap), 11.0, l + 4.0, y, r - 2.0, secondary));
-            jobs.push(ChartJob { key: format!("gpu{tag}{key}"), r: rect(l + 4.0, y + LABEL_H + 3.0, r - 2.0, y + LABEL_H + 3.0 + 67.0), kind: Kind::Gpu, sidebar: false, data: series.points(), second: None, max: 100.0, reference: None });
+            texts.push(Text::new(mui(title), fsize(11.0), l + rp(4.0), y, r - rp(2.0), secondary));
+            texts.push(Text::right(&gpu_size_text(&self.nf, cap), fsize(11.0), l + rp(4.0), y, r - rp(2.0), secondary));
+            jobs.push(ChartJob { key: format!("gpu{tag}{key}"), r: rect(l + rp(4.0), y + LABEL_H() + rp(3.0), r - rp(2.0), y + mem_row), kind: Kind::Gpu, sidebar: false, data: series.points(), second: None, max: 100.0, reference: None });
             // The elements keep the UIFILE's names ("Dedicated GPU memory usage") and take the
             // hardware type's label as description.
             let (name, aid) = if tag == "ded" { (41012, "gpuMemUsageTitle") } else { (41013, "gpuMemUsageShared") };
             mem_els.push((mui(name), aid, mui(title), gpu_size_text(&self.nf, cap), format!("{tag}_mem_{ids}"), y));
-            y += LABEL_H + 3.0 + 67.0 + 4.0;
+            y += mem_row + rp(4.0);
         }
         // Engine charts: the grid from 2 px in to chartInfo's right edge, cells split evenly,
         // each with 2 px padding; in a cell the selector row (17 px) and the chart 5 px under it,
@@ -2289,7 +2490,7 @@ impl PerfPage {
             let ids = self.gpu_engines.entry(key).or_insert_with(|| a.engines.iter().take(rows * cols).map(|x| x.id).collect());
             (rows, cols, (0..rows * cols).map(|k| ids.get(k).copied()).collect())
         };
-        let (gx, gw, gh) = (l + 2.0, r - (l + 2.0), grid_bottom - grid_top);
+        let (gx, gw, gh) = (l + rp(2.0), r - (l + rp(2.0)), grid_bottom - grid_top);
         let scale = self.surface.scale.max(1.0);
         let expander = self.expander(gfx, pal, scale);
         let engine_ids = ids;
@@ -2305,26 +2506,29 @@ impl PerfPage {
             let Some(eng) = a.engines.iter().find(|x| x.id == id) else { continue };
             let (row, col) = (k / cols, k % cols);
             let (x0, x1, y0, y1, gap) = if self.gpu_single_view {
-                (l + 2.0, r, self.ci_top, grid_bottom, 4.0)
+                (l + rp(2.0), r, self.ci_top, grid_bottom, rp(4.0))
             } else {
-                let x0 = gx + (col as f32 * gw / cols as f32).floor() + 2.0;
-                let x1 = gx + ((col + 1) as f32 * gw / cols as f32).floor() - 2.0;
-                (x0, x1, grid_top + (row as f32 * gh / rows as f32).floor(), grid_top + ((row + 1) as f32 * gh / rows as f32).floor(), 6.0)
+                let x0 = gx + floor_px(col as f32 * gw / cols as f32) + rp(2.0);
+                let x1 = gx + floor_px((col + 1) as f32 * gw / cols as f32) - rp(2.0);
+                (x0, x1, grid_top + floor_px(row as f32 * gh / rows as f32), grid_top + floor_px((row + 1) as f32 * gh / rows as f32), rp(6.0))
             };
             let j = self.gpu_selectors.len();
-            let fb = if focused_sel == Some(j) { 1.0 } else { 0.0 };
+            let fb = if focused_sel == Some(j) { px1() } else { 0.0 };
             // Selector: the expander (13 px, the header sort arrow centred in it), the engine
             // name, and the engine's utilization right-aligned.
-            let ex = if fb > 0.0 { self.expander_on(gfx, pal, scale, selector_colors(pal).1) } else { expander.clone() };
+            let ex = if fb > 0.0 { self.expander_on(gfx, pal, scale, selector_colors(pal, self.hc_list).1) } else { expander.clone() };
             if let Some((b, w, hh)) = ex {
                 images.push((rect(x0 + fb, y0 + fb, x0 + fb + w, y0 + fb + hh), b));
             }
             // engineTitle: 10 pt; the rate 11 px, 1 px lower (measured).
-            let tx = x0 + 13.0 + 2.0;
-            texts.push(Text::new(&eng.name, 13.0, tx + fb, y0 + fb, x1, secondary));
-            let tw = self.measure(gfx, &eng.name, 13.0);
-            // The selector element: the expander, 2 px, the name, 2 px (measured with GDI).
-            let sel_r = rect(x0, y0, tx + tw.ceil() + 2.0 + 2.0 * fb, y0 + 17.0 + 2.0 * fb);
+            // The expander element: 13 px, 19 at 150 % (measured; the theme part's size, not an
+            // rp length).
+            let tx = x0 + floor_px(13.0) + rp(2.0);
+            texts.push(Text::new(&eng.name, pt_size(10.0), tx + fb, y0 + fb, x1, secondary));
+            let tw = self.measure(gfx, &eng.name, pt_size(10.0));
+            // The selector element: the expander, 2 px, the name, 2 px (measured with GDI); as
+            // tall as the name's 10 pt line (17 px at 100 %).
+            let sel_r = rect(x0, y0, tx + ceil_px(tw) + rp(2.0) + 2.0 * fb, y0 + pt_lh(10.0) + 2.0 * fb);
             if fb > 0.0 {
                 // SetBorderUponNavigatingIntoElement over the button's keyfocused look.
                 let mut over = std::mem::take(&mut self.over_fills);
@@ -2333,12 +2537,12 @@ impl PerfPage {
             }
             self.gpu_selectors.push((sel_r, key, (!self.gpu_single_view).then_some(k)));
             let rate = format!("{:.0}%", eng.utilization);
-            texts.push(Text::right(&rate, 11.0, x0, y0 + 2.0 + fb, x1, secondary));
+            texts.push(Text::right(&rate, fsize(11.0), x0, y0 + rp(2.0) + fb, x1, secondary));
             let data = h.engine(id).map(Series::points).unwrap_or([0.0; POINTS]);
-            let cr = rect(x0 + 2.0, y0 + 22.0 + 2.0 * fb, x1 - 2.0, y1 - gap);
+            let cr = rect(x0 + rp(2.0), y0 + pt_lh(10.0) + rp(5.0) + 2.0 * fb, x1 - rp(2.0), y1 - gap);
             jobs.push(ChartJob { key: format!("gpue{key}_{k}_{}", self.gpu_single_view as u8), r: cr, kind: Kind::Gpu, sidebar: false, data, second: None, max: 100.0, reference: None });
             if self.ax.on {
-                let rw = self.measure(gfx, &rate, 11.0).ceil();
+                let rw = ceil_px(self.measure(gfx, &rate, fsize(11.0)));
                 self.ax.add(pane, El::new(Ax::Button, &eng.name, &format!("sel_eng_{ids}_{id}"), [sel_r.left, sel_r.top, sel_r.right, sel_r.bottom]));
                 self.ax.add(pane, El::new(Ax::Text, &rate, "engineUtilizationRate", [x1 - rw, y0, x1, sel_r.bottom]));
                 self.ax.add(pane, El::new(Ax::Chart, "", &format!("{}_eng_{ids}_{id}", if self.gpu_single_view { "sin" } else { "mul" }), [cr.left, cr.top, cr.right, cr.bottom]));
@@ -2347,10 +2551,10 @@ impl PerfPage {
         let ci = self.ax_ci;
         let on = self.ax.on;
         for (name, aid, help, cap, chart, y) in mem_els.into_iter().filter(|_| on) {
-            let cw = self.measure(gfx, &cap, 11.0).ceil();
-            self.ax.add(ci, El::new(Ax::Text, name, aid, [l + 4.0, y, r - 2.0 - cw, y + LABEL_H]).help(help));
-            self.ax.add(ci, El::new(Ax::Text, &cap, "gpuMemoryMax", [r - 2.0 - cw, y, r - 2.0, y + LABEL_H]));
-            self.ax.add(ci, El::new(Ax::Chart, name, &chart, [l + 4.0, y + LABEL_H + 3.0, r - 2.0, y + LABEL_H + 3.0 + 67.0]).help(help));
+            let cw = ceil_px(self.measure(gfx, &cap, fsize(11.0)));
+            self.ax.add(ci, El::new(Ax::Text, name, aid, [l + rp(4.0), y, r - rp(2.0) - cw, y + LABEL_H()]).help(help));
+            self.ax.add(ci, El::new(Ax::Text, &cap, "gpuMemoryMax", [r - rp(2.0) - cw, y, r - rp(2.0), y + LABEL_H()]));
+            self.ax.add(ci, El::new(Ax::Chart, name, &chart, [l + rp(4.0), y + LABEL_H() + rp(3.0), r - rp(2.0), y + LABEL_H() + rp(3.0) + rp(67.0)]).help(help));
         }
     }
 
@@ -2371,7 +2575,7 @@ impl PerfPage {
         let dpi = (96.0 * scale).round() as u32;
         // The grid ends 2 px above chartInfo's bottom (measured: its border at 846 where the
         // overall chart's frame ends at 833 with its 15 px label row under it).
-        let top = self.ci_top + LABEL_H + 3.0;
+        let top = self.ci_top + LABEL_H() + rp(3.0);
         let (w, h) = (right - left, bottom - 2.0 - top);
         let block_w = heat_block_width(dpi, self.kernel_times) as f32 / scale;
         let (_, _, cells) = heat_cells(list.len(), w, h, block_w);
@@ -2390,25 +2594,37 @@ impl PerfPage {
         };
         // Unlike the other chart titles, this one is in the text colour (measured: #FFFFFF in
         // dark, #000000 in light).
-        texts.push(Text::new(mui(34278), 11.0, left, self.ci_top, right, text_color));
+        texts.push(Text::new(mui(34278), fsize(11.0), left, self.ci_top, right, text_color));
         let host = self.ax.add(self.ax_ci, El::new(Ax::Pane, "", "heatMapCpuHost", [left, self.ci_top, right, bottom]));
-        self.ax.add(host, El::new(Ax::Text, mui(34278), "heatMapTitle", [left, self.ci_top, right, self.ci_top + LABEL_H]));
-        fills.push((rect(left, top, right, top + h), Rgba::hex(0x117DBB)));
+        self.ax.add(host, El::new(Ax::Text, mui(34278), "heatMapTitle", [left, self.ci_top, right, self.ci_top + LABEL_H()]));
+        // cpuHeatGrid's border and the blocks' separators: TASKMANAGER parts 38, 39 and 40
+        // (fill colours); in high contrast also the blocks' backgrounds (parts 26-31) and parked
+        // borders (32-37) with their alpha levels (`RefreshColors`).
+        let hc = (pal.mode == Mode::HighContrast).then(hc_heat_colors);
+        let (outline, sep_r, sep_b) = match &hc {
+            Some(c) => (c.frame[0], c.frame[1], c.frame[2]),
+            None => (Rgba::hex(0x117DBB), Rgba::hex(0xDFE7EB), Rgba::hex(0xBFCFDF)),
+        };
+        fills.push((rect(left, top, right, top + h), outline));
         fills.push((rect(left + 1.0, top + 1.0, right - 1.0, top + h - 1.0), pal.background));
         let nodes = d.snap.cpu.per_node.len();
         let (il, it) = (left + 1.0, top + 1.0);
         for (k, (item, c)) in list.iter().zip(&cells).enumerate() {
             let (x0, y0, x1, y1) = (il + c[0], it + c[1], il + c[2], it + c[3]);
-            fills.push((rect(x1 - 1.0, y0, x1, y1), Rgba::hex(0xDFE7EB)));
-            fills.push((rect(x0, y1 - 1.0, x1, y1), Rgba::hex(0xBFCFDF)));
+            fills.push((rect(x1 - 1.0, y0, x1, y1), sep_r));
+            fills.push((rect(x0, y1 - 1.0, x1, y1), sep_b));
             let busy = heat_percent(item.1);
             let level = heat_block_level(busy);
             let parked = self.parked_prev.get(k).copied().unwrap_or(false);
-            let border = if parked { crate::theme::palette5(pal.mode) } else { colors[level].with_alpha(1.0) };
+            let (back, parked_border) = match &hc {
+                Some(c) => (c.back[level], c.border[level]),
+                None => (colors[level], crate::theme::palette5(pal.mode)),
+            };
+            let border = if parked { parked_border.with_alpha(1.0) } else { back.with_alpha(1.0) };
             fills.push((rect(x0, y0, x1 - 1.0, y1 - 1.0), border));
             // DirectUI blends the colour over the page with 8-bit rounding (level 1 over
             // #191919 is #1E1F22; Direct2D's blend gives #1E1F23).
-            fills.push((rect(x0 + 1.0, y0 + 1.0, x1 - 2.0, y1 - 2.0), crate::theme::blend_over(pal.background, colors[level])));
+            fills.push((rect(x0 + 1.0, y0 + 1.0, x1 - 2.0, y1 - 2.0), crate::theme::blend_over(pal.background, back)));
             let value = if self.kernel_times {
                 fmt(mui(34291), &[&busy.to_string(), "%", &heat_percent(item.2).to_string(), "%"])
             } else {
@@ -2418,7 +2634,7 @@ impl PerfPage {
             // ink 80 px under a 168 px row's top, 38 under an 84 px one's); right-aligned 5 px
             // inside the border (the ink ends 9 px before the next cell).
             let ty = y0 + 1.0 + ((y1 - y0 - 1.0 - 15.0) / 2.0).floor();
-            texts.push(Text::right(&value, 11.0, x0 + 6.0, ty, x1 - 8.0, text_color));
+            texts.push(Text::right(&value, fsize(11.0), x0 + 6.0, ty, x1 - 8.0, text_color));
             self.tips.push((rect(x0, y0, x1 - 1.0, y1 - 1.0), format!("heat{k}"), cpu_tip(item, nodes, false)));
         }
     }
@@ -2429,12 +2645,13 @@ impl PerfPage {
     fn min_chart_height(&self, e: &Entry, d: &UiData) -> f32 {
         let Some(a) = d.snap.gpu.adapters.get(e.slot).filter(|_| e.kind == Kind::Gpu) else { return 0.0 };
         let mem = (a.dedicated_cap() > 0) as usize + (a.shared_system > 0) as usize;
-        let mem_h = if mem == 0 { 0.0 } else { 7.0 + 83.0 * mem as f32 + 4.0 * (mem - 1) as f32 };
+        let mem_row = LABEL_H() + rp(3.0) + rp(67.0);
+        let mem_h = if mem == 0 { 0.0 } else { rp(5.0) + rp(2.0) + mem_row * mem as f32 + rp(4.0) * (mem - 1) as f32 };
         if self.gpu_single_view {
-            17.0 + 5.0 + 76.0 + 4.0 + mem_h
+            pt_lh(10.0) + rp(5.0) + rp(76.0) + rp(4.0) + mem_h
         } else {
             let rows = if a.engines.len() < 4 { 1.0 } else { 2.0 };
-            2.0 + rows * (17.0 + 5.0 + 76.0 + 6.0) + mem_h
+            rp(2.0) + rows * (pt_lh(10.0) + rp(5.0) + rp(76.0) + rp(6.0)) + mem_h
         }
     }
 
@@ -2448,7 +2665,7 @@ impl PerfPage {
 
     /// The expander drawn over `background` (the keyfocused selector's fill).
     fn expander_on(&mut self, gfx: &Gfx, pal: &Palette, scale: f32, background: Rgba) -> Option<(ID2D1Bitmap1, f32, f32)> {
-        let (w, h) = ((13.0 * scale).round() as i32, (17.0 * scale).round() as i32);
+        let (w, h) = ((13.0 * scale).floor() as i32, (pt_lh(10.0) * scale).round() as i32);
         let bg = background.d2d();
         let key = (pal.mode as u8, scale.to_bits(), bg.r.to_bits() ^ bg.g.to_bits().rotate_left(8) ^ bg.b.to_bits().rotate_left(16));
         if !self.expanders.contains_key(&key) {
@@ -2655,9 +2872,9 @@ impl PerfPage {
         if !self.ax.on {
             return;
         }
-        let w = self.measure(gfx, label.0, 11.0).ceil();
-        self.ax.add(parent, El::new(Ax::Text, title.0, title.1, [l, y, r - w, y + LABEL_H]));
-        self.ax.add(parent, El::new(Ax::Text, label.0, label.1, [r - w, y, r, y + LABEL_H]));
+        let w = self.measure(gfx, label.0, fsize(11.0)).ceil();
+        self.ax.add(parent, El::new(Ax::Text, title.0, title.1, [l, y, r - w, y + LABEL_H()]));
+        self.ax.add(parent, El::new(Ax::Text, label.0, label.1, [r - w, y, r, y + LABEL_H()]));
     }
 
     /// The automation ids of a sidebar entry's elements, as `AddSidebarEntry` names them: the
@@ -2736,17 +2953,19 @@ impl PerfPage {
     /// the 1 px focus border around both. The frames are drawn over the expander's bitmap
     /// (`over`, drawn after the images).
     fn selector_focus_look(&self, pal: &Palette, r: D2D_RECT_F, fills: &mut Vec<(D2D_RECT_F, Rgba)>, over: &mut Vec<(D2D_RECT_F, Rgba)>) {
-        let (accent, _, fill_t) = selector_colors(pal);
-        let i = rect(r.left + 1.0, r.top + 1.0, r.right - 1.0, r.bottom - 1.0);
-        fills.push((rect(i.left + 13.0, i.top + 1.0, i.right - 1.0, i.bottom - 1.0), fill_t));
+        let (accent, _, fill_t) = selector_colors(pal, self.hc_list);
+        let q = px1();
+        let i = rect(r.left + q, r.top + q, r.right - q, r.bottom - q);
+        let ex = floor_px(13.0);
+        fills.push((rect(i.left + ex, i.top + q, i.right - q, i.bottom - q), fill_t));
         let outline = |o: &mut Vec<(D2D_RECT_F, Rgba)>, b: D2D_RECT_F, c: Rgba| {
-            for l in [rect(b.left, b.top, b.right, b.top + 1.0), rect(b.left, b.bottom - 1.0, b.right, b.bottom), rect(b.left, b.top, b.left + 1.0, b.bottom), rect(b.right - 1.0, b.top, b.right, b.bottom)] {
+            for l in [rect(b.left, b.top, b.right, b.top + q), rect(b.left, b.bottom - q, b.right, b.bottom), rect(b.left, b.top, b.left + q, b.bottom), rect(b.right - q, b.top, b.right, b.bottom)] {
                 o.push((l, c));
             }
         };
         outline(over, r, pal.focus);
         outline(over, i, accent);
-        over.push((rect(i.left + 12.0, i.top, i.left + 13.0, i.bottom), accent));
+        over.push((rect(i.left + ex - q, i.top, i.left + ex, i.bottom), accent));
     }
 
     /// Publishes the frame's elements to UI Automation and moves its focus.
@@ -2764,8 +2983,9 @@ impl PerfPage {
             }
         }
         let screen = (pt.x as f32 + origin.0 * s, pt.y as f32 + origin.1 * s);
-        // The chart windows sit in the DirectUIHWND, which starts 1 px right of the page host.
-        let off = ((origin.0 + 1.0) * s).round() - (origin.0 * s).round();
+        // The chart windows sit in the DirectUIHWND, which starts SB_X right of the page host
+        // (1 px at 100 %, 0 at 150 %).
+        let off = (SB_X() * s).round();
         let visible = self.visible;
         let Some(acc) = self.access.as_mut() else { return };
         acc.publish(els.els, screen, (off as i32, 0), s, visible);
@@ -2809,7 +3029,7 @@ impl PerfPage {
         self.kfocus = match entry {
             Some(i) => self.entries.get(i).map(|e| KFocus::Entry(e.kind, e.key)),
             // Elsewhere in the sidebar: `SetSelectionOnSidebar`, the selected entry.
-            None if self.snap == Some(Snap::Sidebar) || (self.snap.is_none() && x < TB_X) => self.entries.get(self.selected).map(|e| KFocus::Entry(e.kind, e.key)),
+            None if self.snap == Some(Snap::Sidebar) || (self.snap.is_none() && x < TB_X()) => self.entries.get(self.selected).map(|e| KFocus::Entry(e.kind, e.key)),
             None => Some(KFocus::Chart),
         };
         self.kborder = false;
@@ -2882,9 +3102,15 @@ impl PerfPage {
 }
 
 /// The keyfocused selector's colours: accent frame, expander fill, name fill (measured in dark
-/// and light mode; high contrast not compared).
-fn selector_colors(pal: &Palette) -> (Rgba, Rgba, Rgba) {
+/// and light mode; in high contrast the ListView hover state's frame and fill, observed: white
+/// frames around #202020 in High Contrast Black).
+fn selector_colors(pal: &Palette, hc: Option<[(Rgba, Rgba); 2]>) -> (Rgba, Rgba, Rgba) {
     match pal.mode {
+        Mode::HighContrast => {
+            let (frame, fill) = hc.unwrap_or_else(hc_list_colors)[0];
+            let fill = if fill.3 == 0.0 { pal.background } else { fill };
+            (frame, fill, fill)
+        }
         Mode::Dark => (Rgba::hex(0x0078D4), Rgba::hex(0x1D3746), Rgba::hex(0x1B2931)),
         _ => (Rgba::hex(0x0078D4), Rgba::hex(0xCEE8F7), Rgba::hex(0xE5F3FB)),
     }
@@ -3142,7 +3368,7 @@ fn heat_cells(n: usize, w: f32, h: f32, block_w: f32) -> (usize, usize, Vec<[f32
     let cols = ((w / block_w).floor() as usize).max(1);
     let rows = n.div_ceil(cols).max(1);
     let (iw, ih) = (w - 2.0, h - 2.0);
-    let edge = |i: usize, size: f32, count: usize| (i as f32 * size / count as f32).floor();
+    let edge = |i: usize, size: f32, count: usize| floor_px(i as f32 * size / count as f32);
     let cells = (0..n)
         .map(|k| {
             let (r, c) = (k / cols, k % cols);
@@ -3155,21 +3381,63 @@ fn heat_cells(n: usize, w: f32, h: f32, block_w: f32) -> (usize, usize, Vec<[f32
 /// Sidebar entry height: 5 px padding, the chart, 5 px, and 10 px (60 or 66 px).
 /// A sidebar entry's height: the button's padding around the chart (40 or 46 px), or with the
 /// graphs hidden around the text (a 21 px title and 15 px lines; measured 51 and 66 px).
+/// A sidebar entry: as tall as its text (5 rp padding, the name's and the lines' font lines,
+/// 10 rp padding) or, with its chart, at least the chart's 5 + 5 + 40 + 10 rp (60 px at 100 %,
+/// 91 at 150 %; three text lines give 66 and 105).
 fn entry_h(e: &Entry, dot: bool) -> f32 {
+    let text = rp(5.0) + lh(16.0) + lh(12.0) * e.lines.len() as f32 + rp(10.0);
     if dot {
-        5.0 + 21.0 + 15.0 * e.lines.len() as f32 + 10.0
+        text
     } else {
-        5.0 + chart_h(e) + 5.0 + 10.0
+        text.max(rp(5.0) + rp(5.0) + rp(40.0) + rp(10.0))
     }
 }
 
+/// The chart fills the entry inside its padding (40 or 46 px tall at 100 %).
 fn chart_h(e: &Entry) -> f32 {
-    // Two text lines: 40 px; three: 46 (the text block, 5 px lower than the chart's top).
-    if e.lines.len() >= 2 {
-        46.0
-    } else {
-        40.0
+    entry_h(e, false) - rp(5.0) - rp(5.0) - rp(10.0)
+}
+
+/// One device pixel in DIPs (the focus border and its offsets are 1 px at every scale,
+/// measured at 150 %).
+fn px1() -> f32 {
+    1.0 / dui_scale()
+}
+
+/// The GDI width of `s` in Segoe UI at `px` device pixels (a memory DC and the fonts kept per
+/// size on the UI thread).
+fn gdi_text_width(s: &str, px: i32) -> i32 {
+    use windows::Win32::Graphics::Gdi::*;
+    thread_local! {
+        static GDI: std::cell::RefCell<(HDC, HashMap<i32, HFONT>)> = std::cell::RefCell::new((unsafe { CreateCompatibleDC(None) }, HashMap::new()));
     }
+    GDI.with(|g| {
+        let mut g = g.borrow_mut();
+        let dc = g.0;
+        let f = *g.1.entry(px).or_insert_with(|| unsafe { CreateFontW(-px, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, w!("Segoe UI")) });
+        let mut b = Vec::new();
+        utf16(s, &mut b);
+        let mut sz = windows::Win32::Foundation::SIZE::default();
+        unsafe {
+            let old = SelectObject(dc, f.into());
+            let _ = GetTextExtentPoint32W(dc, &b, &mut sz);
+            SelectObject(dc, old);
+        }
+        sz.cx
+    })
+}
+
+/// A length rounded down to whole device pixels (DirectUI's layouts divide in pixels).
+fn floor_px(v: f32) -> f32 {
+    let s = dui_scale();
+    (v * s + 0.01).floor() / s
+}
+
+/// A width rounded up to whole device pixels (`measure` gives whole pixels in DIPs, which
+/// `ceil` would round to whole DIPs at 150 %).
+fn ceil_px(v: f32) -> f32 {
+    let s = dui_scale();
+    (v * s - 0.01).ceil() / s
 }
 
 struct Text {
@@ -3231,6 +3499,82 @@ pub(crate) fn theme_chart_colors(chart_type: usize, sidebar: bool, mode: Mode) -
     }
 }
 
+/// The heat map's high-contrast colours (`CpuHeatMap::RefreshColors` without the rejuvenated
+/// colours: TASKMANAGER parts 26-31 and 32-37 with their alpha levels; the UIFILE's
+/// cpuHeatGrid, cpuBlockStyleR and cpuBlockStyleB fill colours, parts 38, 39 and 40).
+struct HcHeat {
+    back: [Rgba; 6],
+    border: [Rgba; 6],
+    frame: [Rgba; 3],
+}
+
+fn hc_heat_colors() -> HcHeat {
+    unsafe {
+        let theme = OpenThemeData(None, w!("TASKMANAGER"));
+        let color = |p: i32| Rgba::from_colorref(GetThemeColor(theme, p, 0, THEME_PROPERTY_SYMBOL_ID(3802)).map(|c| c.0).unwrap_or(0));
+        let alpha = |p: i32| GetThemeInt(theme, p, 0, THEME_PROPERTY_SYMBOL_ID(2402)).unwrap_or(0).clamp(0, 255) as f32 / 255.0;
+        let c = HcHeat {
+            back: std::array::from_fn(|i| color(26 + i as i32).with_alpha(alpha(26 + i as i32))),
+            border: std::array::from_fn(|i| color(32 + i as i32).with_alpha(alpha(32 + i as i32))),
+            frame: [color(38), color(39), color(40)],
+        };
+        if !theme.is_invalid() {
+            let _ = CloseThemeData(theme);
+        }
+        c
+    }
+}
+
+/// High contrast: the sidebar entries' backgrounds, Explorer::ListView part 1 states 2 (hover)
+/// and 3 (selected), as (frame, fill): each state drawn into a small DIB over a marker colour and
+/// read back (a fill left at the marker is transparent).
+fn hc_list_colors() -> [(Rgba, Rgba); 2] {
+    use windows::Win32::Graphics::Gdi::*;
+    use windows::Win32::UI::Controls::DrawThemeBackground;
+    const MARK: [u8; 4] = [0x01, 0xFE, 0x02, 0xFF];
+    let mut out = [(Rgba::hex(0xFFFFFF), Rgba::hex(0).with_alpha(0.0)); 2];
+    unsafe {
+        let theme = OpenThemeData(None, w!("Explorer::ListView"));
+        if theme.is_invalid() {
+            return out;
+        }
+        let dc = CreateCompatibleDC(None);
+        let (w, h) = (8i32, 8i32);
+        let bi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() },
+            ..Default::default()
+        };
+        let mut bits = std::ptr::null_mut();
+        if let Ok(dib) = CreateDIBSection(Some(dc), &bi, DIB_RGB_COLORS, &mut bits, None, 0) {
+            let old = SelectObject(dc, dib.into());
+            let px = std::slice::from_raw_parts_mut(bits as *mut u8, (w * h * 4) as usize);
+            let at = |px: &[u8], x: i32, y: i32| {
+                let i = ((y * w + x) * 4) as usize;
+                let p = [px[i], px[i + 1], px[i + 2], px[i + 3]];
+                if p[..3] == MARK[..3] {
+                    Rgba::hex(0).with_alpha(0.0)
+                } else {
+                    Rgba::from_colorref(p[2] as u32 | (p[1] as u32) << 8 | (p[0] as u32) << 16)
+                }
+            };
+            for (k, state) in [2, 3].into_iter().enumerate() {
+                for p in px.chunks_exact_mut(4) {
+                    p.copy_from_slice(&MARK);
+                }
+                let r = windows::Win32::Foundation::RECT { left: 0, top: 0, right: w, bottom: h };
+                let _ = DrawThemeBackground(theme, dc, 1, state, &r, None);
+                let _ = GdiFlush();
+                out[k] = (at(px, 0, h / 2), at(px, w / 2, h / 2));
+            }
+            SelectObject(dc, old);
+            let _ = DeleteObject(dib.into());
+        }
+        let _ = DeleteDC(dc);
+        let _ = CloseThemeData(theme);
+    }
+    out
+}
+
 /// Memory composition colours: TASKMANAGER (DARKMODE::TASKMANAGER in dark mode) parts 20
 /// (background), 21 (In use), 22 (Modified) and 23 (outline and separators), with their
 /// alpha levels.
@@ -3239,10 +3583,13 @@ fn memory_bar_colors(mode: Mode) -> [Rgba; 4] {
         let theme = OpenThemeData(None, if mode == Mode::Dark { w!("DARKMODE::TASKMANAGER") } else { w!("TASKMANAGER") });
         let get = |p: i32, dflt: u32| {
             let c = GetThemeColor(theme, p, 0, THEME_PROPERTY_SYMBOL_ID(3802)).map(|c| c.0).unwrap_or(dflt);
-            let a = if mode == Mode::HighContrast { 255 } else { GetThemeInt(theme, p, 0, THEME_PROPERTY_SYMBOL_ID(2402)).unwrap_or(255).clamp(0, 255) };
+            // `GetThemeAlphaValue`: 0 in high contrast, so the fills vanish there (observed);
+            // DirectUI draws the border colour opaque.
+            let a = if mode == Mode::HighContrast { 0 } else { GetThemeInt(theme, p, 0, THEME_PROPERTY_SYMBOL_ID(2402)).unwrap_or(255).clamp(0, 255) };
             Rgba::from_colorref(c).with_alpha(a as f32 / 255.0)
         };
-        let r = [get(20, 0xFFFFFF), get(21, 0xFF9A4C), get(22, 0xFF9A4C), get(23, 0xDE5B09)];
+        let mut r = [get(20, 0xFFFFFF), get(21, 0xFF9A4C), get(22, 0xFF9A4C), get(23, 0xDE5B09)];
+        r[3] = r[3].with_alpha(1.0);
         if !theme.is_invalid() {
             let _ = CloseThemeData(theme);
         }
@@ -3367,7 +3714,10 @@ fn dot_id(kind: Kind, inactive: bool, mode: Mode) -> u32 {
     let table: [u32; 6] = match mode {
         Mode::Dark => [31229, 31230, 31231, 31232, 31233, 31234],
         Mode::Light => [31235, 31236, 31237, 31238, 31239, 31240],
-        Mode::HighContrast => [31213, 31214, 31215, 31216, 31217, 31221],
+        // In high contrast every entry shows `DotIconStyle`'s own content, the dark mode's
+        // disconnected dot (observed: a white ring at alpha 63 on every entry; the classes'
+        // 31213-31217 and 31221 never show).
+        Mode::HighContrast => [31234; 6],
     };
     table[k]
 }

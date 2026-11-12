@@ -46,10 +46,12 @@
        border; the divider is a Rectangle in each page. shell.rs keeps the gap brush's colour in
        step with the theme and the window's activation. -->
   <SolidColorBrush x:Key="PageCommandBarGapBrush" Color="#FF202020" />
+  <!-- 51 and 1 at 100 %; at 150 % the original's frame is 76 px with a 1 px gap row (the
+       DirectUI page at 156 px), which 50.9 and 0.667 give after layout rounding. -->
   <Style x:Key="PageCommandBarFrameStyle" TargetType="Grid">
-    <Setter Property="Height" Value="51" />
+    <Setter Property="Height" Value="50.9" />
     <Setter Property="BorderBrush" Value="{StaticResource PageCommandBarGapBrush}" />
-    <Setter Property="BorderThickness" Value="0,0,0,1" />
+    <Setter Property="BorderThickness" Value="0,0,0,0.667" />
     <Setter Property="Background" Value="Transparent" />
   </Style>
 
