@@ -73,6 +73,9 @@ pub struct Collector {
     procs: HashMap<(u32, i64), ProcState>,
     // DataLayer timing
     prev_start: i64,
+    /// The previous refresh's `ActiveProcessesCpuUtilization` (the clone's header total), which
+    /// `WdcCpuMonitor::Query` reads as this refresh's CPU utilization.
+    prev_cpu_total: f64,
     // WdcProcessMonitor timing
     prev_t0: i64,
     prev_tsc0: u64,
@@ -234,6 +237,7 @@ impl Collector {
             pcw,
             procs: HashMap::with_capacity(512),
             prev_start: 0,
+            prev_cpu_total: 0.0,
             prev_t0: 0,
             prev_tsc0: 0,
             pid1_prev_cycle: 0,
@@ -619,6 +623,7 @@ impl Collector {
         if let Some(p) = &self.pcw {
             let v = cpu::cpu_monitor_values(p);
             sys_cpu.utilization = v.utilization;
+            sys_cpu.pcw_busy = v.utilization;
             sys_cpu.kernel = v.kernel;
             sys_cpu.speed_ghz = v.speed_ghz;
             sys_cpu.per_cpu = v.per_cpu;
@@ -635,6 +640,16 @@ impl Collector {
 
         let total_clone: f64 = out.iter().filter(|p| p.pid != 0 && p.pid != PID_TRANSIENT).map(|p| p.cpu).sum::<f64>()
             + if self.features.new_cpu_path.enabled { transient.unwrap_or(0.0) } else { 0.0 };
+        // WdcCpuMonitor::Query with 59416109 off: the CPU history slot (the chart, the Utilization
+        // text and the sidebar) takes the DataLayer's ActiveProcessesCpuUtilization, not the PCW
+        // busy % that UpdateQuery_BeforeCpuUtilization computes, and the DataLayer snapshot it
+        // reads is the previous refresh's: under a scripted load the original shows each sample
+        // 1.1 s after its interval ends (`re\scripts\loadtrace.py`, PLAN.md phase 4 item 17).
+        // The clone's total includes System interrupts, as on the Processes header (Known bugs).
+        if !self.features.new_cpu_path.enabled {
+            sys_cpu.utilization = self.prev_cpu_total.min(100.0);
+        }
+        self.prev_cpu_total = total_clone;
         let net_link: u64 = network.adapters.iter().filter(|a| a.connected).map(|a| a.link_speed_bps).sum();
         let totals = Totals {
             cpu: total_clone,

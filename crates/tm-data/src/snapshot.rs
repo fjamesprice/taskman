@@ -105,8 +105,12 @@ pub struct Process {
 #[derive(Clone, Debug, Default, Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct SystemCpu {
-    /// Performance > CPU Utilization (100 - idle %, PCW `_Total`).
+    /// Performance > CPU Utilization, chart and sidebar: with 59416109 off the previous
+    /// refresh's process total (`Totals::cpu`), as `WdcCpuMonitor::Query` reads it from the
+    /// DataLayer; with it on, `pcw_busy`.
     pub utilization: f64,
+    /// 100 - idle % from PCW `_Total` (`UpdateQuery_BeforeCpuUtilization`).
+    pub pcw_busy: f64,
     pub kernel: f64,
     pub speed_ghz: f64,
     pub per_cpu: Vec<(String, f64, f64, bool)>,
