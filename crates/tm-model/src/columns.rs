@@ -291,3 +291,15 @@ pub const DETAILS: [DetailsColumnDef; 56] = [
     DetailsColumnDef { bit: 54, cell: crate::views::DETAILS_COLUMNS[54], header: 48418, lv_cx: 80, width: 60, right: true, data_flags: 0x24080000, tooltip: 48422 },
     DetailsColumnDef { bit: 55, cell: crate::views::DETAILS_COLUMNS[55], header: 48419, lv_cx: 80, width: 80, right: true, data_flags: 0x24080000, tooltip: 48423 },
 ];
+
+/// The Services list (`ListViewColumns_*` entry 5, `WdcDefaultSettings_*` second table): all five
+/// shown by default, sorted by Name ascending. Description's LVCOLUMN width is 0, which the list
+/// widens to fill the rest of the window. Data flags are the cells' (`WdcServiceMonitor::
+/// CreateEntry`): Name and Group are strings without 0x4000, so they sort ignoring case.
+pub const SERVICES: [DetailsColumnDef; 5] = [
+    DetailsColumnDef { bit: 0, cell: "Name", header: 32046, lv_cx: 180, width: 100, right: false, data_flags: 0x10000000, tooltip: 33448 },
+    DetailsColumnDef { bit: 1, cell: "PID", header: 32004, lv_cx: 50, width: 50, right: false, data_flags: 0x40400000, tooltip: 33449 },
+    DetailsColumnDef { bit: 2, cell: "Description", header: 32038, lv_cx: 0, width: 120, right: false, data_flags: 0x10004000, tooltip: 33450 },
+    DetailsColumnDef { bit: 3, cell: "Status", header: 32035, lv_cx: 100, width: 80, right: false, data_flags: 0x22000000, tooltip: 33451 },
+    DetailsColumnDef { bit: 4, cell: "Group", header: 32047, lv_cx: 100, width: 80, right: false, data_flags: 0x10000000, tooltip: 33452 },
+];

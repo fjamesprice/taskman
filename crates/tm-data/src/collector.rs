@@ -618,6 +618,8 @@ impl Collector {
             s.started_since_launch = self.services_started.contains(&s.name);
         }
         phase("services");
+        let all_services = if crate::services::all_wanted() { crate::services::all() } else { Vec::new() };
+        phase("all services");
 
         let mut sys_cpu = SystemCpu::default();
         if let Some(p) = &self.pcw {
@@ -680,6 +682,7 @@ impl Collector {
             gpu,
             windows,
             services,
+            all_services,
             totals,
             collect_cpu_100ns: thread_cpu_100ns() - cpu0,
             collect_wall_us: wall0.elapsed().as_micros() as u64,

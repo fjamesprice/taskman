@@ -513,6 +513,47 @@ pub fn details_rows(snap: &Snapshot, nf: &NumberFormat) -> Vec<Row> {
     rows
 }
 
+/// `WdcServiceStateToRcid`: the Status string id and text of a service state (SERVICE_STOPPED 1
+/// ... SERVICE_PAUSED 7); 0 and "" for anything else.
+pub fn service_state_text(state: u32) -> (u32, &'static str) {
+    match state {
+        1 => (32205, "Stopped"),
+        2 => (32204, "Starting"),
+        3 => (32206, "Stopping"),
+        4 => (32203, "Running"),
+        5 => (32200, "Continuing"),
+        6 => (32202, "Pausing"),
+        7 => (32201, "Paused"),
+        _ => (0, ""),
+    }
+}
+
+/// Whether `GetSelectedServicesState` counts a state as running (Continuing, Running,
+/// Starting); Paused, Pausing, Stopped and Stopping count as stopped.
+pub fn service_running(state: u32) -> bool {
+    matches!(state, 2 | 4 | 5)
+}
+
+/// The Services rows (`WdcServiceMonitor::UpdateService`): Name, PID (empty when 0, the
+/// 0x40400000 format), Description (the display name), Status, Group. Rows keep the service
+/// manager's order; the list sorts them.
+pub fn services_rows(snap: &Snapshot) -> Vec<Row> {
+    snap.all_services
+        .iter()
+        .map(|s| {
+            let mut r = Row { depth: 0, kind: RowKind::Service, pid: (s.pid != 0).then_some(s.pid), ..Default::default() };
+            let c = &mut r.cells;
+            c.insert("Name", Cell::text(s.name.clone()));
+            c.insert("PID", Cell::num(if s.pid == 0 { String::new() } else { s.pid.to_string() }, s.pid as f64));
+            c.insert("Description", Cell::text(s.display_name.clone()));
+            let (id, text) = service_state_text(s.state);
+            c.insert("Status", Cell::num(text.to_string(), id as f64));
+            c.insert("Group", Cell::text(s.group.clone()));
+            r
+        })
+        .collect()
+}
+
 /// Details "Description" (second elevated run): PID 0 "Percentage of time the processor is
 /// idle" (32353); kernel processes "NT Kernel & System"; Edge/WebView2 role names as on the
 /// Processes page (plain inside a package, work-unit style otherwise); otherwise the

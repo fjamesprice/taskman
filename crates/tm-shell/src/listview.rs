@@ -1,5 +1,5 @@
-//! The Details list: a SysListView32, as in the original (`WdcListView`, a DirectUI-hosted
-//! common control; `taskmgr-exe.md` 14). Owner-data (virtual) rows, report view with the
+//! The Details and Services lists: a SysListView32 each, as in the original (`WdcListView`, a
+//! DirectUI-hosted common control; `taskmgr-exe.md` 14 and 16). Owner-data (virtual) rows, report view with the
 //! original's extended styles (header drag-drop, full-row select, label tips, double buffer),
 //! the list themed `DarkMode_Explorer`/`Explorer` and its header `DarkMode_ItemsView`/
 //! `ItemsView`, sort arrows on the header, process icons in an image list.
@@ -22,7 +22,7 @@ use crate::gfx::IconCache;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use tm_model::columns::{DetailsColumnDef, DETAILS};
+use tm_model::columns::{DetailsColumnDef, DETAILS, SERVICES};
 use tm_model::views::Row;
 use tm_settings::TableSetting;
 use tm_xaml::Windows::UI::Xaml::FrameworkElement;
@@ -50,6 +50,37 @@ fn post_tab(from: HWND, header: bool) {
 /// The `TableSetting` layout variant this machine uses (NPU columns present).
 pub const VARIANT: &str = "IsolationWithNpu";
 
+/// Which of the original's two `WdcListView` pages a list is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ListKind {
+    Details,
+    Services,
+}
+
+impl ListKind {
+    pub fn columns(self) -> &'static [DetailsColumnDef] {
+        match self {
+            ListKind::Details => &DETAILS,
+            ListKind::Services => &SERVICES,
+        }
+    }
+
+    /// `TableSetting.Tables[]` index.
+    pub fn table_index(self) -> usize {
+        match self {
+            ListKind::Details => 0,
+            ListKind::Services => 1,
+        }
+    }
+
+    fn default_mask(self) -> u64 {
+        match self {
+            ListKind::Details => tm_model::views::DETAILS_DEFAULT_MASK,
+            ListKind::Services => 0x1F,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum ListEvent {
     Selection,
@@ -71,8 +102,12 @@ struct Shared {
 }
 
 pub struct DetailsList {
+    kind: ListKind,
+    cols: &'static [DetailsColumnDef],
     host: HWND,
     dui: HWND,
+    /// The empty `CtrlNotifySink` beside the list (`perfuia::make_sink`).
+    sink: HWND,
     lv: HWND,
     header: HWND,
     xaml_host: FrameworkElement,
@@ -89,13 +124,22 @@ pub struct DetailsList {
     himl: HIMAGELIST,
     icon_index: HashMap<String, i32>,
     icon_px: u32,
+    /// Services: the list's own font (see `services_font`), deleted with the list.
+    font: HFONT,
     visible: bool,
     pending_select: Option<u32>,
+    /// Services: each row's place in the previous order, by key. The original keeps one linked
+    /// list and sorts it with stable merges, so equal rows never trade places (`taskmgr-exe.md`
+    /// 14, "Sort internals"); new rows join at the end in data order.
+    prev_order: HashMap<String, usize>,
 }
 
 #[derive(Clone, Debug)]
 struct RowRef {
     pid: u32,
+    /// What the selection follows across refreshes: the PID on Details, the service name on
+    /// Services (stopped services share PID 0, shared hosts one PID).
+    key: String,
     path: String,
 }
 
@@ -104,7 +148,8 @@ fn wstr(s: &str) -> Vec<u16> {
 }
 
 impl DetailsList {
-    pub fn new(main: HWND, xaml_host: FrameworkElement, dark: bool, saved: Option<TableSetting>, notify: impl Fn(ListEvent) + 'static) -> windows::core::Result<Self> {
+    pub fn new(kind: ListKind, main: HWND, xaml_host: FrameworkElement, dark: bool, saved: Option<TableSetting>, notify: impl Fn(ListEvent) + 'static) -> windows::core::Result<Self> {
+        let cols = kind.columns();
         unsafe {
             use crate::duihost;
             let hinst = windows::Win32::System::LibraryLoader::GetModuleHandleW(None)?;
@@ -115,14 +160,19 @@ impl DetailsList {
             let _ = SetLayeredWindowAttributes(host, COLORREF(0), 255, LWA_ALPHA);
             duihost::set_acc_name(host, tm_res::mui(32420));
             let dui = duihost::create(duihost::DIRECT_UI_HWND, WINDOW_EX_STYLE(0), WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN, PCWSTR::null(), host, dui_proc)?;
+            let sink = crate::perfuia::make_sink(dui).unwrap_or_default();
             SetWindowLongPtrW(dui, GWLP_USERDATA, Rc::as_ptr(&shared) as isize);
             // observed: style 0x5020004D, i.e. single selection and shared image lists (the
             // clone's list is owner-data on top)
-            let style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE((LVS_REPORT | LVS_OWNERDATA | LVS_SHOWSELALWAYS | LVS_SINGLESEL | LVS_SHAREIMAGELISTS) as u32);
+            // observed: the Services list is 0x50200049, i.e. without LVS_SINGLESEL (several
+            // services can be selected; `GetSelectedServicesState` counts them)
+            let single = if kind == ListKind::Services { 0 } else { LVS_SINGLESEL };
+            let style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE((LVS_REPORT | LVS_OWNERDATA | LVS_SHOWSELALWAYS | single | LVS_SHAREIMAGELISTS) as u32);
             let lv = CreateWindowExW(WINDOW_EX_STYLE(0), w!("SysListView32"), PCWSTR::null(), style, 0, 0, 0, 0, Some(dui), Some(HMENU(1 as _)), Some(hinst.into()), None)?;
-            // UIFILE: list WdcListView, atom(cpuList) resstr(34225): the list's accessible name
-            duihost::set_acc_name(lv, tm_res::mui(34225));
-            crate::uia::details_attach(dui, lv);
+            // UIFILE: list WdcListView, atom(cpuList) resstr(34225) "Process details", atom(svcList)
+            // resstr(33867) "Services": the list's accessible name
+            duihost::set_acc_name(lv, tm_res::mui(if kind == ListKind::Services { 33867 } else { 34225 }));
+            crate::uia::details_attach(dui, lv, kind == ListKind::Services);
             // WdcListView::Setup: LVS_EX_HEADERDRAGDROP | FULLROWSELECT | LABELTIP | DOUBLEBUFFER.
             let ex = (LVS_EX_HEADERDRAGDROP | LVS_EX_FULLROWSELECT | LVS_EX_LABELTIP | LVS_EX_DOUBLEBUFFER) as usize;
             SendMessageW(lv, LVM_SETEXTENDEDLISTVIEWSTYLE, Some(WPARAM(ex)), Some(LPARAM(ex as isize)));
@@ -131,13 +181,20 @@ impl DetailsList {
             let _ = SetWindowSubclass(header, Some(header_proc), 1, Rc::as_ptr(&shared) as usize);
             let _ = SetWindowSubclass(lv, Some(list_proc), 2, 0);
 
-            let mask = saved.as_ref().map(|t| t.selected).unwrap_or(tm_model::views::DETAILS_DEFAULT_MASK) | 1;
-            let shown: Vec<u32> = (0..DETAILS.len() as u32).filter(|b| mask & (1u64 << b) != 0).collect();
-            let widths = saved.as_ref().filter(|t| t.widths.len() == DETAILS.len()).map(|t| t.widths.clone()).unwrap_or_else(|| DETAILS.iter().map(|d| d.lv_cx).collect());
-            let order = saved.as_ref().filter(|t| t.order.len() == DETAILS.len()).map(|t| t.order.clone()).unwrap_or_else(|| (0..DETAILS.len() as u32).collect());
+            let mask = saved.as_ref().map(|t| t.selected).unwrap_or(kind.default_mask()) | 1;
+            let shown: Vec<u32> = (0..cols.len() as u32).filter(|b| mask & (1u64 << b) != 0).collect();
+            // Details keeps a saved layout only when it has one entry per column. The original
+            // writes the Services arrays as long as the Details ones (56 entries, the ones after
+            // the fifth meaningless), so Services takes the first five and keeps the rest.
+            let fits = |v: &Vec<u32>| if kind == ListKind::Services { v.len() >= cols.len() } else { v.len() == cols.len() };
+            let widths = saved.as_ref().filter(|t| fits(&t.widths)).map(|t| t.widths.clone()).unwrap_or_else(|| cols.iter().map(|d| d.lv_cx).collect());
+            let order = saved.as_ref().filter(|t| fits(&t.order)).map(|t| t.order.clone()).unwrap_or_else(|| (0..cols.len() as u32).collect());
             let mut d = DetailsList {
+                kind,
+                cols,
                 host,
                 dui,
+                sink,
                 lv,
                 header,
                 xaml_host,
@@ -153,9 +210,12 @@ impl DetailsList {
                 himl: HIMAGELIST::default(),
                 icon_index: HashMap::new(),
                 icon_px: 0,
+                font: HFONT::default(),
                 visible: false,
                 pending_select: None,
+                prev_order: HashMap::new(),
             };
+            d.set_font();
             d.set_theme(dark);
             d.make_columns();
             Ok(d)
@@ -171,7 +231,7 @@ impl DetailsList {
             while SendMessageW(self.lv, LVM_DELETECOLUMN, Some(WPARAM(0)), None).0 != 0 {}
             let s = self.scale();
             for (i, &b) in self.shown.iter().enumerate() {
-                let def = &DETAILS[b as usize];
+                let def = &self.cols[b as usize];
                 let mut text = wstr(tm_res::mui(def.header));
                 let w = self.widths[b as usize];
                 let col = LVCOLUMNW {
@@ -209,7 +269,7 @@ impl DetailsList {
                 // observed (HDM_GETITEM on the original): the Name item (string 32003) also
                 // carries HDF_CHECKBOX, set in WdcListView::ChangeColumns; without the header's
                 // HDS_CHECKBOXES style it draws no box but moves the label 4 px right.
-                if DETAILS[b as usize].header == 32003 {
+                if self.cols[b as usize].header == 32003 {
                     f |= HDF_CHECKBOX.0;
                 }
                 hd.fmt = HEADER_CONTROL_FORMAT_FLAGS(f);
@@ -311,12 +371,18 @@ impl DetailsList {
         let (cw, ch) = ((w * s).round() as i32, (h * s).round() as i32);
         unsafe {
             // observed: the host starts 1 px in from GridHost's left edge (x 58 of the frame),
-            // and the list is inset 1 px at its top and bottom (UIFILE rect(0rp,1rp,0rp,1rp))
+            // and the Details list is inset 1 px at its top and bottom (UIFILE
+            // rect(0rp,1rp,0rp,1rp)); the Services list covers the page's whole height (its UI
+            // Automation rectangle is the page's), although its UIFILE entry has the same rect
             let m = (s.round() as i32).max(1);
             let (x, cw) = (x + m, cw - m);
+            let inset = if self.kind == ListKind::Services { 0 } else { m };
             let _ = SetWindowPos(self.host, Some(HWND_TOP), x, y, cw, ch, SWP_NOACTIVATE);
             let _ = SetWindowPos(self.dui, None, 0, 0, cw, ch, SWP_NOZORDER | SWP_NOACTIVATE);
-            let _ = SetWindowPos(self.lv, None, 0, m, cw, ch - 2 * m, SWP_NOZORDER | SWP_NOACTIVATE);
+            let _ = SetWindowPos(self.lv, None, 0, inset, cw, ch - 2 * inset, SWP_NOZORDER | SWP_NOACTIVATE);
+            if !self.sink.is_invalid() {
+                let _ = SetWindowPos(self.sink, None, 0, inset, cw, ch - 2 * inset, SWP_NOZORDER | SWP_NOACTIVATE);
+            }
             // A column whose width is still the LVCOLUMN default 0 (Description) fills the rest.
             if let Some(i) = self.shown.iter().position(|&b| self.widths[b as usize] == 0) {
                 SendMessageW(self.lv, LVM_SETCOLUMNWIDTH, Some(WPARAM(i)), Some(LPARAM(LVSCW_AUTOSIZE_USEHEADER as isize)));
@@ -397,26 +463,57 @@ impl DetailsList {
         self.selected_indices().into_iter().filter_map(|i| self.rows.get(i).map(|r| r.pid)).collect()
     }
 
+    /// The selected rows' keys (service names on Services).
+    pub fn selected_keys(&self) -> Vec<String> {
+        self.selected_indices().into_iter().filter_map(|i| self.rows.get(i).map(|r| r.key.clone())).collect()
+    }
+
+    pub fn kind(&self) -> ListKind {
+        self.kind
+    }
+
     fn rebuild_rows(&mut self) {
         let Some(data) = self.data.clone() else { return };
-        let sel: HashSet<u32> = self.selected_pids().into_iter().collect();
-        let focus_pid = {
+        let sel: HashSet<String> = self.selected_keys().into_iter().collect();
+        let focus_key = {
             let f = unsafe { SendMessageW(self.lv, LVM_GETNEXTITEM, Some(WPARAM(usize::MAX)), Some(LPARAM(LVNI_FOCUSED as isize))) }.0;
-            (f >= 0).then(|| self.rows.get(f as usize).map(|r| r.pid)).flatten()
+            (f >= 0).then(|| self.rows.get(f as usize).map(|r| r.key.clone())).flatten()
         };
         let needle = self.filter.trim().to_lowercase();
-        let mut rows: Vec<&Row> = data.details.iter().filter(|r| needle.is_empty() || crate::grid::matches(r, &needle)).collect();
-        let def = &DETAILS[self.sort as usize];
-        rows.sort_by(|a, b| {
+        let source = if self.kind == ListKind::Services { &data.services } else { &data.details };
+        let key_of = |r: &Row| -> String {
+            match self.kind {
+                ListKind::Services => r.cells.get("Name").map(|c| c.text.clone()).unwrap_or_default(),
+                ListKind::Details => r.pid.unwrap_or(0).to_string(),
+            }
+        };
+        // Sorted whole, then filtered: the original keeps filtered-out entries in its list, so
+        // they keep their place among equal rows.
+        let mut rows: Vec<(&Row, String)> = source.iter().map(|r| (r, key_of(r))).collect();
+        let def = &self.cols[self.sort as usize];
+        let services = self.kind == ListKind::Services;
+        let prev = &self.prev_order;
+        let n = prev.len();
+        rows.sort_by(|(a, ka), (b, kb)| {
             let o = compare(a, b, def);
-            if self.descending {
-                o.reverse()
+            let o = if self.descending { o.reverse() } else { o };
+            if services {
+                // equal rows keep their previous order; new ones follow in data order (stable)
+                o.then_with(|| prev.get(ka).copied().unwrap_or(n).cmp(&prev.get(kb).copied().unwrap_or(n)))
             } else {
-                o
+                o.then_with(|| a.pid.cmp(&b.pid))
             }
         });
-        let paths: HashMap<u32, &str> = data.snap.processes.iter().map(|p| (p.pid, p.info.image_path.as_str())).collect();
-        self.rows = rows.iter().map(|r| RowRef { pid: r.pid.unwrap_or(0), path: paths.get(&r.pid.unwrap_or(0)).map(|s| s.to_string()).unwrap_or_default() }).collect();
+        if services {
+            self.prev_order = rows.iter().enumerate().map(|(i, (_, k))| (k.clone(), i)).collect();
+        }
+        rows.retain(|(r, _)| needle.is_empty() || crate::grid::matches(r, &needle));
+        let paths: HashMap<u32, &str> = if services { HashMap::new() } else { data.snap.processes.iter().map(|p| (p.pid, p.info.image_path.as_str())).collect() };
+        self.rows = rows
+            .iter()
+            .map(|(r, k)| RowRef { pid: r.pid.unwrap_or(0), key: k.clone(), path: paths.get(&r.pid.unwrap_or(0)).map(|s| s.to_string()).unwrap_or_default() })
+            .collect();
+        let rows: Vec<&Row> = rows.into_iter().map(|(r, _)| r).collect();
         {
             let mut sh = self.shared.borrow_mut();
             sh.texts = rows
@@ -425,7 +522,7 @@ impl DetailsList {
                     self.shown
                         .iter()
                         .map(|&b| {
-                            let t = r.cells.get(DETAILS[b as usize].cell).map(|c| c.text.as_str()).unwrap_or("");
+                            let t = r.cells.get(self.cols[b as usize].cell).map(|c| c.text.as_str()).unwrap_or("");
                             t.encode_utf16().chain(std::iter::once(0)).collect()
                         })
                         .collect()
@@ -441,8 +538,8 @@ impl DetailsList {
             // The states change only when the selected or focused process moved: every state
             // change raises selection and focus events, and Narrator read the row again on each
             // refresh while the clone re-applied them every time.
-            let new_sel = self.rows.iter().position(|r| sel.contains(&r.pid)).map_or(-1, |i| i as i32);
-            let new_foc = focus_pid.and_then(|p| self.rows.iter().position(|r| r.pid == p)).map_or(-1, |i| i as i32);
+            let new_sel = self.rows.iter().position(|r| sel.contains(&r.key)).map_or(-1, |i| i as i32);
+            let new_foc = focus_key.and_then(|k| self.rows.iter().position(|r| r.key == k)).map_or(-1, |i| i as i32);
             if (old_sel, old_foc) != (new_sel, new_foc) || next(LVNI_SELECTED) != new_sel || next(LVNI_FOCUSED) != new_foc {
                 let clear = LVITEMW { stateMask: SEL_FOC, state: LIST_VIEW_ITEM_STATE_FLAGS(0), ..Default::default() };
                 SendMessageW(self.lv, LVM_SETITEMSTATE, Some(WPARAM(usize::MAX)), Some(LPARAM(&clear as *const _ as isize)));
@@ -476,7 +573,19 @@ impl DetailsList {
             }
         }
         let mut changed = false;
-        let paths: HashSet<String> = self.rows.iter().map(|r| r.path.clone()).collect();
+        // Services: every row shows `WdcServiceMonitor::GetDefaultIcon`, icon 0x77BD of
+        // Taskmgr.exe, under the empty path key.
+        if self.kind == ListKind::Services {
+            if !self.icon_index.contains_key("") {
+                if let Some(pixels) = service_icon(px) {
+                    if let Some(i) = add_icon(self.himl, &pixels, px, cell) {
+                        self.icon_index.insert(String::new(), i);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        let paths: HashSet<String> = if self.kind == ListKind::Services { HashSet::new() } else { self.rows.iter().map(|r| r.path.clone()).collect() };
         for p in paths {
             if self.icon_index.contains_key(&p) {
                 continue;
@@ -542,7 +651,7 @@ impl DetailsList {
 
     pub fn set_shown(&mut self, mask: u64) {
         self.capture_layout();
-        self.shown = (0..DETAILS.len() as u32).filter(|b| mask & (1u64 << b) != 0 || *b == 0).collect();
+        self.shown = (0..self.cols.len() as u32).filter(|b| mask & (1u64 << b) != 0 || *b == 0).collect();
         if !self.shown.contains(&self.sort) {
             self.sort = 0;
         }
@@ -574,7 +683,7 @@ impl DetailsList {
                         pos += 1;
                     }
                 }
-                let mut hidden: Vec<u32> = (0..DETAILS.len() as u32).filter(|b| !self.shown.contains(b)).collect();
+                let mut hidden: Vec<u32> = (0..self.cols.len() as u32).filter(|b| !self.shown.contains(b)).collect();
                 hidden.sort_by_key(|&b| self.order[b as usize]);
                 for b in hidden {
                     self.order[b as usize] = pos;
@@ -593,7 +702,37 @@ impl DetailsList {
         self.rows.len()
     }
 
+    /// observed: the original's Services list (and its header) draw with Segoe UI at -13 and
+    /// default quality, the UIFILE's `list WdcListView` font "MessageFont;111%" (the message
+    /// font's size times 1.11); its Details list has a -12 font set by code. The clone's Details
+    /// list keeps the control's default font.
+    fn set_font(&mut self) {
+        if self.kind != ListKind::Services {
+            return;
+        }
+        unsafe {
+            let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(self.host).max(96);
+            let mut ncm = NONCLIENTMETRICSW { cbSize: std::mem::size_of::<NONCLIENTMETRICSW>() as u32, ..Default::default() };
+            if windows::Win32::UI::HiDpi::SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS.0, ncm.cbSize, Some(&mut ncm as *mut _ as *mut _), 0, dpi).is_err() {
+                return;
+            }
+            let mut lf = ncm.lfMessageFont;
+            lf.lfHeight = (lf.lfHeight as f32 * 1.11).round() as i32;
+            lf.lfQuality = FONT_QUALITY(0);
+            let f = CreateFontIndirectW(&lf);
+            if f.is_invalid() {
+                return;
+            }
+            SendMessageW(self.lv, WM_SETFONT, Some(WPARAM(f.0 as usize)), Some(LPARAM(1)));
+            if !self.font.is_invalid() {
+                let _ = DeleteObject(self.font.into());
+            }
+            self.font = f;
+        }
+    }
+
     pub fn dpi_changed(&mut self, icons: &mut IconCache) {
+        self.set_font();
         self.capture_layout();
         self.make_columns();
         self.load_icons(icons);
@@ -607,6 +746,9 @@ impl Drop for DetailsList {
             SetWindowLongPtrW(self.dui, GWLP_USERDATA, 0);
             crate::uia::details_detach(self.dui);
             let _ = DestroyWindow(self.host);
+            if !self.font.is_invalid() {
+                let _ = DeleteObject(self.font.into());
+            }
             if !self.himl.is_invalid() {
                 let _ = ImageList_Destroy(Some(self.himl));
             }
@@ -614,16 +756,59 @@ impl Drop for DetailsList {
     }
 }
 
-/// Numbers by value (PID, CPU, memory...), text with `CompareStringEx(SORT_DIGITSASNUMBERS)`.
+/// `TmListSorter::CompareWorker` 0x140052d70 by the cell's data flags: a string cell (type
+/// 0x10000000) compares with `CompareStringEx(SORT_DIGITSASNUMBERS)` when it has flag 0x4000 and
+/// with `CompareStringOrdinal` ignoring case otherwise ("localService" equals "LocalService");
+/// other cells (numbers, the enums' string ids) compare by value. A cell without a value (the
+/// clone keeps some enums as text only) falls back to the text.
 fn compare(a: &Row, b: &Row, def: &DetailsColumnDef) -> std::cmp::Ordering {
     let (ca, cb) = (a.cells.get(def.cell), b.cells.get(def.cell));
-    let kind = def.data_flags >> 28;
-    let numeric = matches!(kind & 0x7, 2 | 4) && !matches!(def.data_flags & 0x0F00_0000, 0x0200_0000);
-    let o = match (numeric, ca.and_then(|c| c.value), cb.and_then(|c| c.value)) {
-        (true, Some(x), Some(y)) => x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal),
-        _ => crate::grid::compare_text(ca.map(|c| c.text.as_str()).unwrap_or(""), cb.map(|c| c.text.as_str()).unwrap_or("")),
-    };
-    o.then_with(|| a.pid.cmp(&b.pid))
+    let (ta, tb) = (ca.map(|c| c.text.as_str()).unwrap_or(""), cb.map(|c| c.text.as_str()).unwrap_or(""));
+    if def.data_flags & 0x7C00_0000 == 0x1000_0000 {
+        let o = if def.data_flags & 0x4000 != 0 { crate::grid::compare_text(ta, tb) } else { compare_ordinal_ci(ta, tb) };
+        if o == std::cmp::Ordering::Equal && def.data_flags & 0x8000 != 0 {
+            return ca.and_then(|c| c.value).partial_cmp(&cb.and_then(|c| c.value)).unwrap_or(o);
+        }
+        return o;
+    }
+    match (ca.and_then(|c| c.value), cb.and_then(|c| c.value)) {
+        (Some(x), Some(y)) => x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal),
+        _ => crate::grid::compare_text(ta, tb),
+    }
+}
+
+fn compare_ordinal_ci(a: &str, b: &str) -> std::cmp::Ordering {
+    use windows::Win32::Globalization::{CompareStringOrdinal, COMPARESTRING_RESULT};
+    let wa: Vec<u16> = a.encode_utf16().collect();
+    let wb: Vec<u16> = b.encode_utf16().collect();
+    match unsafe { CompareStringOrdinal(&wa, &wb, true) } {
+        COMPARESTRING_RESULT(1) => std::cmp::Ordering::Less,
+        COMPARESTRING_RESULT(3) => std::cmp::Ordering::Greater,
+        _ => std::cmp::Ordering::Equal,
+    }
+}
+
+/// Taskmgr.exe's icon 0x77BD (in Taskmgr.exe.mun) at `px` x `px`, premultiplied BGRA.
+fn service_icon(px: u32) -> Option<Vec<u8>> {
+    use windows::Win32::System::LibraryLoader::{LoadLibraryExW, LOAD_LIBRARY_AS_DATAFILE, LOAD_LIBRARY_AS_IMAGE_RESOURCE};
+    unsafe {
+        let dir = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        for file in [r"SystemResources\Taskmgr.exe.mun", r"System32\Taskmgr.exe"] {
+            let path = wstr(&format!(r"{dir}\{file}"));
+            let Ok(m) = LoadLibraryExW(PCWSTR(path.as_ptr()), None, LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE) else { continue };
+            let h = LoadImageW(Some(m.into()), PCWSTR(0x77BD as *const u16), IMAGE_ICON, px as i32, px as i32, LR_DEFAULTCOLOR);
+            let _ = windows::Win32::Foundation::FreeLibrary(m);
+            if let Ok(h) = h {
+                let icon = HICON(h.0);
+                let out = crate::gfx::hicon_pixels(icon, px);
+                let _ = DestroyIcon(icon);
+                if out.is_some() {
+                    return out;
+                }
+            }
+        }
+        None
+    }
 }
 
 fn add_icon(himl: HIMAGELIST, pbgra: &[u8], px: u32, cell: u32) -> Option<i32> {

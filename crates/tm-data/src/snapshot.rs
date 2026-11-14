@@ -28,6 +28,9 @@ pub struct Snapshot {
     pub windows: Vec<crate::windows::WindowInfo>,
     #[serde(default)]
     pub services: Vec<crate::services::Service>,
+    /// Every service, for the Services page (only while it shows; `services::set_all_wanted`).
+    #[serde(default)]
+    pub all_services: Vec<crate::services::ServiceEntry>,
     pub totals: Totals,
     /// CPU time the collector thread spent on this sample, 100 ns.
     pub collect_cpu_100ns: i64,

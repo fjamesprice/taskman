@@ -8,7 +8,7 @@
 use crate::data::{DataPump, UiData, WM_APP_DATA};
 use crate::gfx::{Gfx, IconCache};
 use crate::grid::{Grid, Outcome};
-use crate::listview::{DetailsList, ListEvent};
+use crate::listview::{DetailsList, ListEvent, ListKind};
 use crate::menus;
 use crate::perf::PerfPage;
 use crate::theme::{self, AppTheme, Mode, Palette};
@@ -188,6 +188,8 @@ enum Ev {
     PerfCopy,
     /// Open Resource Monitor (command bar).
     ResourceMonitor,
+    /// A Services command bar button (the row menu's command id).
+    ServiceCmd(u32),
     Rendering,
 }
 
@@ -426,6 +428,8 @@ pub fn run(cfg: Config) -> Result<i32> {
 
     let page_vm = Vm::new();
     page_vm.set_bool("CanEndTask", false);
+    page_vm.set_bool("CanStartService", false);
+    page_vm.set_bool("CanStopService", false);
     page_vm.set_bool("CanEfficiencyMode", false);
     page_vm.set_bool("HasSelection", false);
     let settings_vm = Vm::new();
@@ -1060,7 +1064,41 @@ impl Shell {
                     }))?;
                 }
                 let saved = self.settings.table(0, crate::listview::VARIANT);
-                let list = DetailsList::new(self.hwnd, host, self.mode == Mode::Dark, saved, |e| post(Ev::List(e)))?;
+                let list = DetailsList::new(ListKind::Details, self.hwnd, host, self.mode == Mode::Dark, saved, |e| post(Ev::List(e)))?;
+                Content::Details(list)
+            }
+            PageId::Services => {
+                // The original's Services page is the same WdcListView as Details.
+                let host: FrameworkElement = find(&root, "GridHost")?;
+                host.SizeChanged(&SizeChangedEventHandler::new(|_, _| {
+                    post(Ev::Resize(PageId::Services));
+                    Ok(())
+                }))?;
+                if let Ok(b) = find::<ButtonBase>(&root, "ResetFilter") {
+                    b.Click(&RoutedEventHandler::new(|_, _| {
+                        post(Ev::ResetFilter);
+                        Ok(())
+                    }))?;
+                }
+                // ServicesPage_StartService ... ServicesPage_SearchServiceOnline run the list's
+                // commands (`WdcListView::OnCommand` with the row menu's ids).
+                for (name, c) in [
+                    ("ServicesPage_StartButton", menus::cmd::START_SERVICE),
+                    ("ServicesPage_StopButton", menus::cmd::STOP_SERVICE_LIST),
+                    ("ServicesPage_RestartButton", menus::cmd::RESTART_SERVICE),
+                    ("ServicesPage_OpenServicesAppButton", menus::cmd::OPEN_SERVICES),
+                    ("ServicesPage_SeeDetailsButton", menus::cmd::GO_TO_DETAILS),
+                    ("TaskManager_SearchOnlineButton", menus::cmd::SEARCH_ONLINE_DETAILS),
+                ] {
+                    if let Ok(b) = find::<ButtonBase>(&root, name) {
+                        b.Click(&RoutedEventHandler::new(move |_, _| {
+                            post(Ev::ServiceCmd(c));
+                            Ok(())
+                        }))?;
+                    }
+                }
+                let saved = self.settings.table(1, crate::listview::VARIANT);
+                let list = DetailsList::new(ListKind::Services, self.hwnd, host, self.mode == Mode::Dark, saved, |e| post(Ev::List(e)))?;
                 Content::Details(list)
             }
             PageId::Performance => {
@@ -1179,6 +1217,12 @@ impl Shell {
         self.current = Some(p);
         // Only the Performance page shows GPU temperatures (see gpuinfo::set_temperatures_wanted).
         tm_data::gpuinfo::set_temperatures_wanted(p == PageId::Performance);
+        // Only the Services page lists every service (see services::set_all_wanted); it gets a
+        // sample right away instead of showing the rows of its last visit until the next one.
+        tm_data::services::set_all_wanted(p == PageId::Services);
+        if p == PageId::Services {
+            self.pump.refresh_now();
+        }
         // AtmDashboard::OnNavigateTo -> OnWindowResize, before the page's next data.
         if let Some(Page { content: Content::Perf(pp), .. }) = self.pages.get_mut(&p) {
             pp.window_resized(None);
@@ -1240,6 +1284,10 @@ impl Shell {
                 Content::Perf(pp) => pp.set_data(d),
                 Content::Plain => {}
             }
+        }
+        if p == PageId::Services && self.current == Some(p) {
+            // The command bar follows the selected services' states (UpdateXamlCommandBar).
+            self.update_commands();
         }
         if p == PageId::Details {
             if let Some(pid) = self.pending_details_pid.take() {
@@ -1317,6 +1365,14 @@ impl Shell {
 
     fn update_commands(&mut self) {
         let Some(p) = self.current else { return };
+        if p == PageId::Services {
+            // ServicesPage_CommandBarUpdate(start, stop, restart, see details, search online)
+            let st = service_set_state(&self.service_selection());
+            self.page_vm.set_bool("CanStartService", st > 1);
+            self.page_vm.set_bool("CanStopService", st == 1 || st == 3);
+            self.page_vm.set_bool("HasSelection", st != 0);
+            return;
+        }
         let (sel, proc_sel) = match self.pages.get(&p).map(|pg| &pg.content) {
             Some(Content::Grid(g)) => (g.has_selection(), g.selection_is_process()),
             Some(Content::Details(l)) => {
@@ -1896,9 +1952,11 @@ impl Shell {
     }
 
     fn save_settings(&mut self) {
-        if let Some(Page { content: Content::Details(l), .. }) = self.pages.get_mut(&PageId::Details) {
-            let t = l.table_setting();
-            self.settings.set_table(0, crate::listview::VARIANT, &t);
+        for p in [PageId::Details, PageId::Services] {
+            if let Some(Page { content: Content::Details(l), .. }) = self.pages.get_mut(&p) {
+                let t = l.table_setting();
+                self.settings.set_table(l.kind().table_index(), crate::listview::VARIANT, &t);
+            }
         }
         // In the summary view the saved position is the window's before it (`SnapMonitor` saves
         // it with `PersistentSettings::UpdateSize`).
@@ -2177,30 +2235,29 @@ impl Shell {
                     Some(RECT { left: (p.X * s).floor() as i32, top: (p.Y * s).floor() as i32, right: ((p.X + w) * s).ceil() as i32, bottom: ((p.Y + h) * s).ceil() as i32 })
                 });
                 log!("columns dialog opened: card {:?}", rect.map(|r| (r.left, r.top, r.right, r.bottom)));
-                if let (Some(r), Some(l)) = (rect, self.details()) {
+                if let (Some(r), Some(l)) = (rect, self.cur_list()) {
                     l.set_hole(Some(r));
                 }
             }
             Ev::ColumnsDialogDone(ok) => {
-                if let Some(l) = self.details() {
+                if let Some(l) = self.cur_list() {
                     l.set_hole(None);
                 }
                 if let Some((_, boxes)) = self.columns_dialog.take() {
                     if ok {
                         let mask = boxes.iter().filter(|(_, c)| c.IsChecked().ok().and_then(|v| v.Value().ok()).unwrap_or(false)).fold(1u64, |m, (b, _)| m | (1u64 << b));
-                        if let Some(l) = self.details() {
+                        if let Some(l) = self.cur_list() {
                             l.set_shown(mask);
                         }
                         self.save_settings();
                     }
                 }
-                if self.current == Some(PageId::Details) {
-                    if let Some(l) = self.details() {
-                        l.set_visible(true);
-                        l.focus();
-                    }
+                if let Some(l) = self.cur_list() {
+                    l.set_visible(true);
+                    l.focus();
                 }
             }
+            Ev::ServiceCmd(c) => self.service_command(c),
             Ev::IslandBoundary(forward) => {
                 use tm_xaml::Windows::UI::Xaml::Controls::Control;
                 // Tab from the search box's second stop (last in the clone's tree) goes on to
@@ -2316,8 +2373,10 @@ impl Shell {
             Ev::DpiChanged => {
                 self.icons.clear();
                 let icons = &mut self.icons;
-                if let Some(Page { content: Content::Details(l), .. }) = self.pages.get_mut(&PageId::Details) {
-                    l.dpi_changed(icons);
+                for p in [PageId::Details, PageId::Services] {
+                    if let Some(Page { content: Content::Details(l), .. }) = self.pages.get_mut(&p) {
+                        l.dpi_changed(icons);
+                    }
                 }
                 self.title_icon_drawn = false;
                 self.invalidate_all();
@@ -2406,12 +2465,92 @@ impl Shell {
         }
     }
 
-    /// Notifications of the Details list.
+    /// The shown page's list (Details or Services), which is the one its events come from.
+    fn cur_list(&mut self) -> Option<&mut DetailsList> {
+        let p = self.current?;
+        match self.pages.get_mut(&p) {
+            Some(Page { content: Content::Details(l), .. }) => Some(l),
+            _ => None,
+        }
+    }
+
+    /// The selected services: name, display name, state, PID.
+    fn service_selection(&self) -> Vec<(String, String, u32, u32)> {
+        let Some(Page { content: Content::Details(l), .. }) = self.pages.get(&PageId::Services) else { return Vec::new() };
+        let Some(d) = &self.data else { return Vec::new() };
+        l.selected_keys()
+            .iter()
+            .filter_map(|k| d.snap.all_services.iter().find(|s| &s.name == k))
+            .map(|s| (s.name.clone(), s.display_name.clone(), s.state, s.pid))
+            .collect()
+    }
+
+    /// Menu 30202 (`WdcListView` on the Services page), its items enabled as the command bar's.
+    fn services_row_menu(&mut self) {
+        let sel = self.service_selection();
+        if sel.is_empty() {
+            return;
+        }
+        let st = service_set_state(&sel);
+        let Some(menu) = tm_res::menu(30202) else { return };
+        let state = |c: u32| {
+            let on = match c {
+                menus::cmd::START_SERVICE => st > 1,
+                menus::cmd::STOP_SERVICE_LIST | menus::cmd::RESTART_SERVICE | menus::cmd::GO_TO_DETAILS => st == 1 || st == 3,
+                _ => true,
+            };
+            if on {
+                menus::State::SHOW
+            } else {
+                menus::State::DISABLED
+            }
+        };
+        let m = menus::build(&menu, &state, &|_| true, &[]);
+        let c = menus::track(self.hwnd, m);
+        if c != 0 {
+            self.service_command(c);
+        }
+    }
+
+    /// `WdcListView::OnCommand` on the Services page: Start acts on the selected services that
+    /// aren't running (`StartServiceW` skips Continuing, Running and Starting), Stop and Restart
+    /// on the running ones.
+    fn service_command(&mut self, c: u32) {
+        use menus::cmd;
+        let sel = self.service_selection();
+        let names = |running: bool| sel.iter().filter(|s| tm_model::views::service_running(s.2) == running).map(|s| s.0.clone()).collect::<Vec<_>>();
+        match c {
+            cmd::START_SERVICE => crate::svcctl::start(names(false)),
+            cmd::STOP_SERVICE_LIST => crate::svcctl::stop(names(true)),
+            cmd::RESTART_SERVICE => crate::svcctl::restart(names(true)),
+            cmd::OPEN_SERVICES => crate::svcctl::open_services(self.hwnd),
+            cmd::SEARCH_ONLINE_DETAILS => {
+                if let Some(s) = sel.first() {
+                    let (a, b) = crate::svcctl::search_terms(&s.0, &s.1);
+                    search_online(&a, &b);
+                }
+            }
+            cmd::GO_TO_DETAILS => {
+                let Some(pid) = sel.first().map(|s| s.3).filter(|&p| p != 0) else { return };
+                self.pending_details_pid = Some(pid);
+                let _ = select_nav_item(&self.root, &self.nav, PageId::Details);
+                if self.current == Some(PageId::Details) {
+                    if let (Some(pid), Some(l)) = (self.pending_details_pid.take(), self.details()) {
+                        l.select_pid(pid);
+                        l.focus();
+                    }
+                }
+            }
+            _ => log!("services command {c} is not implemented"),
+        }
+    }
+
+    /// Notifications of the Details and Services lists.
     fn on_list(&mut self, e: ListEvent) {
         match e {
             ListEvent::Selection => self.update_commands(),
             ListEvent::ColumnClick(i) => {
-                if let Some(l) = self.details() {
+                if let Some(l) = self.cur_list() {
                     l.click_column(i);
                 }
                 self.save_settings();
@@ -2423,12 +2562,12 @@ impl Shell {
                 unsafe {
                     let _ = GetCursorPos(&mut pt);
                 }
-                let col = self.details().and_then(|l| l.column_at(pt.x));
+                let col = self.cur_list().and_then(|l| l.column_at(pt.x));
                 let Some(menu) = tm_res::menu(30201) else { return };
                 let m = menus::build(&menu, &|id| if id == 30413 && col.is_none_or(|c| c == 0) { menus::State::DISABLED } else { menus::State::SHOW }, &|_| true, &[]);
                 match menus::track(self.hwnd, m) {
                     30413 => {
-                        if let (Some(c), Some(l)) = (col, self.details()) {
+                        if let (Some(c), Some(l)) = (col, self.cur_list()) {
                             l.hide_column(c);
                         }
                         self.save_settings();
@@ -2437,6 +2576,7 @@ impl Shell {
                     _ => {}
                 }
             }
+            ListEvent::RowMenu if self.current == Some(PageId::Services) => self.services_row_menu(),
             ListEvent::RowMenu => self.details_row_menu(),
             ListEvent::Activate => {}
         }
@@ -2494,7 +2634,7 @@ impl Shell {
         if self.columns_dialog.is_some() {
             return;
         }
-        let Some(mask) = self.details().map(|l| l.shown_mask()) else { return };
+        let Some((mask, cols)) = self.cur_list().map(|l| (l.shown_mask(), l.kind().columns())) else { return };
         let r = (|| -> Result<()> {
             use tm_xaml::Windows::UI::Xaml::Controls::{CheckBox, ContentDialog};
             let dlg: ContentDialog = XamlReader::Load(&HSTRING::from(tm_res::localize(tm_res::xaml::SELECT_COLUMNS)))?.cast()?;
@@ -2503,7 +2643,7 @@ impl Shell {
             let list: Panel = find(&dlg.cast::<FrameworkElement>()?, "ColumnList")?;
             let mut boxes = Vec::new();
             // observed: Name (always shown) isn't listed; the boxes are 44 px apart
-            for d in tm_model::columns::DETAILS.iter().filter(|d| d.bit != 0) {
+            for d in cols.iter().filter(|d| d.bit != 0) {
                 // Parsed rather than constructed, so the box gets the app's (WinUI) style.
                 let esc = tm_res::mui(d.header).replace('&', "&amp;").replace('<', "&lt;").replace('"', "&quot;");
                 let src = format!(
@@ -2739,6 +2879,17 @@ fn open_file_location(path: &str) {
 
 /// Search online (`InvokeDefaultBrowserSearch`): the default browser's executable with
 /// `"https://www.bing.com/search?q=<image> <description>"`, on a worker thread.
+/// `GetSelectedServicesState`: 0 nothing selected, 1 all running, 2 all stopped, 3 both.
+fn service_set_state(sel: &[(String, String, u32, u32)]) -> u32 {
+    let running = sel.iter().filter(|s| tm_model::views::service_running(s.2)).count();
+    match (sel.len(), running) {
+        (0, _) => 0,
+        (n, r) if r == n => 1,
+        (_, 0) => 2,
+        _ => 3,
+    }
+}
+
 fn search_online(image: &str, description: &str) {
     let q = if image.is_empty() || description.is_empty() { format!("{image}{description}") } else { format!("{image} {description}") };
     std::thread::spawn(move || unsafe {
@@ -2980,7 +3131,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             crate::listview::WM_APP_LIST_TAB => {
                 let (back, in_header) = (wp.0 != 0, lp.0 != 0);
                 with_shell(|sh| {
-                    let Some(l) = sh.details() else { return };
+                    let Some(l) = sh.cur_list() else { return };
                     match (in_header, back) {
                         (true, false) => l.focus(),
                         (false, true) => l.focus_header(),
@@ -3181,8 +3332,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     if sh.icons.pump(&sh.gfx) {
                         sh.invalidate_all();
                         let icons = &mut sh.icons;
-                        if let Some(Page { content: Content::Details(l), .. }) = sh.pages.get_mut(&PageId::Details) {
-                            l.load_icons(icons);
+                        for p in [PageId::Details, PageId::Services] {
+                            if let Some(Page { content: Content::Details(l), .. }) = sh.pages.get_mut(&p) {
+                                l.load_icons(icons);
+                            }
                         }
                     }
                 });

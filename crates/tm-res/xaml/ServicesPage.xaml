@@ -23,15 +23,15 @@
         <AppBarButton.Icon><FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xEFDA;" /></AppBarButton.Icon>
       </AppBarButton>
       <AppBarSeparator />
-      <AppBarButton x:Name="ServicesPage_StartButton" Label="@{ServicesPage_StartButton/Label}" AccessKey="@{ServicesPage_StartButton/AccessKey}" IsEnabled="False"
+      <AppBarButton x:Name="ServicesPage_StartButton" Label="@{ServicesPage_StartButton/Label}" AccessKey="@{ServicesPage_StartButton/AccessKey}" IsEnabled="{Binding CanStartService}"
                     ToolTipService.ToolTip="@{ServicesPage_StartButton/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip}">
         <AppBarButton.Icon><FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE768;" /></AppBarButton.Icon>
       </AppBarButton>
-      <AppBarButton x:Name="ServicesPage_StopButton" Label="@{ServicesPage_StopButton/Label}" AccessKey="@{ServicesPage_StopButton/AccessKey}" IsEnabled="False"
+      <AppBarButton x:Name="ServicesPage_StopButton" Label="@{ServicesPage_StopButton/Label}" AccessKey="@{ServicesPage_StopButton/AccessKey}" IsEnabled="{Binding CanStopService}"
                     ToolTipService.ToolTip="@{ServicesPage_StopButton/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip}">
         <AppBarButton.Icon><FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE71A;" /></AppBarButton.Icon>
       </AppBarButton>
-      <AppBarButton x:Name="ServicesPage_RestartButton" Label="@{ServicesPage_RestartButton/Label}" AccessKey="@{ServicesPage_RestartButton/AccessKey}" IsEnabled="False"
+      <AppBarButton x:Name="ServicesPage_RestartButton" Label="@{ServicesPage_RestartButton/Label}" AccessKey="@{ServicesPage_RestartButton/AccessKey}" IsEnabled="{Binding CanStopService}"
                     ToolTipService.ToolTip="@{ServicesPage_RestartButton/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip}">
         <AppBarButton.Icon><FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE777;" /></AppBarButton.Icon>
       </AppBarButton>
@@ -42,11 +42,11 @@
       </AppBarButton>
       <!-- observed: secondary commands, in the "..." overflow at every width -->
       <CommandBar.SecondaryCommands>
-        <AppBarButton x:Name="ServicesPage_SeeDetailsButton" Label="@{ServicesPage_SeeDetailsButton/Label}" AccessKey="@{ServicesPage_SeeDetailsButton/AccessKey}" IsEnabled="False"
+        <AppBarButton x:Name="ServicesPage_SeeDetailsButton" Label="@{ServicesPage_SeeDetailsButton/Label}" AccessKey="@{ServicesPage_SeeDetailsButton/AccessKey}" IsEnabled="{Binding CanStopService}"
                       ToolTipService.ToolTip="@{ServicesPage_SeeDetailsButton/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip}">
           <AppBarButton.Icon><FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE8FD;" /></AppBarButton.Icon>
         </AppBarButton>
-        <AppBarButton x:Name="TaskManager_SearchOnlineButton" Label="@{TaskManager_SearchOnlineButton/Label}" AccessKey="@{TaskManager_SearchOnlineButton/AccessKey}" IsEnabled="False"
+        <AppBarButton x:Name="TaskManager_SearchOnlineButton" Label="@{TaskManager_SearchOnlineButton/Label}" AccessKey="@{TaskManager_SearchOnlineButton/AccessKey}" IsEnabled="{Binding HasSelection}"
                       ToolTipService.ToolTip="@{TaskManager_SearchOnlineButton/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip}">
           <AppBarButton.Icon><FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xF78B;" /></AppBarButton.Icon>
         </AppBarButton>

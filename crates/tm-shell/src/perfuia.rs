@@ -742,6 +742,19 @@ fn chart_class() -> PCWSTR {
     name
 }
 
+/// An empty `CtrlNotifySink` under `parent`, at the bottom of the z-order, as the one DirectUI
+/// makes for a hosted list (observed: the Details and Services pages list a childless
+/// `Pane "" CtrlNotifySink` under TmWindow, at the list's rectangle, before Page "Tables").
+pub fn make_sink(parent: HWND) -> Option<HWND> {
+    unsafe {
+        let sink = crate::duihost::create(crate::duihost::CTRL_NOTIFY_SINK, WINDOW_EX_STYLE(0), WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS, PCWSTR::null(), parent, quiet_proc).ok()?;
+        let p: IRawElementProviderSimple = SinkProvider { sink: sink.0 as isize }.into();
+        let _ = SetPropW(sink, SINK_PROP, Some(HANDLE(Box::into_raw(Box::new(p)) as *mut _)));
+        let _ = SetWindowPos(sink, Some(HWND_BOTTOM), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        Some(sink)
+    }
+}
+
 impl ChartWindows {
     /// Shows a window at each rectangle, in order (made on first need, kept below the windows
     /// made before, so the list's order is the z-order), hides the rest; returns the chart

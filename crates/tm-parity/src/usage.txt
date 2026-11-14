@@ -13,6 +13,10 @@ tm-parity: compare the Task Manager clone with the real Task Manager (run elevat
       ancestry and subtree of an automation element with every common property (native UIA)
   tm-parity keys <process> right,right,tab,shift+tab,... [--wait MS]
       presses keys in the window and prints the UIA focus events and the focused element after each
+  tm-parity lists <process> [--header-only]
+      every SysListView32 in the window (Details, Services): header and each row's cells as JSON
+  tm-parity test-service
+      a do-nothing service for checking Start/Stop/Restart (sc create TmParityTestSvc binPath= ...)
 
 The real settings.json is backed up into the output folder and restored when the run ends.
 Every running Task Manager is closed first (unless --attach).

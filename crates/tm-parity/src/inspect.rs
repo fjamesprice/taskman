@@ -21,6 +21,25 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::uia::control_type_name;
 
+/// `tm-parity lists <process> [--header-only]`: every SysListView32 in the process's main
+/// window, its header and each row's cells as JSON strings (so trailing spaces show), one row
+/// a line.
+pub fn cmd_lists(args: &[String]) {
+    let process = args.first().expect("process name");
+    let h = find_main_window(process).expect("no window for that process");
+    for lv in crate::listview::find_listviews(h) {
+        let Some(g) = crate::listview::read(lv) else { continue };
+        println!("list {:?} {} rows", lv.0, g.rows.len());
+        println!("{}", serde_json::to_string(&g.columns).unwrap());
+        if args.iter().any(|a| a == "--header-only") {
+            continue;
+        }
+        for r in &g.rows {
+            println!("{}", serde_json::to_string(&r.cells).unwrap());
+        }
+    }
+}
+
 fn find_main_window(process: &str) -> Option<HWND> {
     let want = process.trim_end_matches(".exe").to_ascii_lowercase();
     let mut pids = Vec::new();

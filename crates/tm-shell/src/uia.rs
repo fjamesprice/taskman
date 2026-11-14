@@ -1233,11 +1233,13 @@ struct DetailsProvider {
     node: DNode,
     dui: isize,
     list: isize,
+    /// The Services page's list (`servicestab_tables` > `svcList` "Services").
+    services: bool,
 }
 
 impl DetailsProvider_Impl {
     fn make(&self, node: DNode) -> IRawElementProviderSimple {
-        DetailsProvider { node, dui: self.dui, list: self.list }.into()
+        DetailsProvider { node, dui: self.dui, list: self.list, services: self.services }.into()
     }
 }
 
@@ -1262,12 +1264,14 @@ impl IRawElementProviderSimple_Impl for DetailsProvider_Impl {
             UIA_NamePropertyId => s(match n {
                 DNode::Host => "",
                 DNode::Page => "Tables",
-                // UIFILE: atom(cpuList) resstr(34225)
-                DNode::List => tm_res::mui(34225),
+                // UIFILE: atom(cpuList) resstr(34225), atom(svcList) resstr(33867)
+                DNode::List => tm_res::mui(if self.services { 33867 } else { 34225 }),
             }),
             UIA_AutomationIdPropertyId => s(match n {
                 DNode::Host => "",
+                DNode::Page if self.services => "servicestab_tables",
                 DNode::Page => "processestab_tables",
+                DNode::List if self.services => "svcList",
                 DNode::List => "cpuList",
             }),
             UIA_ClassNamePropertyId => s(match n {
@@ -1399,9 +1403,10 @@ pub fn details_get_object(hwnd: HWND, wp: WPARAM, lp: LPARAM) -> Option<LRESULT>
     }
 }
 
-/// Attaches the Details provider to its `DirectUIHWND` (`dui`) for the list window `list`.
-pub fn details_attach(dui: HWND, list: HWND) {
-    let p: IRawElementProviderSimple = DetailsProvider { node: DNode::Host, dui: dui.0 as isize, list: list.0 as isize }.into();
+/// Attaches the Details (or Services) provider to its `DirectUIHWND` (`dui`) for the list
+/// window `list`.
+pub fn details_attach(dui: HWND, list: HWND, services: bool) {
+    let p: IRawElementProviderSimple = DetailsProvider { node: DNode::Host, dui: dui.0 as isize, list: list.0 as isize, services }.into();
     let raw = Box::into_raw(Box::new(p));
     unsafe {
         let _ = SetPropW(dui, DETAILS_PROP, Some(HANDLE(raw as *mut _)));

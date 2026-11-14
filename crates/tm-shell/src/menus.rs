@@ -62,6 +62,11 @@ pub mod cmd {
     pub const SET_AFFINITY: u32 = 30410;
     pub const WAIT_CHAIN: u32 = 30411;
     pub const UAC_VIRTUALIZATION: u32 = 30454;
+    /// Menu 30202 (the Services list): Start, Stop, Restart; then Open Services (30460),
+    /// Search online (30422) and Go to details (30432).
+    pub const START_SERVICE: u32 = 30415;
+    pub const STOP_SERVICE_LIST: u32 = 30416;
+    pub const RESTART_SERVICE: u32 = 30417;
 }
 
 /// A row's `_tagTM_ITEMTYPE` from the snapshot (see the module comment).

@@ -17,6 +17,7 @@ mod grid;
 mod inspect;
 mod listview;
 mod taskmgr;
+mod testsvc;
 mod uia;
 
 use serde_json::{json, Value};
@@ -797,6 +798,8 @@ fn main() {
     match raw.first().map(String::as_str) {
         Some("uia") => return inspect::cmd_uia(&raw[1..]),
         Some("keys") => return inspect::cmd_keys(&raw[1..]),
+        Some("lists") => return inspect::cmd_lists(&raw[1..]),
+        Some("test-service") => return testsvc::run(),
         _ => {}
     }
     let a = parse();

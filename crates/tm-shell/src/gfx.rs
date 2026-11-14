@@ -518,6 +518,13 @@ fn icon_mask(icon: HICON, size: u32) -> Option<Vec<bool>> {
     }
 }
 
+/// An icon handle's PBGRA pixels at `size`, with its own WIC factory (for one-off icons such as
+/// the Services list's).
+pub fn hicon_pixels(icon: HICON, size: u32) -> Option<Vec<u8>> {
+    let wic: IWICImagingFactory = unsafe { windows::Win32::System::Com::CoCreateInstance(&CLSID_WICImagingFactory, None, windows::Win32::System::Com::CLSCTX_INPROC_SERVER) }.ok()?;
+    icon_pixels(&wic, icon, size)
+}
+
 /// An icon's PBGRA pixels at `size` (scaled when the icon has another size).
 fn icon_pixels(wic: &IWICImagingFactory, icon: HICON, size: u32) -> Option<Vec<u8>> {
     unsafe {
