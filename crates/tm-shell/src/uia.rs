@@ -58,9 +58,10 @@ pub enum Action {
     Focus,
 }
 
-static ACTIONS: Mutex<Vec<Action>> = Mutex::new(Vec::new());
+/// Queued actions with the host window of the grid they are for (Processes or Users).
+static ACTIONS: Mutex<Vec<(isize, Action)>> = Mutex::new(Vec::new());
 
-pub fn take_actions() -> Vec<Action> {
+pub fn take_actions() -> Vec<(isize, Action)> {
     std::mem::take(&mut *ACTIONS.lock().unwrap())
 }
 
@@ -123,6 +124,9 @@ pub struct Model {
     pub vbar_hwnd: isize,
     pub hbar_hwnd: isize,
     pub columns: Vec<Col>,
+    /// The Users page's list (`userstab_tables`, `TmUsersPageViewWithNpu`, DataGrid "Users"),
+    /// whose child rows are drawn at their user's indent.
+    pub users: bool,
     pub grouped: bool,
     pub groups: Vec<Group>,
     pub items: Vec<Item>,
@@ -143,6 +147,54 @@ pub type Shared = Arc<Mutex<Model>>;
 /// Width of a Name cell's text in the grid's font (Segoe UI 12 DIPs), for the cell's
 /// automation rectangle; measured on demand and cached.
 fn text_width(t: &str) -> f32 {
+    text_width_at(t, 12.0)
+}
+
+/// `t` as DirectUI draws it in `max` DIPs of the grid's font: as is when it fits, else GDI's
+/// `DT_END_ELLIPSIS` cut, the longest prefix that fits with "..." after it.
+pub fn fit_text(t: &str, max: f32) -> std::borrow::Cow<'_, str> {
+    // most cells are short: 12 DIPs is wider than any character of the font
+    if (t.chars().count() as f32) * 12.0 <= max || text_width(t) <= max {
+        return std::borrow::Cow::Borrowed(t);
+    }
+    let chars: Vec<char> = t.chars().collect();
+    let cut = |k: usize| format!("{}...", chars[..k].iter().collect::<String>());
+    let (mut lo, mut hi) = (0usize, chars.len());
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        if text_width(&cut(mid)) <= max {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    std::borrow::Cow::Owned(cut(lo))
+}
+
+/// Width of `t` in the grid's font as DirectUI draws it in `max` DIPs: when longer, GDI's
+/// `DT_END_ELLIPSIS` cut, the longest prefix that fits with "..." after it (trailing spaces
+/// kept: "Console Window and PTY ...").
+fn text_width_trimmed(t: &str, max: f32) -> f32 {
+    let w = text_width(t);
+    if w <= max {
+        return w;
+    }
+    let chars: Vec<char> = t.chars().collect();
+    let with_dots = |k: usize| text_width(&format!("{}...", chars[..k].iter().collect::<String>()));
+    let (mut lo, mut hi) = (0usize, chars.len());
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        if with_dots(mid) <= max {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    with_dots(lo)
+}
+
+/// Width of `t` in Segoe UI at `size` DIPs (the header totals are 16).
+fn text_width_at(t: &str, size: f32) -> f32 {
     use windows::Win32::Graphics::DirectWrite::*;
     static CACHE: Mutex<Option<(IDWriteFactory, IDWriteTextFormat, HashMap<String, f32>)>> = Mutex::new(None);
     let mut g = CACHE.lock().unwrap();
@@ -159,12 +211,17 @@ fn text_width(t: &str) -> f32 {
         }
     }
     let (f, fmt, cache) = g.as_mut().unwrap();
-    if let Some(&w) = cache.get(t) {
+    let key = if size == 12.0 { t.to_string() } else { format!("{size}\u{1}{t}") };
+    if let Some(&w) = cache.get(&key) {
         return w;
     }
     let w16: Vec<u16> = t.encode_utf16().collect();
     let w = unsafe {
-        f.CreateTextLayout(&w16, &*fmt, 10000.0, 100.0).and_then(|l| {
+        // GDI-classic, as the grid draws its text and DirectUI measures it (GDI widths)
+        f.CreateGdiCompatibleTextLayout(&w16, &*fmt, 10000.0, 100.0, 1.0, None, false).and_then(|l| {
+            if size != 12.0 {
+                l.SetFontSize(size, DWRITE_TEXT_RANGE { startPosition: 0, length: w16.len() as u32 })?;
+            }
             let mut m = DWRITE_TEXT_METRICS::default();
             l.GetMetrics(&mut m)?;
             Ok(m.widthIncludingTrailingWhitespace)
@@ -174,7 +231,7 @@ fn text_width(t: &str) -> f32 {
     if cache.len() > 4096 {
         cache.clear();
     }
-    cache.insert(t.to_string(), w);
+    cache.insert(key, w);
     w
 }
 
@@ -229,7 +286,7 @@ struct Provider {
 }
 
 fn queue(a: Action, hwnd: isize) {
-    ACTIONS.lock().unwrap().push(a);
+    ACTIONS.lock().unwrap().push((hwnd, a));
     unsafe {
         let main = GetAncestor(HWND(hwnd as *mut _), GA_ROOT);
         let _ = PostMessageW(Some(main), WM_APP_UIA, WPARAM(0), LPARAM(0));
@@ -273,7 +330,9 @@ impl Model {
                 v
             }
             Node::Group(id) => self.groups.iter().find(|g| g.id == *id).map(|g| g.items.iter().map(|&i| Node::Item(self.items[i].key.clone())).collect()).unwrap_or_default(),
-            // observed: every row has its clipped pane, leaves too
+            // observed: every row has its clipped pane, leaves too; on Users the process rows
+            // under a user have none
+            Node::Item(k) if self.users && self.item(k).is_some_and(|it| it.parent.is_some()) => vec![Node::Details(k.clone())],
             Node::Item(k) if self.index.contains_key(k) => vec![Node::Details(k.clone()), Node::Clipped(k.clone())],
             Node::Item(_) => vec![],
             Node::Details(k) => match self.item(k) {
@@ -318,6 +377,7 @@ impl Model {
 
     fn exists(&self, n: &Node) -> bool {
         match n {
+            Node::Clipped(k) if self.users => self.item(k).is_some_and(|it| it.parent.is_none()),
             Node::Item(k) | Node::Details(k) | Node::Clipped(k) | Node::Icon(k) => self.index.contains_key(k),
             Node::Cell(k, c) => self.index.contains_key(k) && *c < self.columns.len(),
             Node::HeaderItem(id) | Node::HeatTotal(id) => self.columns.iter().any(|c| &c.id == id),
@@ -334,7 +394,19 @@ impl Model {
         let top = self.header_h + 1.0;
         let row = |k: &str| -> Option<(f32, f32)> {
             let it = self.item(k)?;
-            (!it.y.is_nan()).then(|| (top + it.y - self.scroll.1, it.h))
+            if !it.y.is_nan() {
+                return Some((top + it.y - self.scroll.1, it.h));
+            }
+            // observed: a collapsed item's children are laid out upwards from its bottom edge
+            // (the last one on the item's own row, the clipped pane from far above to there)
+            let p = &self.items[it.parent?];
+            if p.y.is_nan() {
+                return None;
+            }
+            let i = self.index.get(k).copied()?;
+            let k_ = p.children.iter().position(|&c| c == i)?;
+            let n = p.children.len();
+            Some((top + p.y + p.h - (n - k_) as f32 * it.h - self.scroll.1, it.h))
         };
         Some(match n {
             Node::Host | Node::Page | Node::Root => (0.0, 0.0, self.size.0, self.size.1),
@@ -343,7 +415,10 @@ impl Model {
                 let c = self.columns.iter().find(|c| &c.id == id)?;
                 let (x0, x1) = (c.x0 - self.scroll.0, c.x1 - self.scroll.0);
                 if matches!(n, Node::HeatTotal(_)) {
-                    (x0, 4.0, x1, 26.0)
+                    // observed: the text's box at the item's right, 5 px in, 26 high from the top
+                    // ("8%" 26 wide, "39%" 35: the 16 px text width plus 4, rounded)
+                    let w = text_width_at(c.total.as_deref().unwrap_or(""), 16.0).ceil() + 4.0;
+                    (x1 - 5.0 - w, 0.0, x1 - 5.0, 26.0)
                 } else {
                     (x0, 0.0, x1, self.header_h)
                 }
@@ -369,18 +444,18 @@ impl Model {
                 let it = self.item(k)?;
                 let (y, h) = row(k)?;
                 let bottom = it.children.iter().rev().filter_map(|&i| row(&self.items[i].key)).next().filter(|_| it.expanded).map_or(y + h, |(cy, ch)| cy + ch);
-                (self.item_left(it) - self.scroll.0, y, self.end() + 1.0 - self.scroll.0, bottom)
+                (self.item_left(it) - self.scroll.0, y, self.right() - self.scroll.0, bottom)
             }
             Node::Details(k) => {
                 let it = self.item(k)?;
                 let (y, h) = row(k)?;
-                (self.item_left(it) + 30.0 - self.scroll.0, y, self.end() + 1.0 - self.scroll.0, y + h)
+                (self.details_left(it) - self.scroll.0, y, self.right() - self.scroll.0, y + h)
             }
             Node::Clipped(k) => {
                 let it = self.item(k)?;
                 let first = it.children.first().and_then(|&i| row(&self.items[i].key))?;
                 let last = it.children.iter().rev().filter_map(|&i| row(&self.items[i].key)).next().unwrap_or(first);
-                (self.item_left(it) + 30.0 - self.scroll.0, first.0, self.end() + 1.0 - self.scroll.0, last.0 + last.1)
+                (self.item_left(it) + 30.0 - self.scroll.0, first.0, self.right() - self.scroll.0, last.0 + last.1)
             }
             // a 16 px column of the row's height, 6 px into Row details on a top-level row
             Node::Icon(k) => {
@@ -398,9 +473,21 @@ impl Model {
                 let col = self.columns.get(*c)?;
                 let (l, r) = if col.id == "TmColFriendlyName" {
                     let l = self.icon_left(it) + 16.0;
-                    let w = text_width(it.cells.get(*c).map(String::as_str).unwrap_or(""));
-                    (l, (l + w.ceil()).min(col.x1 - 18.0).max(l))
-                } else if col.id == "TmColAppStatus" {
+                    let t = it.cells.get(*c).map(String::as_str).unwrap_or("");
+                    if self.users {
+                        // observed on Users: the drawn text, truncated with its ellipsis where
+                        // it is (from 6 px after the icon to 6 px before the column's end), plus
+                        // 12 ("bash.exe" 57, "Application Frame Host" 137, a truncated name 146
+                        // to 162 by its cut)
+                        let avail = (col.x1 - 7.0 - (l + 6.0)).max(0.0);
+                        let w = text_width_trimmed(t, avail) + 12.0;
+                        (l, (l + w.ceil()).max(l))
+                    } else {
+                        // observed: up to 18 px before the column's end
+                        let w = text_width(t);
+                        (l, (l + w.ceil()).min(col.x1 - 18.0).max(l))
+                    }
+                } else if col.id == "TmColAppStatus" || col.id == "TmColUsersStatus" {
                     (col.x0, (col.x1 - 48.0).max(col.x0))
                 } else {
                     (col.x0, (col.x1 - 1.0).max(col.x0))
@@ -410,10 +497,16 @@ impl Model {
             // the leaf as drawn: 22 px at the Status cell's right edge
             Node::StatusIcon(k) => {
                 let (y, h) = row(k)?;
-                let col = self.columns.iter().find(|c| c.id == "TmColAppStatus")?;
+                let col = self.columns.iter().find(|c| c.id == "TmColAppStatus" || c.id == "TmColUsersStatus")?;
                 (col.x1 - self.scroll.0 - 30.0, y, col.x1 - self.scroll.0 - 8.0, y + h)
             }
         })
+    }
+
+    /// The right edge of items and their panes: 1 px past the last column on Processes, at
+    /// it on Users (observed: the user item 627 wide for 627 px of columns).
+    fn right(&self) -> f32 {
+        self.end() + if self.users { 0.0 } else { 1.0 }
     }
 
     /// Total column width (the last column's right edge).
@@ -431,12 +524,20 @@ impl Model {
         d
     }
 
+    /// Observed: 1 px in on Processes, at the list's edge on Users (both with the header
+    /// focused; the original's vary by 1 px with its focus state).
     fn item_left(&self, it: &Item) -> f32 {
-        1.0 + 30.0 * self.depth(it) as f32
+        (if self.users { 0.0 } else { 1.0 }) + 30.0 * self.depth(it) as f32
+    }
+
+    /// "Row details" starts 30 px into its item; a Users child row's at the item's left
+    /// (observed: its icon and name under its user's, item 158, Row details 158, icon 164).
+    fn details_left(&self, it: &Item) -> f32 {
+        self.item_left(it) + if self.users && it.parent.is_some() { 0.0 } else { 30.0 }
     }
 
     fn icon_left(&self, it: &Item) -> f32 {
-        self.item_left(it) + 30.0 + if it.parent.is_none() { 6.0 } else { 0.0 }
+        self.details_left(it) + if it.parent.is_none() || self.users { 6.0 } else { 0.0 }
     }
 
     fn screen_rect(&self, n: &Node) -> UiaRect {
@@ -450,6 +551,8 @@ impl Model {
         let top = self.header_h + 1.0;
         match n {
             Node::Host | Node::Page | Node::Root | Node::Header | Node::HeaderItem(_) | Node::HeatTotal(_) | Node::Grid | Node::VScroll | Node::HScroll => r <= 0.0 || l >= self.size.0,
+            // observed: a collapsed item's clipped pane is offscreen
+            Node::Clipped(k) if self.item(k).is_some_and(|it| !it.expanded) => true,
             _ => b <= top || t >= top + self.view.1 || r <= 0.0 || l >= self.view.0,
         }
     }
@@ -529,8 +632,8 @@ impl IRawElementProviderSimple_Impl for Provider_Impl {
                 Node::Header => s(tm_res::mui(37223)),
                 Node::HeaderItem(id) => s(&m.columns.iter().find(|c| &c.id == id).map(|c| c.name.clone()).unwrap_or_default()),
                 Node::HeatTotal(id) => s(&m.columns.iter().find(|c| &c.id == id).and_then(|c| c.total.clone()).unwrap_or_default()),
-                // Observed "Processes" (the page title), not the UIFILE default 37208.
-                Node::Grid => s(tm_res::s("ProcessesPage_TitleString/Text")),
+                // Observed "Processes" and "Users" (the page titles), not the UIFILE default 37208.
+                Node::Grid => s(tm_res::s(if m.users { "UsersPage_TitleString/Text" } else { "ProcessesPage_TitleString/Text" })),
                 Node::Group(id) => s(&m.groups.iter().find(|g| g.id == *id).map(|g| g.name.clone()).unwrap_or_default()),
                 Node::Item(k) => match (&m.cell_name, m.selected.and_then(|i| m.items.get(i))) {
                     (Some(c), Some(sel)) if &sel.key == k => s(c),
@@ -552,8 +655,8 @@ impl IRawElementProviderSimple_Impl for Provider_Impl {
             },
             UIA_AutomationIdPropertyId => match n {
                 Node::Host => s(""),
-                Node::Page => s("apptab_tables"),
-                Node::Root => s("TmAppPageViewWithNpu"),
+                Node::Page => s(if m.users { "userstab_tables" } else { "apptab_tables" }),
+                Node::Root => s(if m.users { "TmUsersPageViewWithNpu" } else { "TmAppPageViewWithNpu" }),
                 Node::Header => s("TmColumnHeader"),
                 Node::HeaderItem(id) => s(id),
                 Node::HeatTotal(_) => s("HeatMapCumulative"),
@@ -568,7 +671,7 @@ impl IRawElementProviderSimple_Impl for Provider_Impl {
                 Node::HScroll => s("HorizontalScrollBar"),
                 Node::Cell(_, c) => s(match (*c, m.columns.get(*c).map(|x| x.id.as_str())) {
                     (0, Some(id)) => id,
-                    (_, Some("TmColAppStatus")) => "TmColAppStatusText",
+                    (_, Some("TmColAppStatus" | "TmColUsersStatus")) => "TmColAppStatusText",
                     _ => "Text",
                 }),
             },
@@ -1186,12 +1289,12 @@ unsafe extern "system" fn access_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             WM_VSCROLL | WM_HSCROLL | WM_CTLCOLORSCROLLBAR => SendMessageW(GetAncestor(hwnd, GA_ROOT), msg, Some(wp), Some(lp)),
             WM_KEYDOWN | WM_SYSKEYDOWN => {
                 let main = GetAncestor(hwnd, GA_ROOT);
-                let _ = PostMessageW(Some(main), WM_APP_GRID_KEY, wp, LPARAM(0));
+                let _ = PostMessageW(Some(main), WM_APP_GRID_KEY, wp, LPARAM(hwnd.0 as isize));
                 LRESULT(0)
             }
             WM_SETFOCUS | WM_KILLFOCUS => {
                 let main = GetAncestor(hwnd, GA_ROOT);
-                let _ = PostMessageW(Some(main), WM_APP_GRID_FOCUS, WPARAM((msg == WM_SETFOCUS) as usize), LPARAM(0));
+                let _ = PostMessageW(Some(main), WM_APP_GRID_FOCUS, WPARAM((msg == WM_SETFOCUS) as usize), LPARAM(hwnd.0 as isize));
                 LRESULT(0)
             }
             WM_GETDLGCODE => LRESULT((DLGC_WANTARROWS | DLGC_WANTCHARS) as isize),

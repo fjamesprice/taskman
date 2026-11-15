@@ -64,6 +64,12 @@ pub mod cmd {
     pub const UAC_VIRTUALIZATION: u32 = 30454;
     /// Menu 30202 (the Services list): Start, Stop, Restart; then Open Services (30460),
     /// Search online (30422) and Go to details (30432).
+    pub const SEND_MESSAGE: u32 = 30462;
+    pub const SWITCH_USER: u32 = 30463;
+    pub const DISCONNECT: u32 = 30464;
+    pub const SIGN_OFF: u32 = 30465;
+    pub const MANAGE_USER_ACCOUNTS: u32 = 30466;
+    pub const CONNECT: u32 = 30498;
     pub const START_SERVICE: u32 = 30415;
     pub const STOP_SERVICE_LIST: u32 = 30416;
     pub const RESTART_SERVICE: u32 = 30417;
@@ -85,6 +91,8 @@ pub fn item_type(snap: Option<&tm_data::snapshot::Snapshot>, kind: tm_model::vie
             WINDOW | if owner == self_pid { SELF } else { 0 }
         }
         RowKind::Service => SERVICE | if pid.and_then(proc_of).is_some_and(|p| p.name.eq_ignore_ascii_case("svchost.exe")) { SERVICE_HOST } else { 0 },
+        // the own session adds 0x10000000; the grid sets it
+        RowKind::User => 1,
         RowKind::Group | RowKind::Process => {
             let mut f = PROCESS | if kind == RowKind::Group { GROUP } else { 0 };
             if let Some(p) = pid.and_then(proc_of) {
@@ -143,6 +151,42 @@ pub struct RowContext {
     pub efficiency_on: bool,
     pub efficiency_denied: bool,
     pub resource_pct: [bool; 3],
+    /// The row is on the Users page (tab 4): Switch to follows `TmCanSwitchTo`'s tab-4 rule.
+    pub users_page: bool,
+    /// The process has a window in Task Manager's window list (`TmCanSwitchTo` tab 4).
+    pub has_window: bool,
+}
+
+/// What `_IsUserContextMenuEnabled` needs about a user row.
+pub struct UserContext {
+    pub expandable: bool,
+    pub expanded: bool,
+    /// The session Task Manager runs in (item flag 0x10000000).
+    pub own: bool,
+    /// `RunTimeSettings::IsUserAdmin`.
+    pub admin: bool,
+    pub disconnected: bool,
+    /// Fast user switching is allowed and this is not a remote session (`GetSystemMetrics(
+    /// SM_REMOTESESSION)`, `IsUserGuest`, `TmIsFastUserSwitchingEnabled`).
+    pub can_switch: bool,
+}
+
+/// Menu 30211 for a user row (`TmCommandBar::_IsUserContextMenuEnabled` 0x1401a46a0): an item
+/// that is not enabled is removed, except Disconnect on the own session.
+pub fn user_row_state(id: u32, c: &UserContext) -> State {
+    let on = |b: bool| if b { State::SHOW } else { State::HIDE };
+    match id {
+        cmd::EXPAND => on(c.expandable && !c.expanded),
+        cmd::COLLAPSE => on(c.expandable && c.expanded),
+        cmd::SEND_MESSAGE | cmd::SIGN_OFF => on(!c.own && c.admin),
+        cmd::SWITCH_USER => on(!c.own && c.can_switch),
+        cmd::DISCONNECT => {
+            let enable = !c.disconnected && (c.admin || c.own);
+            State { show: enable || c.own, enable, ..State::SHOW }
+        }
+        cmd::CONNECT => on(!c.own),
+        _ => State::SHOW,
+    }
 }
 
 /// `TmCommandBar::_ItemTypeSpecificMenuItemShowCB` + `_PageSpecificMenuItemShowCB` +
@@ -157,6 +201,17 @@ pub fn processes_row_state(id: u32, c: &RowContext) -> State {
         cmd::COLLAPSE => return if c.expandable && c.expanded { State::SHOW } else { State::HIDE },
         // Small view only (`_PageSpecificMenuItemShowCB`, page 8).
         cmd::RUN_NEW_TASK | cmd::ALWAYS_ON_TOP => return State::HIDE,
+        // TmCanSwitchTo, tab 4: a window row; a process with a window (an immersive process
+        // or broker other than Explorer when its UI state says so, inferred to be the same)
+        cmd::SWITCH_TO if c.users_page => {
+            if t & (SELF | SERVICE | 0x800 | 1) != 0 || group {
+                return State::HIDE;
+            }
+            if t & WINDOW != 0 {
+                return State::SHOW;
+            }
+            return if t & PROCESS != 0 && c.has_window { State::SHOW } else { State::HIDE };
+        }
         cmd::SWITCH_TO | cmd::MINIMIZE | cmd::MAXIMIZE => {
             if t & SELF != 0 {
                 return State::HIDE;

@@ -28,6 +28,33 @@ use windows_numerics::Vector2;
 
 /// settings.json `ListSettings` tab id of the Processes list.
 pub const PROCESSES_TAB: u32 = 0;
+/// settings.json `ListSettings` tab id of the Users list.
+pub const USERS_TAB: u32 = 4;
+
+/// Which of the original's DirectUI lists a grid is: the Processes page's, or the Users page's
+/// (the same `AtmView` with the Users columns, `TmUsersPageView[WithNpu]`, one row per
+/// session with the session's processes as its children).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tab {
+    Processes,
+    Users,
+}
+
+impl Tab {
+    pub fn settings_id(self) -> u32 {
+        match self {
+            Tab::Processes => PROCESSES_TAB,
+            Tab::Users => USERS_TAB,
+        }
+    }
+}
+
+fn view_of(tab: Tab, d: &UiData) -> &tm_model::views::ProcessesView {
+    match tab {
+        Tab::Processes => &d.processes,
+        Tab::Users => &d.users,
+    }
+}
 
 /// Header height (observed: 48 px from the command bar to the header's divider line). The
 /// focused header item draws a 1 px border outside its content, so when the focused item is
@@ -84,6 +111,8 @@ struct VRow {
     members: Vec<u32>,
     /// A group of one package's processes.
     package_group: bool,
+    /// A user row's session.
+    session: Option<u32>,
 }
 
 /// The selected row, for its context menu and commands.
@@ -95,6 +124,8 @@ pub struct Selection {
     pub pid: Option<u32>,
     pub hwnd: Option<usize>,
     pub members: Vec<u32>,
+    /// A user row's session.
+    pub session: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -123,6 +154,7 @@ pub struct Outcome {
 }
 
 pub struct Grid {
+    tab: Tab,
     defs: Vec<ColumnDef>,
     cols: Vec<ColumnState>,
     /// Visible catalog indices in display order.
@@ -158,6 +190,9 @@ pub struct Grid {
     /// None is the row itself.
     cell: Option<usize>,
     focused: bool,
+    /// Keyboard cues (`WM_CHANGEUISTATE`): the row focus rectangle shows only after keyboard
+    /// input; observed: none after a click on a row or its chevron until a key is pressed.
+    cues: bool,
     drag: Option<Drag>,
     /// `GroupingOn` (View > Group by type).
     grouping_setting: bool,
@@ -202,14 +237,19 @@ pub struct Grid {
 
 impl Grid {
     #[allow(clippy::too_many_arguments)]
-    pub fn new(gfx: &Gfx, page: &FrameworkElement, parent: windows::Win32::Foundation::HWND, dark: bool, npu: bool, saved: Option<Vec<ColumnState>>, grouping: bool, resource_pct: [bool; 3]) -> Result<Self> {
+    pub fn new(gfx: &Gfx, page: &FrameworkElement, parent: windows::Win32::Foundation::HWND, tab: Tab, dark: bool, npu: bool, saved: Option<Vec<ColumnState>>, grouping: bool, resource_pct: [bool; 3]) -> Result<Self> {
         let find = |n: &str| page.FindName(&windows::core::HSTRING::from(n));
         let host: FrameworkElement = windows::core::Interface::cast(&find("GridHost")?)?;
         let scroller: ScrollViewer = windows::core::Interface::cast(&find("Scroller")?)?;
         let content: Canvas = windows::core::Interface::cast(&find("ScrollContent")?)?;
         let empty_state: FrameworkElement = windows::core::Interface::cast(&find("EmptyState")?)?;
         let surface = Surface::new_opaque(gfx, &host)?;
-        let defs = cols::processes_catalog(npu);
+        let defs = match tab {
+            Tab::Processes => cols::processes_catalog(npu),
+            Tab::Users => cols::users_catalog(npu),
+        };
+        // The Users list has no group headers.
+        let grouping = grouping && tab == Tab::Processes;
         let mut cols = cols::merge_saved(&defs, saved.as_deref());
         // The original greys NPU and NPU engine out of the column menu on a machine without an
         // NPU (flag 0x04000000 in its own ListSettings here) until the GPU monitor reports one
@@ -226,8 +266,10 @@ impl Grid {
             let mut m = access.model.lock().unwrap();
             m.vbar_hwnd = bars.vbar.0 as isize;
             m.hbar_hwnd = bars.hbar.0 as isize;
+            m.users = tab == Tab::Users;
         }
         let mut g = Grid {
+            tab,
             defs,
             cols,
             vis: Vec::new(),
@@ -248,6 +290,7 @@ impl Grid {
             up_at_group: false,
             cell: None,
             focused: false,
+            cues: true,
             drag: None,
             grouping_setting: grouping,
             grouped: grouping && name_sorted,
@@ -275,6 +318,10 @@ impl Grid {
         g.hdr_focus = g.sorted_visible();
         g.set_header_height();
         Ok(g)
+    }
+
+    pub fn tab_kind(&self) -> Tab {
+        self.tab
     }
 
     pub fn scroller(&self) -> &ScrollViewer {
@@ -432,7 +479,7 @@ impl Grid {
     pub fn expand_all(&mut self, expand: bool) {
         if expand {
             if let Some(d) = self.data.clone() {
-                for s in &d.processes.sections {
+                for s in &view_of(self.tab, &d).sections {
                     for (i, r) in s.rows.iter().enumerate() {
                         if s.rows.get(i + 1).is_some_and(|n| n.depth > r.depth) {
                             self.expanded.insert(row_key(r));
@@ -543,6 +590,7 @@ impl Grid {
             pid: r.pid,
             hwnd: r.hwnd,
             members: r.members.clone(),
+            session: r.session,
         })
     }
 
@@ -556,8 +604,9 @@ impl Grid {
 
     fn rebuild(&mut self) {
         let Some(data) = self.data.clone() else { return };
+        let view = view_of(self.tab, &data);
         self.header_totals.clear();
-        for (k, c) in &data.processes.headers {
+        for (k, c) in &view.headers {
             self.header_totals.insert(*k, c.text.clone());
         }
         let needle = self.filter.trim().to_lowercase();
@@ -587,7 +636,7 @@ impl Grid {
         let want_hidden = crate::uia::Access::listening();
         let mut hidden: HashMap<String, Vec<VRow>> = HashMap::new();
         // Rows seen for the first time join the order at its end, in the data's order.
-        for r in data.processes.sections.iter().flat_map(|s| s.rows.iter()) {
+        for r in view.sections.iter().flat_map(|s| s.rows.iter()) {
             let k = row_key(r);
             if !self.order_rank.contains_key(&k) {
                 self.order_rank.insert(k, self.next_rank);
@@ -595,10 +644,10 @@ impl Grid {
             }
         }
         let ranks = std::mem::take(&mut self.order_rank);
-        let rank_of: HashMap<*const Row, u64> = data.processes.sections.iter().flat_map(|s| s.rows.iter()).map(|r| (r as *const Row, ranks.get(&row_key(r)).copied().unwrap_or(u64::MAX))).collect();
+        let rank_of: HashMap<*const Row, u64> = view.sections.iter().flat_map(|s| s.rows.iter()).map(|r| (r as *const Row, ranks.get(&row_key(r)).copied().unwrap_or(u64::MAX))).collect();
         let rank = |r: &Row| rank_of.get(&(r as *const Row)).copied().unwrap_or(u64::MAX);
         let by = |a: &Row, b: &Row| compare_rows(a, b, sort_cell, asc).then_with(|| rank(a).cmp(&rank(b)));
-        for sec in &data.processes.sections {
+        for sec in &view.sections {
             let mut items = top_items(&sec.rows);
             items.sort_by(|a, b| by(a.0, b.0));
             let mut sec_rows = Vec::new();
@@ -617,6 +666,16 @@ impl Grid {
                 // A filter that matches only children opens the parent.
                 let expanded = expandable && (self.expanded.contains(&key) || (!needle.is_empty() && !top_match));
                 let mut vr = self.vrow(top, key, 0, expandable, expanded, &ctx, &paths);
+                // observed: under a filter a user's count is its matching processes
+                // (`_AtmUpdateUsersChildren` -> `UpdateChildCount` with the visible children)
+                if top.kind == RowKind::User && !needle.is_empty() && !child_match.is_empty() {
+                    let n = child_match.len();
+                    let base = match vr.cells[0].rsplit_once(" (") {
+                        Some((b, c)) if c.ends_with(')') && c[..c.len() - 1].chars().all(|d| d.is_ascii_digit()) => b.to_string(),
+                        _ => vr.cells[0].clone(),
+                    };
+                    vr.cells[0] = if n > 1 { format!("{base} ({n})") } else { base };
+                }
                 if top.kind == RowKind::Group {
                     vr.efficiency = children.iter().any(|c| c.cells.get("Status").is_some_and(|s| s.text == eco));
                     vr.suspended = children.iter().any(|c| c.cells.get("Status").is_some_and(|s| s.text == tm_res::mui(32212)));
@@ -664,6 +723,7 @@ impl Grid {
                     hwnd: None,
                     members: Vec::new(),
                     package_group: false,
+                    session: None,
                 });
             }
             out.extend(sec_rows);
@@ -680,7 +740,7 @@ impl Grid {
                     b.1.push(r);
                 }
             }
-            let rows_by_key: HashMap<String, &Row> = data.processes.sections.iter().flat_map(|s| s.rows.iter()).filter(|r| r.depth == 0).map(|r| (row_key(r), r)).collect();
+            let rows_by_key: HashMap<String, &Row> = view.sections.iter().flat_map(|s| s.rows.iter()).filter(|r| r.depth == 0).map(|r| (row_key(r), r)).collect();
             blocks.sort_by(|a, b| match (rows_by_key.get(&a.1[0].key), rows_by_key.get(&b.1[0].key)) {
                 (Some(x), Some(y)) => by(x, y),
                 _ => a.0.cmp(&b.0),
@@ -702,7 +762,7 @@ impl Grid {
                 }
             }
         }
-        let live: HashSet<String> = data.processes.sections.iter().flat_map(|s| s.rows.iter()).map(row_key).collect();
+        let live: HashSet<String> = view.sections.iter().flat_map(|s| s.rows.iter()).map(row_key).collect();
         for (k, v) in ranks {
             if live.contains(&k) && !new_ranks.contains_key(&k) {
                 new_ranks.insert(k, n + v);
@@ -725,6 +785,12 @@ impl Grid {
             .chain(hidden.values().flatten())
             .filter(|r| r.kind == VKind::Item)
             .map(|r| {
+                // a user row is item type 1, with 0x10000000 for the own session (observed id
+                // "268435457:1")
+                if r.row_kind == RowKind::User {
+                    let own = r.session.is_some_and(|id| data.snap.sessions.iter().any(|s| s.id == id && s.current));
+                    return (r.key.clone(), 1 | if own { 0x1000_0000 } else { 0 });
+                }
                 let pid = match r.row_kind {
                     RowKind::Group => r.members.first().copied(),
                     _ => r.pid,
@@ -814,6 +880,7 @@ impl Grid {
             .collect();
         let icon_pid = match r.kind {
             RowKind::Group => r.icon_pid.or(r.members.first().copied()),
+            RowKind::User => None,
             _ => r.pid,
         };
         // a package group is immersive: its root's package logo whatever the root's own icon
@@ -822,9 +889,14 @@ impl Grid {
             Some(l) if r.package_group => l.clone(),
             _ => key.clone(),
         });
+        // a user row shows the account picture (`_SetSessionIcon`)
+        let icon = match r.kind {
+            RowKind::User => r.session.and_then(|id| self.data.as_ref()?.snap.sessions.iter().find(|s| s.id == id).map(|s| format!("{}{}", crate::gfx::USER, s.sid))),
+            _ => icon,
+        };
         let efficiency = r.cells.get("Status").is_some_and(|c| c.text == tm_res::mui(36016));
         let suspended = r.cells.get("Status").is_some_and(|c| c.text == tm_res::mui(32212));
-        VRow { key, kind: VKind::Item, row_kind: r.kind, depth, expandable, expanded, cells, heat, icon, efficiency, suspended, pid: r.pid, hwnd: r.hwnd, members: r.members.clone(), package_group: r.package_group }
+        VRow { key, kind: VKind::Item, row_kind: r.kind, depth, expandable, expanded, cells, heat, icon, efficiency, suspended, pid: r.pid, hwnd: r.hwnd, members: r.members.clone(), package_group: r.package_group, session: r.session }
     }
 
     /// The Status cell's glyph, its (light, dark) color, and the strings for its automation
@@ -1074,6 +1146,7 @@ impl Grid {
             let id = match r.row_kind {
                 RowKind::Window => r.hwnd.unwrap_or(0) as u64,
                 RowKind::Group => 0xFFFF_FFFF_0000_0000 | self.group_ids.get(&r.key).copied().unwrap_or(0),
+                RowKind::User => r.session.unwrap_or(0) as u64,
                 _ => r.pid.unwrap_or(0) as u64,
             };
             let parent = if r.depth > 0 { last_top } else { None };
@@ -1090,7 +1163,9 @@ impl Grid {
                 expanded: r.expanded,
                 y: laid.map_or(f32::NAN, |i| self.row_y[i]),
                 h: laid.map_or(ROW_H, |i| self.row_y[i + 1] - self.row_y[i]),
-                row: shown.len(),
+                // observed: a hidden child's cells give its place among all the rows (201 for a
+                // collapsed user's 201st process)
+                row: if laid.is_some() { shown.len() } else { idx },
                 // TmStatusIcon's help: 39012 on a group row, 39013 on a process
                 status_icon: self.status_glyph(r).map(|(_, _, name, help)| (tm_res::mui(name).to_string(), tm_res::mui(if r.row_kind == RowKind::Group { help } else { help + 1 }).to_string())),
             });
@@ -1268,21 +1343,23 @@ impl Grid {
     /// Selects the row, or toggles it when the chevron was hit.
     pub fn pointer_pressed(&mut self, x: f32, y: f32) -> Outcome {
         let mut o = Outcome::default();
+        if self.cues {
+            self.cues = false;
+            self.dirty = true;
+        }
+        let hit = self.row_hit(x, y).filter(|&i| self.rows[i].kind != VKind::Section);
+        // observed (Users, the same AtmView): a click on the chevron selects the item as well
+        let chevron_hit = hit.is_some_and(|i| self.rows[i].expandable && x - self.scroll_x.min(0.0) < ICON_X + self.rows[i].depth as f32 * INDENT);
         self.leave_header();
         // observed: a click beyond the last column focuses the list and keeps the selection
-        let Some(i) = self.row_hit(x, y) else { return o };
-        if self.rows[i].kind == VKind::Section {
-            return o;
-        }
+        let Some(i) = hit else { return o };
         self.set_cell(None);
-        let r = &self.rows[i];
-        let chevron_hit = r.expandable && x - self.scroll_x.min(0.0) < ICON_X + r.depth as f32 * INDENT;
+        let key = self.rows[i].key.clone();
         if chevron_hit {
             self.toggle(i);
-            return o;
         }
-        o.selection_changed = self.selected.as_deref() != Some(&r.key);
-        self.selected = Some(r.key.clone());
+        o.selection_changed = self.selected.as_deref() != Some(&key);
+        self.selected = Some(key);
         self.dirty = true;
         if o.selection_changed {
             self.selection_event();
@@ -1293,6 +1370,8 @@ impl Grid {
     /// Right-click on a row: select it and ask for its menu.
     pub fn right_tapped(&mut self, x: f32, y: f32) -> Outcome {
         let mut o = self.pointer_pressed(x.max(ICON_X + 1.0), y);
+        // observed (Users): the row's focus rectangle shows behind its menu
+        self.cues = true;
         o.row_menu = self.has_selection();
         o
     }
@@ -1521,6 +1600,10 @@ impl Grid {
     /// Up/Down/PageUp/PageDown/Home/End move the selection, Right/Left expand/collapse, Up
     /// from the first row enters the header. Returns what changed.
     pub fn key(&mut self, vk: u16) -> Outcome {
+        if !self.cues {
+            self.cues = true;
+            self.dirty = true;
+        }
         use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_END, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SPACE, VK_UP};
         let mut o = Outcome::default();
         let k = windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY(vk);
@@ -1567,6 +1650,10 @@ impl Grid {
                     self.up_at_group = true;
                     return o;
                 }
+                // observed on Users (no group header): Up on the first row does nothing
+                if cur.is_some() && cur == first_item && self.tab == Tab::Users {
+                    return o;
+                }
                 if cur.is_none() || cur == first_item {
                     self.hdr_focus = self.sorted_visible().or(Some(0));
                     self.hdr_mouse = false;
@@ -1580,6 +1667,8 @@ impl Grid {
             VK_PRIOR => cur.map(|c| c as isize - page).unwrap_or(0),
             // observed: Home and End land on the first and last process rows, past the group
             // headers
+            // on Users Home skips the user rows too (observed: the first process under the user)
+            VK_HOME if self.tab == Tab::Users => self.rows.iter().position(|r| r.row_kind == RowKind::Process).or_else(|| self.rows.iter().position(|r| r.kind == VKind::Item)).unwrap_or(0) as isize,
             VK_HOME => self.rows.iter().position(|r| r.kind == VKind::Item).unwrap_or(0) as isize,
             VK_END => self.rows.iter().rposition(|r| r.kind == VKind::Item).unwrap_or(self.rows.len() - 1) as isize,
             VK_RIGHT => {
@@ -1636,7 +1725,8 @@ impl Grid {
         }
         o.selection_changed = cur != Some(t);
         // Moving to another row leaves the cells; Left to the parent keeps the Name cell.
-        let keep = if k == VK_LEFT { self.cell.filter(|&i| i == 0) } else { None };
+        // Observed on Users: from a process row without a focused cell too.
+        let keep = if k == VK_LEFT { if self.tab == Tab::Users { Some(0) } else { self.cell.filter(|&i| i == 0) } } else { None };
         self.cell = None;
         self.selected = Some(self.rows[t].key.clone());
         self.ensure_visible(t);
@@ -1717,6 +1807,11 @@ impl Grid {
         let name = self.cell.and_then(|c| {
             let ci = *self.vis.get(c)?;
             let r = self.rows.iter().find(|r| Some(&r.key) == self.selected.as_ref())?;
+            // observed: a user row's empty Status cell is named by its header alone ("Status"),
+            // a process row's "Status, "
+            if r.row_kind == RowKind::User && r.cells[ci].is_empty() {
+                return Some(tm_res::mui(self.defs[ci].header).to_string());
+            }
             Some(format!("{}, {}", tm_res::mui(self.defs[ci].header), r.cells[ci]))
         });
         let key = self.selected.clone();
@@ -1901,7 +1996,8 @@ impl Grid {
                     let cell = &r.cells[ci];
                     if ci == 0 {
                         let l = l + dy;
-                        let indent = r.depth as f32 * INDENT;
+                        // observed: a Users child row's icon and name stay under its user's
+                        let indent = if s.tab == Tab::Users { 0.0 } else { r.depth as f32 * INDENT };
                         if r.expandable {
                             // observed: ChevronRightSmall / ChevronDownSmall at 12 px with
                             // grayscale antialiasing (the pixel pattern matches exactly)
@@ -1914,23 +2010,27 @@ impl Grid {
                         }
                         if let Some(path) = r.icon.as_deref() {
                             if let Some(bmp) = icons.get(if r.row_kind == RowKind::Service { "" } else { path }, icon_px) {
-                                let ix = (l + ICON_X + indent).round();
-                                let iy = (y + (rh - 16.0) / 2.0).round();
+                                // observed on Users: the icon stays put when its row has the
+                                // focus (the text moves 1 px right and down)
+                                let still = if s.tab == Tab::Users { dy } else { 0.0 };
+                                let ix = (l - still + ICON_X + indent).round();
+                                let iy = (y - still + (rh - 16.0) / 2.0).round();
                                 dc.DrawBitmap(&bmp, Some(&rect(ix, iy, ix + 16.0, iy + 16.0)), 1.0, D2D1_INTERPOLATION_MODE_LINEAR, None, None);
                             }
                         }
                         set(pal.text);
-                        utf16(cell, &mut text);
-                        dc.DrawText(&text, &f_left, &rect(l + TEXT_X + indent, ty, rr - PAD, tb), &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+                        // DirectUI's DT_END_ELLIPSIS cut, "..." after the longest prefix that fits
+                        utf16(&crate::uia::fit_text(cell, rr - PAD - (l + TEXT_X + indent)), &mut text);
+                        dc.DrawText(&text, &f_left, &rect(l + TEXT_X + indent, ty, rr - PAD, tb), &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_GDI_CLASSIC);
                         continue;
                     }
                     let status = def.cell == "Status";
                     if !cell.is_empty() {
                         let lvl = if r.heat[ci].is_nan() { 0 } else { heat_level(r.heat[ci], def.cell == "Memory") };
                         set(if lvl >= 4 { pal.heat_text_strong } else if status { pal.text_secondary } else { pal.text });
-                        utf16(cell, &mut text);
+                        utf16(&crate::uia::fit_text(cell, rr - PAD - (l + PAD + 1.0)), &mut text);
                         let f = if def.left_aligned() { &f_left } else { &f_right };
-                        dc.DrawText(&text, f, &rect(l + PAD + 1.0, ty, rr - PAD, tb), &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+                        dc.DrawText(&text, f, &rect(l + PAD + 1.0, ty, rr - PAD, tb), &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_GDI_CLASSIC);
                     }
                     if let Some((glyph, (light, dark), _, _)) = s.status_glyph(r).filter(|_| status) {
                         // The glyph at the right edge of the Status cell (observed for the leaf).
@@ -1940,16 +2040,18 @@ impl Grid {
                     }
                 }
             }
-            // Column separators through the rows, on each column's last pixel.
+            // Column separators through the rows, on each column's last pixel; observed: not
+            // below the last row (the Users list with one row).
             set(pal.divider);
+            let rows_end = h.min(top + s.row_y.last().copied().unwrap_or(0.0) - sy);
             // observed: one after the last column as well
             for v in 1..=s.vis.len() {
                 let x = (xs[v] - sx).floor() + 0.5;
-                if x > 0.0 && x < w {
-                    dc.DrawLine(Vector2 { X: x, Y: top }, Vector2 { X: x, Y: h }, &brush, 1.0, None);
+                if x > 0.0 && x < w && rows_end > top {
+                    dc.DrawLine(Vector2 { X: x, Y: top }, Vector2 { X: x, Y: rows_end }, &brush, 1.0, None);
                 }
             }
-            if let Some(fr) = focus_rect {
+            if let Some(fr) = focus_rect.filter(|_| s.cues) {
                 set(pal.focus);
                 dc.DrawRectangle(&fr, &brush, 1.0, None);
             }
@@ -2139,6 +2241,7 @@ pub fn row_key(r: &Row) -> String {
         RowKind::Process => format!("p:{}", r.pid.unwrap_or(0)),
         RowKind::Window => format!("w:{}", r.hwnd.unwrap_or(0)),
         RowKind::Service => format!("s:{}:{}", r.pid.unwrap_or(0), name_of(r)),
+        RowKind::User => format!("u:{}", r.session.unwrap_or(0)),
     }
 }
 

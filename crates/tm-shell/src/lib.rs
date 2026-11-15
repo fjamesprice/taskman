@@ -18,6 +18,7 @@ pub mod perfuia;
 pub mod profile;
 pub mod scale;
 pub mod scrollbars;
+pub mod sendmsg;
 pub mod shell;
 pub mod svcctl;
 pub mod theme;

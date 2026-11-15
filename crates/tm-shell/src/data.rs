@@ -97,6 +97,8 @@ pub struct UiData {
     pub details: Vec<Row>,
     /// The Services rows (only while the Services page shows; `services::set_all_wanted`).
     pub services: Vec<Row>,
+    /// The Users rows (only while the Users page shows; `sessions::set_wanted`).
+    pub users: ProcessesView,
     pub history: History,
     /// False when the sample was taken while no list page was shown: `processes` and
     /// `details` are then empty (see `DataPump::set_lists_wanted`).
@@ -132,8 +134,9 @@ impl DataPump {
             let has_views = w2.load(Ordering::Acquire);
             let (processes, details) = if has_views { build_views(&snap, self_pid, nf) } else { (ProcessesView::default(), Vec::new()) };
             let services = if snap.all_services.is_empty() { Vec::new() } else { views::services_rows(&snap) };
+            let users = if snap.sessions.is_empty() { ProcessesView::default() } else { views::users_view(&snap, nf) };
             record(&mut history, &snap);
-            let data = UiData { snap: snap.clone(), processes, details, services, history: history.clone(), has_views, build_us: t0.elapsed().as_micros() as u64 };
+            let data = UiData { snap: snap.clone(), processes, details, services, users, history: history.clone(), has_views, build_us: t0.elapsed().as_micros() as u64 };
             *l2.lock().unwrap() = Some(Arc::new(data));
             let h = h2.load(Ordering::Acquire);
             if h != 0 {
@@ -155,7 +158,7 @@ impl DataPump {
     pub fn with_views(&self, d: &UiData) -> Arc<UiData> {
         let t0 = std::time::Instant::now();
         let (processes, details) = build_views(&d.snap, self.self_pid, &NumberFormat::from_user_locale());
-        Arc::new(UiData { snap: d.snap.clone(), processes, details, services: d.services.clone(), history: d.history.clone(), has_views: true, build_us: t0.elapsed().as_micros() as u64 })
+        Arc::new(UiData { snap: d.snap.clone(), processes, details, services: d.services.clone(), users: d.users.clone(), history: d.history.clone(), has_views: true, build_us: t0.elapsed().as_micros() as u64 })
     }
 
     /// Where to post `WM_APP_DATA`. Data that arrived earlier is picked up by `take`.

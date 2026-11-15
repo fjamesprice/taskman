@@ -190,6 +190,10 @@ enum Ev {
     ResourceMonitor,
     /// A Services command bar button (the row menu's command id).
     ServiceCmd(u32),
+    /// A Users command bar button (the row menu's command id).
+    UserCmd(u32),
+    /// The Disconnect or Sign off confirmation was accepted: (command, session).
+    UserConfirmed(u32, u32),
     Rendering,
 }
 
@@ -448,6 +452,7 @@ pub fn run(cfg: Config) -> Result<i32> {
     ] {
         settings_vm.set_bool(name, settings.get_bool(key).unwrap_or(dflt));
     }
+    tm_data::sessions::set_full_name(settings.get_bool(keys::SHOW_FULL_ACCOUNT_NAME).unwrap_or(false));
     // observed defaults: only "Abort if insufficient memory" is checked (the options are phase 7)
     for (name, on) in [("LkdAbortIfMemoryInsufficient", true), ("LkdCaptureHypervisorPages", false), ("LkdIncludeNonEssentialPages", false), ("LkdCaptureUserPages", false)] {
         settings_vm.set_bool(name, on);
@@ -1028,7 +1033,7 @@ impl Shell {
                 let npu = tm_data::features::Features::read().npu.enabled;
                 let pct = [keys::MEMORY_AS_PERCENTAGE, keys::DISK_AS_PERCENTAGE, keys::NETWORK_AS_PERCENTAGE].map(|k| self.settings.get_bool(k).unwrap_or(false));
                 let grouping = self.settings.get_bool(keys::GROUPING_ON).unwrap_or(true);
-                let g = Grid::new(&self.gfx, &root, self.hwnd, self.mode == Mode::Dark, npu, self.settings.list_columns(crate::grid::PROCESSES_TAB), grouping, pct)?;
+                let g = Grid::new(&self.gfx, &root, self.hwnd, crate::grid::Tab::Processes, self.mode == Mode::Dark, npu, self.settings.list_columns(crate::grid::PROCESSES_TAB), grouping, pct)?;
                 wire_grid_page(p, &root, &g)?;
                 {
                     let group: ToggleMenuFlyoutItem = find(&root, "ProcessesPage_View_GroupByTypeOption")?;
@@ -1045,6 +1050,28 @@ impl Shell {
                         post(Ev::ExpandAll(false));
                         Ok(())
                     }))?;
+                }
+                Content::Grid(g)
+            }
+            PageId::Users => {
+                // The original's Users page is the Processes page's DirectUI AtmView with the
+                // Users columns (`TmUsersPageViewWithNpu`).
+                let npu = tm_data::features::Features::read().npu.enabled;
+                let pct = [keys::MEMORY_AS_PERCENTAGE, keys::DISK_AS_PERCENTAGE, keys::NETWORK_AS_PERCENTAGE].map(|k| self.settings.get_bool(k).unwrap_or(false));
+                let g = Grid::new(&self.gfx, &root, self.hwnd, crate::grid::Tab::Users, self.mode == Mode::Dark, npu, self.settings.list_columns(crate::grid::USERS_TAB), false, pct)?;
+                wire_grid_page(p, &root, &g)?;
+                for (name, c) in [
+                    ("UsersPage_DisconnectUserButton", menus::cmd::DISCONNECT),
+                    ("UsersPage_ManageUserAccountsButton", menus::cmd::MANAGE_USER_ACCOUNTS),
+                    ("TaskManager_OpenFileLocationButton", menus::cmd::OPEN_FILE_LOCATION),
+                    ("TaskManager_SearchOnlineButton", menus::cmd::SEARCH_ONLINE),
+                ] {
+                    if let Ok(b) = find::<ButtonBase>(&root, name) {
+                        b.Click(&RoutedEventHandler::new(move |_, _| {
+                            post(Ev::UserCmd(c));
+                            Ok(())
+                        }))?;
+                    }
                 }
                 Content::Grid(g)
             }
@@ -1220,7 +1247,9 @@ impl Shell {
         // Only the Services page lists every service (see services::set_all_wanted); it gets a
         // sample right away instead of showing the rows of its last visit until the next one.
         tm_data::services::set_all_wanted(p == PageId::Services);
-        if p == PageId::Services {
+        // Likewise the sessions, for the Users page.
+        tm_data::sessions::set_wanted(p == PageId::Users);
+        if matches!(p, PageId::Services | PageId::Users) {
             self.pump.refresh_now();
         }
         // AtmDashboard::OnNavigateTo -> OnWindowResize, before the page's next data.
@@ -1365,6 +1394,13 @@ impl Shell {
 
     fn update_commands(&mut self) {
         let Some(p) = self.current else { return };
+        if p == PageId::Users {
+            // UsersPage_CommandBarUpdate(sel, sel, sel): Disconnect, Open file location and
+            // Search online follow whether any row is selected.
+            let sel = self.grid_mut(p).is_some_and(|g| g.has_selection());
+            self.page_vm.set_bool("HasSelection", sel);
+            return;
+        }
         if p == PageId::Services {
             // ServicesPage_CommandBarUpdate(start, stop, restart, see details, search online)
             let st = service_set_state(&self.service_selection());
@@ -1999,7 +2035,13 @@ impl Shell {
             }
             "MinimizeOnUse" => self.settings.set_bool(keys::MINIMIZE_ON_USE, vm::as_bool(v).unwrap_or(true)),
             "HideWhenMinimized" => self.settings.set_bool(keys::HIDE_WHEN_MIN, vm::as_bool(v).unwrap_or(false)),
-            "ShowFullAccountName" => self.settings.set_bool(keys::SHOW_FULL_ACCOUNT_NAME, vm::as_bool(v).unwrap_or(false)),
+            "ShowFullAccountName" => {
+                // RefreshAllUserNames
+                let on = vm::as_bool(v).unwrap_or(false);
+                self.settings.set_bool(keys::SHOW_FULL_ACCOUNT_NAME, on);
+                tm_data::sessions::set_full_name(on);
+                self.pump.refresh_now();
+            }
             "ShowHistory" => self.settings.set_bool(keys::APP_HISTORY_SHOW_ALL, vm::as_bool(v).unwrap_or(true)),
             "ShowEcoModeDialog" => self.settings.set_bool(keys::SHOW_ECO_MODE_DIALOG, vm::as_bool(v).unwrap_or(true)),
             _ => {}
@@ -2258,6 +2300,15 @@ impl Shell {
                 }
             }
             Ev::ServiceCmd(c) => self.service_command(c),
+            Ev::UserCmd(c) => self.user_command(c),
+            Ev::UserConfirmed(c, session) => unsafe {
+                // DisconnectUser / LogoffUser (WTSDisconnectSession, WTSLogoffSession, no wait)
+                use windows::Win32::System::RemoteDesktop::{WTSDisconnectSession, WTSLogoffSession, WTS_CURRENT_SERVER_HANDLE};
+                let r = if c == menus::cmd::DISCONNECT { WTSDisconnectSession(Some(WTS_CURRENT_SERVER_HANDLE), session, false) } else { WTSLogoffSession(Some(WTS_CURRENT_SERVER_HANDLE), session, false) };
+                if let Err(e) = r {
+                    log!("user command {c} on session {session} failed: {e:?}");
+                }
+            },
             Ev::IslandBoundary(forward) => {
                 use tm_xaml::Windows::UI::Xaml::Controls::Control;
                 // Tab from the search box's second stop (last in the clone's tree) goes on to
@@ -2448,14 +2499,28 @@ impl Shell {
 
     /// Actions UI Automation clients asked for.
     fn uia_actions(&mut self) {
-        for a in crate::uia::take_actions() {
+        for (h, a) in crate::uia::take_actions() {
+            let p = self.grid_page_of(h).unwrap_or(PageId::Processes);
             let mut out = Outcome::default();
-            if let Some(g) = self.grid_mut(PageId::Processes) {
+            if let Some(g) = self.grid_mut(p) {
                 out = g.uia_action(a);
             }
             self.update_commands();
-            self.grid_outcome(PageId::Processes, out);
+            self.grid_outcome(p, out);
         }
+    }
+
+    /// The grid page whose UI Automation host window is `h`.
+    fn grid_page_of(&self, h: isize) -> Option<PageId> {
+        self.pages.iter().find_map(|(id, pg)| match &pg.content {
+            Content::Grid(g) if g.focus_window().0 as isize == h => Some(*id),
+            _ => None,
+        })
+    }
+
+    /// The current page when it is a grid page.
+    fn cur_grid_page(&self) -> Option<PageId> {
+        self.current.filter(|p| matches!(self.pages.get(p).map(|pg| &pg.content), Some(Content::Grid(_))))
     }
 
     fn details(&mut self) -> Option<&mut DetailsList> {
@@ -2597,6 +2662,8 @@ impl Shell {
             efficiency_on: proc_.is_some_and(tm_model::views::is_efficiency_mode),
             efficiency_denied: false,
             resource_pct: [false; 3],
+            users_page: false,
+            has_window: false,
         };
         let id = if t & menus::item::RESTARTABLE != 0 { 30218 } else { 30200 };
         let Some(menu) = tm_res::menu(id) else { return };
@@ -2675,8 +2742,8 @@ impl Shell {
     /// Persists column changes and shows the menus a grid event asked for.
     fn grid_outcome(&mut self, p: PageId, o: Outcome) {
         if o.columns_changed {
-            if let Some(cols) = self.grid_mut(p).map(|g| g.columns().to_vec()) {
-                self.settings.set_list_columns(crate::grid::PROCESSES_TAB, &cols);
+            if let Some((tab, cols)) = self.grid_mut(p).map(|g| (g.tab_kind().settings_id(), g.columns().to_vec())) {
+                self.settings.set_list_columns(tab, &cols);
                 self.save_settings();
             }
         }
@@ -2707,6 +2774,10 @@ impl Shell {
     /// 30209 for window rows, 30210 for service rows.
     fn row_menu(&mut self, p: PageId) {
         let Some(sel) = self.grid_mut(p).and_then(|g| g.selection_info()) else { return };
+        if sel.kind == tm_model::views::RowKind::User {
+            self.user_menu(p, &sel);
+            return;
+        }
         let t = self.item_type(sel.kind, sel.pid.or(sel.members.first().copied()), sel.hwnd);
         let proc_ = sel.pid.and_then(|pid| self.data.as_ref().and_then(|d| d.snap.processes.iter().find(|q| q.pid == pid)));
         let ctx = menus::RowContext {
@@ -2717,6 +2788,8 @@ impl Shell {
             efficiency_on: proc_.is_some_and(tm_model::views::is_efficiency_mode),
             efficiency_denied: false,
             resource_pct: self.grid_mut(p).map(|g| g.resource_pct()).unwrap_or_default(),
+            users_page: p == PageId::Users,
+            has_window: sel.pid.is_some_and(|pid| self.data.as_ref().is_some_and(|d| tm_model::views::task_manager_windows(&d.snap.windows).contains_key(&pid))),
         };
         let id = match sel.kind {
             tm_model::views::RowKind::Window => 30209,
@@ -2731,9 +2804,91 @@ impl Shell {
         }
     }
 
+    /// Menu 30211 for a user row.
+    fn user_menu(&mut self, p: PageId, sel: &crate::grid::Selection) {
+        let snap = self.data.as_ref().map(|d| d.snap.clone());
+        let session = sel.session.and_then(|id| snap.as_ref()?.sessions.iter().find(|s| s.id == id).cloned());
+        let ctx = menus::UserContext {
+            expandable: sel.expandable,
+            expanded: sel.expanded,
+            own: session.as_ref().is_some_and(|s| s.current),
+            admin: snap.as_ref().is_some_and(|s| s.is_admin),
+            disconnected: session.as_ref().is_some_and(|s| s.state == tm_data::sessions::STATE_DISCONNECTED),
+            can_switch: fast_user_switching(),
+        };
+        let Some(menu) = tm_res::menu(30211) else { return };
+        let m = menus::build(&menu, &|c| menus::user_row_state(c, &ctx), &|_| true, &[menus::cmd::EXPAND, menus::cmd::COLLAPSE]);
+        let c = menus::track(self.hwnd, m);
+        if c != 0 {
+            self.command(p, c);
+        }
+    }
+
+    /// A Users command on the selected row (`WdcUserMonitor::AtmOnProcessCommand`: the user
+    /// commands act on user rows only; Open file location and Search online on process rows).
+    fn user_command(&mut self, c: u32) {
+        use menus::cmd;
+        let sel = self.grid_mut(PageId::Users).and_then(|g| g.selection_info());
+        match c {
+            cmd::MANAGE_USER_ACCOUNTS => manage_user_accounts(),
+            cmd::DISCONNECT | cmd::SIGN_OFF | cmd::SEND_MESSAGE | cmd::SWITCH_USER | cmd::CONNECT => {
+                let Some(id) = sel.as_ref().filter(|s| s.kind == tm_model::views::RowKind::User).and_then(|s| s.session) else { return };
+                match c {
+                    cmd::DISCONNECT | cmd::SIGN_OFF => self.confirm_user_command(c, id),
+                    cmd::SWITCH_USER => unsafe {
+                        // SwitchUser: connect the session to the console
+                        let _ = windows::Win32::System::RemoteDesktop::WTSConnectSessionW(id, u32::MAX, windows::core::w!(""), true);
+                    },
+                    cmd::SEND_MESSAGE => crate::sendmsg::show(self.hwnd, id),
+                    _ => log!("Connect to session {id} is not implemented (needs the user's password)"),
+                }
+            }
+            _ => self.command(PageId::Users, c),
+        }
+    }
+
+    /// The confirmation the original shows before disconnecting or signing out a user
+    /// (`DialogView::ShowDialog`: DialogPage_DisconnectDialog, DialogPage_LogoffDialog).
+    fn confirm_user_command(&mut self, c: u32, session: u32) {
+        let r = (|| -> Result<()> {
+            let disconnect = c == menus::cmd::DISCONNECT;
+            let (title, text, primary, close) = if disconnect {
+                ("DialogPage_DisconnectDialogTitle/Text", None, "DialogPage_DisconnectDialog/PrimaryButtonText", "DialogPage_DisconnectDialog/CloseButtonText")
+            } else {
+                ("DialogPage_LogoffDialogTitle/Text", Some("DialogPage_LogoffDialogText/Text"), "DialogPage_LogoffDialog/PrimaryButtonText", "DialogPage_LogoffDialog/CloseButtonText")
+            };
+            let esc = |k: &str| tm_res::s(k).replace('&', "&amp;").replace('<', "&lt;").replace('"', "&quot;");
+            let body = text.map(|t| format!(r#"<TextBlock Text="{}" TextWrapping="Wrap" />"#, esc(t))).unwrap_or_default();
+            let src = format!(
+                r#"<ContentDialog xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" Title="{}" PrimaryButtonText="{}" CloseButtonText="{}">{body}</ContentDialog>"#,
+                esc(title),
+                esc(primary),
+                esc(close)
+            );
+            let dlg: tm_xaml::Windows::UI::Xaml::Controls::ContentDialog = XamlReader::Load(&HSTRING::from(src))?.cast()?;
+            dlg.cast::<UIElement>()?.SetXamlRoot(&self.root.XamlRoot()?)?;
+            dlg.cast::<FrameworkElement>()?.SetRequestedTheme(element_theme(self.mode))?;
+            let op = dlg.ShowAsync()?;
+            op.SetCompleted(&windows_future::AsyncOperationCompletedHandler::new(move |op: Ref<windows_future::IAsyncOperation<tm_xaml::Windows::UI::Xaml::Controls::ContentDialogResult>>, _| {
+                if op.as_ref().and_then(|o| o.GetResults().ok()) == Some(tm_xaml::Windows::UI::Xaml::Controls::ContentDialogResult::Primary) {
+                    post(Ev::UserConfirmed(c, session));
+                }
+                Ok(())
+            }))?;
+            Ok(())
+        })();
+        if let Err(e) = r {
+            log!("user dialog failed: {e:?}");
+        }
+    }
+
     /// Runs a menu command on the selected row of page `p`.
     fn command(&mut self, p: PageId, c: u32) {
         use menus::cmd;
+        if p == PageId::Users && matches!(c, cmd::DISCONNECT | cmd::SIGN_OFF | cmd::SEND_MESSAGE | cmd::SWITCH_USER | cmd::CONNECT | cmd::MANAGE_USER_ACCOUNTS) {
+            self.user_command(c);
+            return;
+        }
         let sel = self.grid_mut(p).and_then(|g| g.selection_info());
         let pid = sel.as_ref().and_then(|s| s.pid.or(s.members.first().copied()));
         let hwnd = sel.as_ref().and_then(|s| s.hwnd);
@@ -2796,8 +2951,11 @@ impl Shell {
                 let key = [keys::MEMORY_AS_PERCENTAGE, keys::DISK_AS_PERCENTAGE, keys::NETWORK_AS_PERCENTAGE][which];
                 self.settings.set_bool(key, on);
                 self.save_settings();
-                if let Some(g) = self.grid_mut(PageId::Processes) {
-                    g.set_resource_pct(which, on);
+                // one setting for both lists
+                for pg in [PageId::Processes, PageId::Users] {
+                    if let Some(g) = self.grid_mut(pg) {
+                        g.set_resource_pct(which, on);
+                    }
                 }
             }
             _ => log!("command {c} is not implemented yet (phase 6)"),
@@ -2867,6 +3025,29 @@ fn main_window_of(pid: u32) -> Option<HWND> {
 }
 
 /// Open file location: an Explorer window with the file selected.
+/// Manage user accounts (`TmCommandBar::InvokeMenu` 0x7702): `IOpenControlPanel::Open(
+/// "Microsoft.UserAccounts")` of `CLSID_OpenControlPanel`.
+fn manage_user_accounts() {
+    use windows::Win32::UI::Shell::{IOpenControlPanel, OpenControlPanel};
+    unsafe {
+        if let Ok(cp) = windows::Win32::System::Com::CoCreateInstance::<_, IOpenControlPanel>(&OpenControlPanel, None, windows::Win32::System::Com::CLSCTX_INPROC_SERVER) {
+            let _ = cp.Open(windows::core::w!("Microsoft.UserAccounts"), windows::core::PCWSTR::null(), None);
+        }
+    }
+}
+
+/// `TmIsFastUserSwitchingEnabled` (inferred: the HideFastUserSwitching policy), not in a remote
+/// session (`GetSystemMetrics(SM_REMOTESESSION)`).
+fn fast_user_switching() -> bool {
+    use windows::Win32::System::Registry::*;
+    let mut v = 0u32;
+    let mut n = 4u32;
+    let hidden = unsafe {
+        RegGetValueW(HKEY_LOCAL_MACHINE, windows::core::w!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System"), windows::core::w!("HideFastUserSwitching"), RRF_RT_REG_DWORD, None, Some(&mut v as *mut u32 as *mut _), Some(&mut n)).is_ok() && v != 0
+    };
+    !hidden && unsafe { GetSystemMetrics(SM_REMOTESESSION) } == 0
+}
+
 fn open_file_location(path: &str) {
     unsafe {
         let pidl = windows::Win32::UI::Shell::ILCreateFromPathW(&HSTRING::from(path));
@@ -2952,6 +3133,11 @@ fn message_loop() -> i32 {
             let r = GetMessageW(&mut msg, None, 0, 0);
             if r.0 == 0 || r.0 == -1 {
                 break;
+            }
+            // the modeless Send message dialog (keyboard navigation between its controls)
+            let dlg = crate::sendmsg::current();
+            if !dlg.0.is_null() && IsDialogMessageW(dlg, &msg).as_bool() {
+                continue;
             }
             if msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN {
                 FILTER_TAB.with(|c| c.set(msg.wParam.0 == VK_TAB.0 as usize));
@@ -3115,7 +3301,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             crate::uia::WM_APP_GRID_FOCUS => {
                 let on = wp.0 != 0;
                 with_shell(|sh| {
-                    if let Some(g) = sh.grid_mut(PageId::Processes) {
+                    let p = sh.grid_page_of(lp.0).unwrap_or(PageId::Processes);
+                    if let Some(g) = sh.grid_mut(p) {
                         g.set_focused(on);
                     }
                     // Remember across deactivation; a focus move to XAML clears it.
@@ -3160,7 +3347,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     // Tab between the header and the rows, or out to the XAML content.
                     let back = GetKeyState(VK_SHIFT.0 as i32) < 0;
                     with_shell(|sh| {
-                        let leave = sh.grid_mut(PageId::Processes).and_then(|g| g.tab(back));
+                        let p = sh.grid_page_of(lp.0).unwrap_or(PageId::Processes);
+                        let leave = sh.grid_mut(p).and_then(|g| g.tab(back));
                         if let Some(b) = leave {
                             sh.leave_list(b);
                         }
@@ -3169,7 +3357,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
                     use windows::Win32::UI::Input::KeyboardAndMouse::*;
                     if [VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_HOME, VK_END, VK_PRIOR, VK_NEXT, VK_RETURN, VK_SPACE, VK_APPS].iter().any(|v| v.0 == vk) || (vk == VK_F10.0 && shift) {
-                        post(Ev::Key(PageId::Processes, vk));
+                        let p = with_shell(|sh| sh.grid_page_of(lp.0)).flatten().unwrap_or(PageId::Processes);
+                        post(Ev::Key(p, vk));
                     }
                 }
                 drain_events();
@@ -3179,7 +3368,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 let delta = ((wp.0 >> 16) & 0xffff) as u16 as i16;
                 let horizontal = wp.0 & 0x8000 != 0;
                 with_shell(|sh| {
-                    if let Some(g) = sh.grid_mut(PageId::Processes) {
+                    let p = sh.cur_grid_page().unwrap_or(PageId::Processes);
+                    if let Some(g) = sh.grid_mut(p) {
                         g.wheel(delta, horizontal);
                     }
                 });
@@ -3363,7 +3553,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 let header = wp.0 == 3;
                 with_shell(|sh| {
                     let mut out = Outcome::default();
-                    if let Some(g) = sh.grid_mut(PageId::Processes) {
+                    let p = sh.cur_grid_page().unwrap_or(PageId::Processes);
+                    if let Some(g) = sh.grid_mut(p) {
                         if header {
                             out.header_menu = true;
                         } else {
@@ -3373,7 +3564,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                         }
                     }
                     sh.render();
-                    sh.grid_outcome(PageId::Processes, out);
+                    sh.grid_outcome(p, out);
                 });
                 LRESULT(0)
             }

@@ -39,6 +39,9 @@ pub struct ColumnDef {
     pub flags: u32,
     /// Header tooltip string id, 0 when none.
     pub tooltip: u32,
+    /// `ChildColIndex` default: 0 on Name, the column's own index on the Users tab's resource
+    /// columns (observed in settings.json), -1 elsewhere.
+    pub child: i64,
 }
 
 impl ColumnDef {
@@ -50,8 +53,16 @@ impl ColumnDef {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 const fn c(element_id: &'static str, cell: &'static str, header: u32, width: u32, min_width: u32, order: u32, flags: u32, tooltip: u32) -> ColumnDef {
-    ColumnDef { element_id, cell, header, width, min_width, order, flags, tooltip }
+    let child = if order == 0 { 0 } else { -1 };
+    ColumnDef { element_id, cell, header, width, min_width, order, flags, tooltip, child }
+}
+
+/// A Users column whose `ChildColIndex` is its own index.
+#[allow(clippy::too_many_arguments)]
+const fn u(element_id: &'static str, cell: &'static str, header: u32, width: u32, min_width: u32, order: u32, flags: u32, tooltip: u32) -> ColumnDef {
+    ColumnDef { element_id, cell, header, width, min_width, order, flags, tooltip, child: order as i64 }
 }
 
 /// Processes tab with feature 56966776 (NPU columns), in `TM_LIST_SETTING` order.
@@ -95,13 +106,37 @@ pub fn processes_catalog(npu: bool) -> Vec<ColumnDef> {
         .collect()
 }
 
+/// Users tab with feature 56966776, in `TM_LIST_SETTING` order (`g_TmDefaultSettingsWithNPU`,
+/// columns.md "Users"; minimum widths as the original writes them to settings.json). The
+/// resource columns' `ChildColIndex` is their own index (observed in settings.json).
+pub const USERS_NPU: [ColumnDef; 13] = [
+    c("TmColFriendlyName", "Name", 37022, 215, 30, 0, 0x2500101, 0),
+    c("TmColSessionID", "ID", 37019, 45, 30, 1, 0x1200400, 0),
+    c("TmColSessionType", "Session", 37021, 100, 30, 2, 0x1100100, 0),
+    c("TmColClientName", "Client name", 37020, 100, 30, 3, 0x1100100, 0),
+    c("TmColUsersStatus", "Status", 37004, 120, 30, 4, 0x100201, 0),
+    u("TmColCPUPercent", "CPU", 37008, 73, 73, 5, 0x210401, 39001),
+    u("TmColMemory", "Memory", 37009, 73, 73, 6, 0x210401, 39002),
+    u("TmColDisk", "Disk", 37010, 73, 73, 7, 0x8210401, 39003),
+    u("TmColNetwork", "Network", 37011, 73, 73, 8, 0x8210401, 39004),
+    u("TmColGPUPercent", "GPU", 41017, 73, 73, 9, 0x9210401, 39009),
+    u("TmColGpuEngineName", "GPU engine", 41018, 100, 73, 10, 0x9100100, 0),
+    u("TmColNpuPercent", "NPU", 48400, 73, 73, 11, 0x9210401, 48402),
+    u("TmColNpuEngineName", "NPU engine", 48401, 100, 73, 12, 0x9100100, 0),
+];
+
+/// Users tab without the NPU feature: the two NPU columns don't exist (they are last).
+pub fn users_catalog(npu: bool) -> Vec<ColumnDef> {
+    USERS_NPU.iter().filter(|d| npu || !d.element_id.starts_with("TmColNpu")).copied().collect()
+}
+
 pub use tm_settings::ListColumn as ColumnState;
 
 /// Defaults for one column: `SortDir` 255 on Name and 0 elsewhere, `ChildColIndex` -1.
 pub fn default_state(d: &ColumnDef) -> ColumnState {
     ColumnState {
         element_id: d.element_id.to_string(),
-        child_col_index: -1,
+        child_col_index: d.child,
         width: d.width,
         min_width: d.min_width,
         order: d.order,
@@ -200,6 +235,22 @@ mod tests {
         assert!(!is_ascending(&cols[2]));
         click_sort(&mut cols, &defs, 4); // PID
         assert!(is_ascending(&cols[4]));
+    }
+
+    #[test]
+    fn users_catalog_without_npu() {
+        let defs = users_catalog(false);
+        assert_eq!(defs.len(), 11);
+        assert_eq!(users_catalog(true).len(), 13);
+        // header "User", default columns: User, Status, CPU, Memory, Disk, Network
+        assert_eq!(defs[0].header, 37022);
+        let cols = merge_saved(&defs, None);
+        let shown: Vec<&str> = defs.iter().zip(&cols).filter(|(_, c)| !is_hidden(c)).map(|(d, _)| d.element_id).collect();
+        assert_eq!(shown, ["TmColFriendlyName", "TmColUsersStatus", "TmColCPUPercent", "TmColMemory", "TmColDisk", "TmColNetwork"]);
+        // ChildColIndex as the original writes it
+        assert_eq!(cols[0].child_col_index, 0);
+        assert_eq!(cols[1].child_col_index, -1);
+        assert_eq!(cols[5].child_col_index, 5);
     }
 
     #[test]

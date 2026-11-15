@@ -276,6 +276,8 @@ unsafe extern "system" fn icon_worker(_: windows::Win32::System::Threading::PTP_
         let mut pixels = wic.as_ref().and_then(|w| {
             if let Some(aumid) = key.strip_prefix(LOGO) {
                 tm_data::appname::start_menu_logo_path(aumid).and_then(|f| load_image(w, &f, size))
+            } else if let Some(sid) = key.strip_prefix(USER) {
+                user_tile_path(sid).and_then(|f| load_image(w, &f, size))
             } else if let Some(exe) = key.strip_prefix(APP) {
                 shortcut_icon(w, &mut resolver, exe, size).or_else(|| extract(w, exe, size))
             } else {
@@ -374,6 +376,39 @@ pub const LOGO: &str = "logo:";
 /// Icon key prefix: a desktop process by image path, shown with its Start menu shortcut's icon
 /// when it has one, else the file's own.
 pub const APP: &str = "app:";
+/// Icon key prefix: the account picture of the user whose SID string follows (Users rows).
+pub const USER: &str = "user:";
+
+/// The account picture's file (`WdcUserMonitor::_SetSessionIcon` 0x1400888f8):
+/// `CLSID_UserTileStore` {09c5dd34-009d-40fa-bcb9-0165ad0c15d4} as
+/// {fb69bc98-66a0-47ba-8b1d-f79b9e842bbc}, vtable slot 0x30 with the SID string, which returns
+/// the image's path; the original loads it as it loads a logo (`_SetIcon` -> `QueueIconRequest`).
+fn user_tile_path(sid: &str) -> Option<String> {
+    use windows::core::{GUID, HRESULT, PCWSTR, PWSTR};
+    const CLSID: GUID = GUID::from_u128(0x09c5dd34_009d_40fa_bcb9_0165ad0c15d4);
+    const IID: GUID = GUID::from_u128(0xfb69bc98_66a0_47ba_8b1d_f79b9e842bbc);
+    type GetTile = unsafe extern "system" fn(*mut core::ffi::c_void, PCWSTR, *mut PWSTR) -> HRESULT;
+    if sid.is_empty() {
+        return None;
+    }
+    unsafe {
+        let unk: windows::core::IUnknown = CoCreateInstance(&CLSID, None, CLSCTX_INPROC_SERVER).ok()?;
+        let mut store = std::ptr::null_mut();
+        unk.query(&IID, &mut store).ok().ok()?;
+        let store = windows::core::IUnknown::from_raw(store);
+        let raw = store.as_raw();
+        let get: GetTile = std::mem::transmute(*(*(raw as *const *const usize)).add(0x30 / 8));
+        let w: Vec<u16> = sid.encode_utf16().chain(Some(0)).collect();
+        let mut path = PWSTR::null();
+        let hr = get(raw, PCWSTR(w.as_ptr()), &mut path);
+        if hr.is_err() || path.is_null() {
+            return None;
+        }
+        let out = path.to_string().ok();
+        windows::Win32::System::Com::CoTaskMemFree(Some(path.0 as *const _));
+        out
+    }
+}
 
 /// Loads an image file the way the original loads an immersive app's logo
 /// (`RuntimeIconFactory::LoadImageFileAsIcon` 0x140076128 -> `LoadBitmapFromFileEx` ->

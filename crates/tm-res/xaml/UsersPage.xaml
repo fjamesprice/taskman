@@ -23,7 +23,7 @@
         <AppBarButton.Icon><FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xEFDA;" /></AppBarButton.Icon>
       </AppBarButton>
       <AppBarSeparator />
-      <AppBarButton x:Name="UsersPage_DisconnectUserButton" Label="@{UsersPage_DisconnectUserButton/Label}" AccessKey="@{UsersPage_DisconnectUserButton/AccessKey}" IsEnabled="False"
+      <AppBarButton x:Name="UsersPage_DisconnectUserButton" Label="@{UsersPage_DisconnectUserButton/Label}" AccessKey="@{UsersPage_DisconnectUserButton/AccessKey}" IsEnabled="{Binding HasSelection}"
                     ToolTipService.ToolTip="@{UsersPage_DisconnectUserButton/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip}">
         <AppBarButton.Icon><FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xF69B;" /></AppBarButton.Icon>
       </AppBarButton>
@@ -34,19 +34,26 @@
       <AppBarSeparator />
       <!-- observed: secondary commands, in the "..." overflow at every width -->
       <CommandBar.SecondaryCommands>
-        <AppBarButton x:Name="TaskManager_OpenFileLocationButton" Label="@{TaskManager_OpenFileLocationButton/Label}" AccessKey="@{TaskManager_OpenFileLocationButton/AccessKey}" IsEnabled="False"
+        <AppBarButton x:Name="TaskManager_OpenFileLocationButton" Label="@{TaskManager_OpenFileLocationButton/Label}" AccessKey="@{TaskManager_OpenFileLocationButton/AccessKey}" IsEnabled="{Binding HasSelection}"
                       ToolTipService.ToolTip="@{TaskManager_OpenFileLocationButton/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip}">
           <AppBarButton.Icon><FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xED25;" /></AppBarButton.Icon>
         </AppBarButton>
-        <AppBarButton x:Name="TaskManager_SearchOnlineButton" Label="@{TaskManager_SearchOnlineButton/Label}" AccessKey="@{TaskManager_SearchOnlineButton/AccessKey}" IsEnabled="False"
+        <AppBarButton x:Name="TaskManager_SearchOnlineButton" Label="@{TaskManager_SearchOnlineButton/Label}" AccessKey="@{TaskManager_SearchOnlineButton/AccessKey}" IsEnabled="{Binding HasSelection}"
                       ToolTipService.ToolTip="@{TaskManager_SearchOnlineButton/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip}">
           <AppBarButton.Icon><FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xF78B;" /></AppBarButton.Icon>
         </AppBarButton>
       </CommandBar.SecondaryCommands>
     </CommandBar>
   </Grid>
+  <!-- observed: Disconnect, Open file location and Search online are enabled whenever a row is
+       selected, a process row included (UsersPage_CommandBarUpdate(sel, sel, sel) in
+       TmCommandBar::OnSelectedItemChanged) -->
   <Grid x:Name="ContentArea" Grid.Row="1">
     <Grid x:Name="GridHost" />
+    <ScrollViewer x:Name="Scroller" HorizontalScrollMode="Enabled" HorizontalScrollBarVisibility="Hidden"
+                  VerticalScrollMode="Enabled" VerticalScrollBarVisibility="Hidden" ZoomMode="Disabled" IsTabStop="True">
+      <Canvas x:Name="ScrollContent" Background="Transparent" HorizontalAlignment="Left" VerticalAlignment="Top" />
+    </ScrollViewer>
     <!-- observed: centred under the command bar, 14 px regular title, the hint right below it,
          the link 17 px further down (EmptyListExperience.xbf) -->
     <StackPanel x:Name="EmptyState" Visibility="Collapsed" VerticalAlignment="Center" HorizontalAlignment="Center" MaxWidth="400">

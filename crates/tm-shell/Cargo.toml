@@ -44,6 +44,8 @@ features = [
     "Win32_Graphics_Imaging",
     "Win32_Graphics_Imaging_D2D",
     "Win32_Security",
+    "Win32_Security_Authentication_Identity",
+    "Win32_System_RemoteDesktop",
     "Win32_Storage_FileSystem",
     "Win32_Storage_Packaging_Appx",
     "Win32_System_Com",

@@ -620,6 +620,8 @@ impl Collector {
         phase("services");
         let all_services = if crate::services::all_wanted() { crate::services::all() } else { Vec::new() };
         phase("all services");
+        let sessions = if crate::sessions::wanted() { crate::sessions::enumerate() } else { Vec::new() };
+        phase("sessions");
 
         let mut sys_cpu = SystemCpu::default();
         if let Some(p) = &self.pcw {
@@ -683,6 +685,7 @@ impl Collector {
             windows,
             services,
             all_services,
+            sessions,
             totals,
             collect_cpu_100ns: thread_cpu_100ns() - cpu0,
             collect_wall_us: wall0.elapsed().as_micros() as u64,

@@ -38,6 +38,8 @@ pub enum RowKind {
     Group,
     Window,
     Service,
+    /// A signed-in session's user on the Users page (item type 1).
+    User,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -60,6 +62,9 @@ pub struct Row {
     /// the immersive item flag 0x100000: Terminal, Calculator, Firefox, Narrator).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub package_group: bool,
+    /// The session of a user row.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session: Option<u32>,
     pub cells: BTreeMap<&'static str, Cell>,
 }
 
@@ -210,6 +215,81 @@ fn child_row(kind: RowKind, name: String, pid: u32, hwnd: Option<usize>) -> Row 
     let mut row = Row { depth: 1, kind, pid: if kind == RowKind::Service { Some(pid) } else { None }, hwnd, ..Default::default() };
     row.cells.insert("Name", Cell::text(name));
     row
+}
+
+/// The header totals (`UpdateSysUtilizationColumns`), shared by Processes and Users.
+fn header_totals(snap: &Snapshot, nf: &NumberFormat) -> BTreeMap<&'static str, Cell> {
+    let mut h = BTreeMap::new();
+    let t = &snap.totals;
+    h.insert("CPU", with_original(Cell::num(nf.header_percent(t.cpu), t.cpu), nf.header_percent(t.cpu_original), t.cpu_original));
+    h.insert("Memory", Cell::num(nf.header_percent(t.memory), t.memory));
+    h.insert("Disk", Cell::num(nf.header_percent(t.disk), t.disk));
+    h.insert("Network", Cell::num(nf.header_percent(t.network), t.network));
+    h.insert("GPU", Cell::num(nf.header_percent(t.gpu), t.gpu));
+    h.insert("NPU", Cell::num(nf.header_percent(t.npu), t.npu));
+    h
+}
+
+/// A Users child row's name: the process's own friendly name (the entry's Name cell), without
+/// the Processes page's additions (window titles, Edge roles, "Service Host: ..."; observed:
+/// svchost.exe, "Microsoft Edge WebView2", "Microsoft Edge").
+pub fn users_child_name(p: &Process) -> String {
+    if p.name.eq_ignore_ascii_case("svchost.exe") && !(1..=4).contains(&p.classification) {
+        return p.name.clone();
+    }
+    process_name(p)
+}
+
+/// The Users page (`WdcUserMonitor`, `WdcApplicationsMonitor::_AtmUpdateUsers` 0x14018cac0,
+/// `_AtmUpdateUsersChildren` 0x1400dcc98, `WdcUserMonitor::CalcUserUtilization` 0x1400e6734):
+/// one row per session other than session 0 that is active, shadowed or disconnected, with the
+/// session's processes as its children. The children are listed only for the own session or
+/// when Task Manager runs as an administrator (`IsUserAdmin`); the user's CPU, Memory, Disk
+/// and Network are the sums over all the session's processes (heat clamped at 100), GPU and NPU
+/// the busiest process's with its engine.
+pub fn users_view(snap: &Snapshot, nf: &NumberFormat) -> ProcessesView {
+    let mut v = ProcessesView { headers: header_totals(snap, nf), sections: Vec::new() };
+    let c = Ctx { snap, nf, windows: HashMap::new(), services: HashMap::new(), by_pid: HashMap::new() };
+    let mut sec = Section { group: "", header: String::new(), rows: Vec::new() };
+    for s in snap.sessions.iter().filter(|s| s.id != 0) {
+        let procs: Vec<&Process> = snap.processes.iter().filter(|p| p.session_id == s.id && p.pid != 0 && !p.synthetic).collect();
+        let listed = snap.is_admin || s.current;
+        let mut row = Row { depth: 0, kind: RowKind::User, session: Some(s.id), ..Default::default() };
+        if listed {
+            row.members = procs.iter().map(|p| p.pid).collect();
+        }
+        // "%1 (%2!d!)" (37023) with the number of listed children (`UpdateChildCount`).
+        let n = row.members.len();
+        row.cells.insert("Name", Cell::text(if n > 1 { format!("{} ({n})", s.name) } else { s.name.clone() }));
+        row.cells.insert("ID", Cell::num(nf.grouped_int(s.id as f64), s.id as f64));
+        row.cells.insert("Session", Cell::text(s.winsta.clone()));
+        row.cells.insert("Client name", Cell::text(s.client.clone()));
+        // `_InitUserInfo`: empty while active, "Shadowing" (36007) or "Disconnected" (36008).
+        let (id, text) = match s.state {
+            tm_data::sessions::STATE_SHADOW => (36007, "Shadowing"),
+            tm_data::sessions::STATE_DISCONNECTED => (36008, "Disconnected"),
+            _ => (0, ""),
+        };
+        row.cells.insert("Status", Cell::num(text.into(), id as f64));
+        resource_cells(&mut row, nf, &sums(&procs), snap.logical_processors);
+        // GPU engine, NPU engine: the busiest process's (only one with an engine counts).
+        let busiest = |f: fn(&Process) -> Option<&tm_data::gpu::GpuUsage>| {
+            procs.iter().filter_map(|p| f(p).filter(|g| !g.engine.is_empty())).fold(None::<&tm_data::gpu::GpuUsage>, |m, g| match m {
+                Some(m) if m.pct >= g.pct => Some(m),
+                _ => Some(g),
+            })
+        };
+        row.cells.insert("GPU engine", Cell::text(busiest(|p| p.gpu.as_ref()).map(|g| g.engine.clone()).unwrap_or_default()));
+        row.cells.insert("NPU engine", Cell::text(busiest(|p| p.npu.as_ref()).map(|g| g.engine.clone()).unwrap_or_default()));
+        sec.rows.push(row);
+        if listed {
+            for p in procs {
+                sec.rows.push(process_row(&c, p, ItemGroup::Background, 1, users_child_name(p)));
+            }
+        }
+    }
+    v.sections.push(sec);
+    v
 }
 
 pub fn processes_view(snap: &Snapshot, tree: &Tree, nf: &NumberFormat) -> ProcessesView {
@@ -582,4 +662,19 @@ pub fn details_description(p: &Process, all: &[Process]) -> String {
 pub fn build_tree(snap: &Snapshot, self_pid: u32) -> Tree {
     let g = Grouping { procs: &snap.processes, windows: &snap.windows, features: snap.features, self_pid };
     g.build(&PathTables::new(&snap.features))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn users_child_names_skip_processes_page_additions() {
+        let mut p = Process { pid: 1234, name: "svchost.exe".into(), ..Default::default() };
+        std::sync::Arc::make_mut(&mut p.info).description = "Host Process for Windows Services".into();
+        assert_eq!(users_child_name(&p), "svchost.exe");
+        p.name = "conhost.exe".into();
+        std::sync::Arc::make_mut(&mut p.info).description = "Console Window Host".into();
+        assert_eq!(users_child_name(&p), "Console Window Host");
+    }
 }
