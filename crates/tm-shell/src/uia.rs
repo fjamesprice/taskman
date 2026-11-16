@@ -127,6 +127,12 @@ pub struct Model {
     /// The Users page's list (`userstab_tables`, `TmUsersPageViewWithNpu`, DataGrid "Users"),
     /// whose child rows are drawn at their user's indent.
     pub users: bool,
+    /// The Startup apps list (`startuptab_tables`, `TmStartupPageView`, DataGrid "Startup").
+    pub startup: bool,
+    /// The height above GridHost that the original's page covers too (the Startup apps page's
+    /// "Last BIOS time" line), and that line's label and value.
+    pub band: f32,
+    pub bios: Option<(String, String)>,
     pub grouped: bool,
     pub groups: Vec<Group>,
     pub items: Vec<Item>,
@@ -254,6 +260,10 @@ enum Node {
     Clipped(String),
     /// The efficiency-mode leaf after the Status cell.
     StatusIcon(String),
+    /// The Startup apps page's "Last BIOS time: " label and its value (`BIOSPostTimeLabel`,
+    /// `BIOSPostTimeText`, `WdcStartupMonitor::_SetBIOSPostTime` 0x1401b68f0).
+    BiosLabel,
+    BiosText,
     /// The common-control scroll bars (CCVScrollBar, CCHScrollBar), the grid's first children
     /// while they show, hosting the SCROLLBAR windows.
     VScroll,
@@ -314,6 +324,7 @@ impl Model {
         match n {
             Node::Host => vec![Node::Page],
             Node::Page => vec![Node::Root],
+            Node::Root if self.startup && self.bios.is_some() => vec![Node::BiosLabel, Node::BiosText, Node::Header, Node::Grid],
             Node::Root => vec![Node::Header, Node::Grid],
             Node::Header => self.columns.iter().map(|c| Node::HeaderItem(c.id.clone())).collect(),
             Node::HeaderItem(id) => self.columns.iter().filter(|c| &c.id == id && c.total.is_some()).map(|c| Node::HeatTotal(c.id.clone())).collect(),
@@ -349,7 +360,7 @@ impl Model {
                 None => vec![],
             },
             Node::Clipped(k) => self.item(k).map(|it| it.children.iter().map(|&i| Node::Item(self.items[i].key.clone())).collect()).unwrap_or_default(),
-            Node::HeatTotal(_) | Node::Icon(_) | Node::Cell(..) | Node::StatusIcon(_) | Node::VScroll | Node::HScroll => vec![],
+            Node::HeatTotal(_) | Node::Icon(_) | Node::Cell(..) | Node::StatusIcon(_) | Node::VScroll | Node::HScroll | Node::BiosLabel | Node::BiosText => vec![],
         }
     }
 
@@ -358,7 +369,7 @@ impl Model {
             Node::Host => return None,
             Node::Page => Node::Host,
             Node::Root => Node::Page,
-            Node::Header | Node::Grid => Node::Root,
+            Node::Header | Node::Grid | Node::BiosLabel | Node::BiosText => Node::Root,
             Node::HeaderItem(_) => Node::Header,
             Node::HeatTotal(id) => Node::HeaderItem(id.clone()),
             Node::Group(_) | Node::VScroll | Node::HScroll => Node::Grid,
@@ -383,6 +394,7 @@ impl Model {
             Node::HeaderItem(id) | Node::HeatTotal(id) => self.columns.iter().any(|c| &c.id == id),
             Node::Group(id) => self.grouped && self.groups.iter().any(|g| g.id == *id),
             Node::StatusIcon(k) => self.item(k).is_some_and(|it| it.status_icon.is_some()),
+            Node::BiosLabel | Node::BiosText => self.startup && self.bios.is_some(),
             Node::VScroll => self.vbar.is_some(),
             Node::HScroll => self.hbar.is_some(),
             _ => true,
@@ -409,7 +421,20 @@ impl Model {
             Some((top + p.y + p.h - (n - k_) as f32 * it.h - self.scroll.1, it.h))
         };
         Some(match n {
-            Node::Host | Node::Page | Node::Root => (0.0, 0.0, self.size.0, self.size.1),
+            Node::Host | Node::Page | Node::Root => (0.0, -self.band, self.size.0, self.size.1),
+            // observed: 16 px in from the page's right edge and top, 15 high, the label ending
+            // where the value starts; each 4 px wider than the GDI width of its 12 px text
+            Node::BiosLabel | Node::BiosText => {
+                let (l, t) = self.bios.as_ref()?;
+                let (wl, wt) = (text_width_at(l, 12.0).ceil() + 4.0, text_width_at(t, 12.0).ceil() + 4.0);
+                let right = self.size.0 - 16.0;
+                let y = -self.band + 16.0;
+                if *n == Node::BiosText {
+                    (right - wt, y, right, y + 15.0)
+                } else {
+                    (right - wt - wl, y, right - wt, y + 15.0)
+                }
+            }
             Node::Header => (0.0, 0.0, self.size.0, self.header_h),
             Node::HeaderItem(id) | Node::HeatTotal(id) => {
                 let c = self.columns.iter().find(|c| &c.id == id)?;
@@ -506,6 +531,12 @@ impl Model {
     /// The right edge of items and their panes: 1 px past the last column on Processes, at
     /// it on Users (observed: the user item 627 wide for 627 px of columns).
     fn right(&self) -> f32 {
+        // observed: Startup apps items reach the list's right edge (946 wide with 628 px of
+        // columns)
+        if self.startup {
+            let edge = self.vbar.map(|r| (r.left as f32 - self.origin.0) / self.scale.max(0.1)).unwrap_or(self.size.0);
+            return self.end().max(edge);
+        }
         self.end() + if self.users { 0.0 } else { 1.0 }
     }
 
@@ -550,7 +581,7 @@ impl Model {
         let Some((l, t, r, b)) = self.rect_dip(n) else { return true };
         let top = self.header_h + 1.0;
         match n {
-            Node::Host | Node::Page | Node::Root | Node::Header | Node::HeaderItem(_) | Node::HeatTotal(_) | Node::Grid | Node::VScroll | Node::HScroll => r <= 0.0 || l >= self.size.0,
+            Node::Host | Node::Page | Node::Root | Node::Header | Node::HeaderItem(_) | Node::HeatTotal(_) | Node::Grid | Node::VScroll | Node::HScroll | Node::BiosLabel | Node::BiosText => r <= 0.0 || l >= self.size.0,
             // observed: a collapsed item's clipped pane is offscreen
             Node::Clipped(k) if self.item(k).is_some_and(|it| !it.expanded) => true,
             _ => b <= top || t >= top + self.view.1 || r <= 0.0 || l >= self.view.0,
@@ -614,6 +645,7 @@ impl IRawElementProviderSimple_Impl for Provider_Impl {
         Ok(match id {
             UIA_ControlTypePropertyId => match n {
                 Node::Host | Node::Page | Node::Root | Node::Details(_) | Node::Icon(_) | Node::Clipped(_) | Node::StatusIcon(_) => ct(UIA_PaneControlTypeId),
+                Node::BiosLabel | Node::BiosText => ct(UIA_TextControlTypeId),
                 // the SCROLLBAR window's proxy says ScrollBar
                 Node::VScroll | Node::HScroll => VARIANT::default(),
                 Node::Header => ct(UIA_HeaderControlTypeId),
@@ -633,7 +665,11 @@ impl IRawElementProviderSimple_Impl for Provider_Impl {
                 Node::HeaderItem(id) => s(&m.columns.iter().find(|c| &c.id == id).map(|c| c.name.clone()).unwrap_or_default()),
                 Node::HeatTotal(id) => s(&m.columns.iter().find(|c| &c.id == id).and_then(|c| c.total.clone()).unwrap_or_default()),
                 // Observed "Processes" and "Users" (the page titles), not the UIFILE default 37208.
+                // "Startup" (32404) on Startup apps
+                Node::Grid if m.startup => s(tm_res::mui(32404)),
                 Node::Grid => s(tm_res::s(if m.users { "UsersPage_TitleString/Text" } else { "ProcessesPage_TitleString/Text" })),
+                Node::BiosLabel => s(&m.bios.as_ref().map(|b| b.0.clone()).unwrap_or_default()),
+                Node::BiosText => s(&m.bios.as_ref().map(|b| b.1.clone()).unwrap_or_default()),
                 Node::Group(id) => s(&m.groups.iter().find(|g| g.id == *id).map(|g| g.name.clone()).unwrap_or_default()),
                 Node::Item(k) => match (&m.cell_name, m.selected.and_then(|i| m.items.get(i))) {
                     (Some(c), Some(sel)) if &sel.key == k => s(c),
@@ -655,8 +691,10 @@ impl IRawElementProviderSimple_Impl for Provider_Impl {
             },
             UIA_AutomationIdPropertyId => match n {
                 Node::Host => s(""),
-                Node::Page => s(if m.users { "userstab_tables" } else { "apptab_tables" }),
-                Node::Root => s(if m.users { "TmUsersPageViewWithNpu" } else { "TmAppPageViewWithNpu" }),
+                Node::Page => s(if m.startup { "startuptab_tables" } else if m.users { "userstab_tables" } else { "apptab_tables" }),
+                Node::Root => s(if m.startup { "TmStartupPageView" } else if m.users { "TmUsersPageViewWithNpu" } else { "TmAppPageViewWithNpu" }),
+                Node::BiosLabel => s("BIOSPostTimeLabel"),
+                Node::BiosText => s("BIOSPostTimeText"),
                 Node::Header => s("TmColumnHeader"),
                 Node::HeaderItem(id) => s(id),
                 Node::HeatTotal(_) => s("HeatMapCumulative"),

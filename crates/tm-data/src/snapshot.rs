@@ -34,6 +34,9 @@ pub struct Snapshot {
     /// The signed-in sessions, for the Users page (only while it shows; `sessions::set_wanted`).
     #[serde(default)]
     pub sessions: Vec<crate::sessions::Session>,
+    /// The startup items, for the Startup apps page (only while it shows; `startup::set_wanted`).
+    #[serde(default)]
+    pub startup: Option<Arc<crate::startup::Startup>>,
     pub totals: Totals,
     /// CPU time the collector thread spent on this sample, 100 ns.
     pub collect_cpu_100ns: i64,

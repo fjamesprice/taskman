@@ -17,6 +17,7 @@ pub mod procinfo;
 pub mod sampler;
 pub mod services;
 pub mod sessions;
+pub mod startup;
 pub mod snapshot;
 pub mod windows;
 

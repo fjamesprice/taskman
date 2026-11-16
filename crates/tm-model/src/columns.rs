@@ -130,6 +130,33 @@ pub fn users_catalog(npu: bool) -> Vec<ColumnDef> {
     USERS_NPU.iter().filter(|d| npu || !d.element_id.starts_with("TmColNpu")).copied().collect()
 }
 
+/// A Startup apps column: `ChildColIndex` is its own index when flag bit 0 is set, -1
+/// otherwise (observed in settings.json: Name 0, Publisher 1, Status -1, Startup impact 3, ...).
+#[allow(clippy::too_many_arguments)]
+const fn st(element_id: &'static str, cell: &'static str, header: u32, width: u32, order: u32, flags: u32, tooltip: u32) -> ColumnDef {
+    let child = if flags & 1 != 0 { order as i64 } else { -1 };
+    ColumnDef { element_id, cell, header, width, min_width: 30, order, flags, tooltip, child }
+}
+
+/// Startup apps tab (`g_TmDefaultSettings`, columns.md "Startup apps"), in `TM_LIST_SETTING`
+/// order. The cell keys are the tab's own: the grid treats "Status" as the Processes status.
+pub const STARTUP: [ColumnDef; 10] = [
+    st("TmColFriendlyName", "Name", 37001, 215, 0, 0x2500101, 0),
+    st("TmColPublisher", "Publisher", 37005, 150, 1, 0x100101, 0),
+    st("TmColStartupStatus", "Startup status", 37004, 100, 2, 0x100200, 0),
+    st("TmColStartupImpact", "Startup impact", 37012, 100, 3, 0x100201, 39005),
+    st("TmColStartupType", "Startup type", 37013, 100, 4, 0x1100100, 0),
+    st("TmColStartupDiskIO", "Disk I/O at startup", 37014, 50, 5, 0x1200401, 39006),
+    st("TmColStartupCPU", "CPU at startup", 37015, 50, 6, 0x1200401, 39007),
+    st("TmColRunningNow", "Running now", 37016, 70, 7, 0x1100101, 0),
+    st("TmColDisabledTime", "Disabled time", 37017, 100, 8, 0x1100100, 0),
+    st("TmColCommandLine", "Command line", 37007, 260, 9, 0x1100101, 0),
+];
+
+pub fn startup_catalog() -> Vec<ColumnDef> {
+    STARTUP.to_vec()
+}
+
 pub use tm_settings::ListColumn as ColumnState;
 
 /// Defaults for one column: `SortDir` 255 on Name and 0 elsewhere, `ChildColIndex` -1.
@@ -235,6 +262,12 @@ mod tests {
         assert!(!is_ascending(&cols[2]));
         click_sort(&mut cols, &defs, 4); // PID
         assert!(is_ascending(&cols[4]));
+    }
+
+    #[test]
+    fn startup_child_indexes_follow_flag_bit_0() {
+        let c: Vec<i64> = startup_catalog().iter().map(|d| d.child).collect();
+        assert_eq!(c, [0, 1, -1, 3, -1, 5, 6, 7, -1, 9]);
     }
 
     #[test]

@@ -40,6 +40,8 @@ pub enum RowKind {
     Service,
     /// A signed-in session's user on the Users page (item type 1).
     User,
+    /// A Startup apps item (item type 0x2000, `startup::Item::item_type`).
+    Startup,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -65,6 +67,9 @@ pub struct Row {
     /// The session of a user row.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session: Option<u32>,
+    /// A startup item's key (location bits and counter, `startup::Item::key`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub startup: Option<u64>,
     pub cells: BTreeMap<&'static str, Cell>,
 }
 
@@ -290,6 +295,66 @@ pub fn users_view(snap: &Snapshot, nf: &NumberFormat) -> ProcessesView {
     }
     v.sections.push(sec);
     v
+}
+
+/// The Startup apps rows (`WdcStartupMonitor::CreateEntry` 0x14002c3a0 and `SetData`
+/// 0x140039828 for the cells, columns.md "Cell formats"). Rows come in the order the original's
+/// update list holds them: each new item goes in at its head, so the last item created is first
+/// (observed: with the list sorted by Status, ties in the reverse of creation order).
+pub fn startup_view(s: &tm_data::startup::Startup, nf: &NumberFormat) -> ProcessesView {
+    let mut v = ProcessesView::default();
+    let mut sec = Section { group: "", header: String::new(), rows: Vec::new() };
+    for it in s.items.iter().rev() {
+        let mut row = Row { depth: 0, kind: RowKind::Startup, startup: Some(it.key), ..Default::default() };
+        row.cells.insert("Name", Cell::text(it.name.clone()));
+        row.cells.insert("Publisher", Cell::text(it.publisher.clone()));
+        // `TmGetStatusStringFromItemStatus`: 8 Enabled (36003), 9 Disabled (36002); an enum
+        // column sorts by its string id
+        let st = if it.enabled { 36003 } else { 36002 };
+        row.cells.insert("Startup status", Cell::num(tm_res::mui(st).to_string(), st as f64));
+        let mut impact = Cell::num(tm_res::mui(it.impact).to_string(), it.impact as f64);
+        if it.measured {
+            // Known bugs: the original reads no StartupInfo data here, "Not measured" or "None"
+            let orig = if it.enabled { tm_data::startup::IMPACT_NOT_MEASURED } else { tm_data::startup::IMPACT_NONE };
+            impact = with_original(impact, tm_res::mui(orig).to_string(), orig as f64);
+        }
+        row.cells.insert("Startup impact", impact);
+        row.cells.insert("Startup type", Cell::text(if it.location_type == 0 { String::new() } else { tm_res::mui(it.location_type).to_string() }));
+        // Disk I/O at startup "%s MB" with the one-decimal rule, CPU at startup "%s ms" grouped
+        // with 1 ms for anything above 0 (observed: "0 MB" and "0 ms" on unmeasured items)
+        row.cells.insert("Disk I/O at startup", Cell::num(tm_res::mui(37025).replace("%s", &nf.one_decimal(it.disk_mb)), it.disk_mb));
+        let ms = if it.cpu_ms > 0.0 { it.cpu_ms.max(1.0) } else { 0.0 };
+        row.cells.insert("CPU at startup", Cell::num(tm_res::mui(37027).replace("%s", &nf.grouped_int(ms)), it.cpu_ms));
+        row.cells.insert("Running now", Cell::text(String::new()));
+        row.cells.insert("Disabled time", Cell::num(if it.disabled_time == 0 { String::new() } else { long_date_time(it.disabled_time) }, it.disabled_time as f64));
+        row.cells.insert("Command line", Cell::text(it.command_line.clone()));
+        sec.rows.push(row);
+    }
+    v.sections.push(sec);
+    v
+}
+
+/// `TmGetLocalTimeFromSystemTime` 0x14015a14c: the local date with `DATE_LONGDATE |
+/// DATE_AUTOLAYOUT` and the time with `TIME_NOSECONDS`, joined by "%1 %2" (37505).
+fn long_date_time(ft: u64) -> String {
+    use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows::Win32::Globalization::{GetDateFormatW, GetTimeFormatW, DATE_AUTOLAYOUT, DATE_LONGDATE, TIME_NOSECONDS};
+    use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+    unsafe {
+        let f = FILETIME { dwLowDateTime: ft as u32, dwHighDateTime: (ft >> 32) as u32 };
+        let mut utc = SYSTEMTIME::default();
+        let mut local = SYSTEMTIME::default();
+        if FileTimeToSystemTime(&f, &mut utc).is_err() || SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).is_err() {
+            return String::new();
+        }
+        let mut d = [0u16; 128];
+        let mut t = [0u16; 128];
+        let nd = GetDateFormatW(0x400, DATE_LONGDATE.0 | DATE_AUTOLAYOUT.0, Some(&local), None, Some(&mut d));
+        let nt = GetTimeFormatW(0x400, TIME_NOSECONDS.0, Some(&local), None, Some(&mut t));
+        let d = String::from_utf16_lossy(&d[..(nd.max(1) - 1) as usize]);
+        let t = String::from_utf16_lossy(&t[..(nt.max(1) - 1) as usize]);
+        tm_res::fmt(tm_res::mui(37505), &[&d, &t])
+    }
 }
 
 pub fn processes_view(snap: &Snapshot, tree: &Tree, nf: &NumberFormat) -> ProcessesView {
@@ -667,6 +732,32 @@ pub fn build_tree(snap: &Snapshot, self_pid: u32) -> Tree {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_rows_newest_first_with_zero_values() {
+        use tm_data::startup::{Item, Startup, IMPACT_HIGH, IMPACT_NONE, IMPACT_NOT_MEASURED};
+        let nf = NumberFormat::from_user_locale();
+        let s = Startup {
+            items: vec![
+                Item { key: 1, name: "first".into(), enabled: true, impact: IMPACT_NOT_MEASURED, location_type: 37503, ..Default::default() },
+                Item { key: 2, name: "second".into(), enabled: false, impact: IMPACT_HIGH, measured: true, cpu_ms: 0.4, disk_mb: 0.04, location_type: 37504, ..Default::default() },
+            ],
+            bios_seconds: Some(21.05),
+        };
+        let v = startup_view(&s, &nf);
+        let rows = &v.sections[0].rows;
+        assert_eq!(rows.iter().map(|r| r.startup).collect::<Vec<_>>(), [Some(2), Some(1)]);
+        let (first, second) = (&rows[1], &rows[0]);
+        assert_eq!(first.cells["Disk I/O at startup"].text, "0 MB");
+        assert_eq!(first.cells["CPU at startup"].text, "0 ms");
+        assert_eq!(first.cells["Startup status"].value, Some(36003.0));
+        assert_eq!(first.cells["Startup type"].text, "Registry");
+        assert_eq!(second.cells["CPU at startup"].text, "1 ms");
+        assert_eq!(second.cells["Disk I/O at startup"].text, "0.1 MB");
+        assert_eq!(second.cells["Startup impact"].text, "High");
+        assert_eq!(second.cells["Startup impact"].original_value, Some(IMPACT_NONE as f64));
+        assert!(first.cells["Startup impact"].original.is_none());
+    }
 
     #[test]
     fn users_child_names_skip_processes_page_additions() {

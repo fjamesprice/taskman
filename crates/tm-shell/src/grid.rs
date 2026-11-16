@@ -30,6 +30,8 @@ use windows_numerics::Vector2;
 pub const PROCESSES_TAB: u32 = 0;
 /// settings.json `ListSettings` tab id of the Users list.
 pub const USERS_TAB: u32 = 4;
+/// settings.json `ListSettings` tab id of the Startup apps list.
+pub const STARTUP_TAB: u32 = 3;
 
 /// Which of the original's DirectUI lists a grid is: the Processes page's, or the Users page's
 /// (the same `AtmView` with the Users columns, `TmUsersPageView[WithNpu]`, one row per
@@ -38,6 +40,8 @@ pub const USERS_TAB: u32 = 4;
 pub enum Tab {
     Processes,
     Users,
+    /// The Startup apps page's `AtmView` (`TmStartupPageView`): one row per startup item.
+    Startup,
 }
 
 impl Tab {
@@ -45,6 +49,7 @@ impl Tab {
         match self {
             Tab::Processes => PROCESSES_TAB,
             Tab::Users => USERS_TAB,
+            Tab::Startup => STARTUP_TAB,
         }
     }
 }
@@ -53,6 +58,7 @@ fn view_of(tab: Tab, d: &UiData) -> &tm_model::views::ProcessesView {
     match tab {
         Tab::Processes => &d.processes,
         Tab::Users => &d.users,
+        Tab::Startup => &d.startup,
     }
 }
 
@@ -61,6 +67,11 @@ fn view_of(tab: Tab, d: &UiData) -> &tm_model::views::ProcessesView {
 /// one of the two-line (heat-mapped) columns the header grows by 2 px (observed: 50 px with
 /// the focus box on CPU, 48 with it on Name or with no focus box).
 const HEADER_H: f32 = 48.0;
+/// The Startup apps header has no heat columns' totals: 34 px (measured).
+const HEADER_H_STARTUP: f32 = 34.0;
+/// The Startup apps page's "Last BIOS time" line above the header (measured: the header 47 px
+/// below the command bar's divider); the XAML page puts GridHost below it.
+pub const BIOS_BAND: f32 = 47.0;
 const ROW_H: f32 = 28.0;
 /// `TmGroupHeaderName`: 16 px text with padding 14/10/0/7 -> 38 px rows.
 const GROUP_H: f32 = 38.0;
@@ -113,6 +124,8 @@ struct VRow {
     package_group: bool,
     /// A user row's session.
     session: Option<u32>,
+    /// A startup item's key.
+    startup: Option<u64>,
 }
 
 /// The selected row, for its context menu and commands.
@@ -126,6 +139,8 @@ pub struct Selection {
     pub members: Vec<u32>,
     /// A user row's session.
     pub session: Option<u32>,
+    /// A startup item's key.
+    pub startup: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -171,6 +186,10 @@ pub struct Grid {
     /// Top of each row in content coordinates, plus the total height at the end.
     row_y: Vec<f32>,
     header_totals: HashMap<&'static str, String>,
+    /// The Startup apps page's "Last BIOS time: " and its value ("21.1 seconds").
+    bios: Option<(String, String)>,
+    /// The rows' visible width (without the vertical bar), from the last layout.
+    view_w: f32,
     expanded: HashSet<String>,
     selected: Option<String>,
     hover: Option<usize>,
@@ -206,6 +225,10 @@ pub struct Grid {
     extent: (f32, f32),
     header_h: f32,
     bars: ScrollBars,
+    /// The empty `CtrlNotifySink` DirectUI keeps at the vertical bar's rectangle (observed on
+    /// Processes and Startup apps: `Pane "" CtrlNotifySink` under TmWindow, childless, before
+    /// Page "Tables", where the bar is), shown while the bar shows.
+    sink: Option<windows::Win32::Foundation::HWND>,
     /// Keyboard focus holder and UI Automation provider (uia.rs).
     access: Access,
     /// Item types for the automation ids, from the last snapshot.
@@ -247,6 +270,7 @@ impl Grid {
         let defs = match tab {
             Tab::Processes => cols::processes_catalog(npu),
             Tab::Users => cols::users_catalog(npu),
+            Tab::Startup => cols::startup_catalog(),
         };
         // The Users list has no group headers.
         let grouping = grouping && tab == Tab::Processes;
@@ -262,13 +286,22 @@ impl Grid {
         let name_sorted = cols.first().is_some_and(cols::is_sorted);
         let access = Access::new(parent)?;
         let bars = ScrollBars::new(access.hwnd, dark);
+        let sink = crate::perfuia::make_sink(access.hwnd);
+        if let Some(s) = sink {
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(s, windows::Win32::UI::WindowsAndMessaging::SW_HIDE);
+            }
+        }
         {
             let mut m = access.model.lock().unwrap();
             m.vbar_hwnd = bars.vbar.0 as isize;
             m.hbar_hwnd = bars.hbar.0 as isize;
-            m.users = tab == Tab::Users;
+            // the Startup list's items and panes are laid out as the Users list's
+            m.users = matches!(tab, Tab::Users | Tab::Startup);
+            m.startup = tab == Tab::Startup;
         }
         let mut g = Grid {
+            sink,
             tab,
             defs,
             cols,
@@ -281,6 +314,8 @@ impl Grid {
             rows: Vec::new(),
             row_y: vec![0.0],
             header_totals: HashMap::new(),
+            bios: None,
+            view_w: 0.0,
             expanded: HashSet::new(),
             selected: None,
             hover: None,
@@ -372,7 +407,8 @@ impl Grid {
     fn set_header_height(&mut self) {
         self.sync_header_focus();
         let boxed_heat = self.focused && !self.hdr_mouse && self.hdr_focus.and_then(|v| self.vis.get(v)).is_some_and(|&i| self.defs[i].heat());
-        let h = HEADER_H + if boxed_heat { 2.0 } else { 0.0 };
+        let base = if self.tab == Tab::Startup { HEADER_H_STARTUP } else { HEADER_H };
+        let h = base + if boxed_heat { 2.0 } else { 0.0 };
         if h != self.header_h {
             self.header_h = h;
             self.layout_bars();
@@ -591,6 +627,7 @@ impl Grid {
             hwnd: r.hwnd,
             members: r.members.clone(),
             session: r.session,
+            startup: r.startup,
         })
     }
 
@@ -606,6 +643,11 @@ impl Grid {
         let Some(data) = self.data.clone() else { return };
         let view = view_of(self.tab, &data);
         self.header_totals.clear();
+        // `_SetBIOSPostTime` 0x1401b68f0: "%.1f" into "%1 seconds" (37605) after "Last BIOS
+        // time: " (37604); the line stays hidden without a POST time
+        if self.tab == Tab::Startup {
+            self.bios = data.snap.startup.as_ref().and_then(|s| s.bios_seconds).map(|v| (tm_res::mui(37604).to_string(), tm_res::fmt(tm_res::mui(37605), &[&format!("{v:.1}")])));
+        }
         for (k, c) in &view.headers {
             self.header_totals.insert(*k, c.text.clone());
         }
@@ -724,6 +766,7 @@ impl Grid {
                     members: Vec::new(),
                     package_group: false,
                     session: None,
+                    startup: None,
                 });
             }
             out.extend(sec_rows);
@@ -763,6 +806,12 @@ impl Grid {
             }
         }
         let live: HashSet<String> = view.sections.iter().flat_map(|s| s.rows.iter()).map(row_key).collect();
+        // observed on Startup apps: a filter doesn't change the tie order; once it is cleared
+        // the rows are back in their order from before (not checked on Processes and Users)
+        if self.tab == Tab::Startup && !needle.is_empty() {
+            new_ranks.clear();
+            n = 0;
+        }
         for (k, v) in ranks {
             if live.contains(&k) && !new_ranks.contains_key(&k) {
                 new_ranks.insert(k, n + v);
@@ -787,6 +836,11 @@ impl Grid {
             .map(|r| {
                 // a user row is item type 1, with 0x10000000 for the own session (observed id
                 // "268435457:1")
+                // a startup item's own type (0x2000, 0x8000 for a missing file, 0x22000 packaged)
+                if r.row_kind == RowKind::Startup {
+                    let t = r.startup.and_then(|k| data.snap.startup.as_ref()?.items.iter().find(|i| i.key == k).map(|i| i.item_type)).unwrap_or(0x2000);
+                    return (r.key.clone(), t);
+                }
                 if r.row_kind == RowKind::User {
                     let own = r.session.is_some_and(|id| data.snap.sessions.iter().any(|s| s.id == id && s.current));
                     return (r.key.clone(), 1 | if own { 0x1000_0000 } else { 0 });
@@ -880,7 +934,7 @@ impl Grid {
             .collect();
         let icon_pid = match r.kind {
             RowKind::Group => r.icon_pid.or(r.members.first().copied()),
-            RowKind::User => None,
+            RowKind::User | RowKind::Startup => None,
             _ => r.pid,
         };
         // a package group is immersive: its root's package logo whatever the root's own icon
@@ -892,11 +946,13 @@ impl Grid {
         // a user row shows the account picture (`_SetSessionIcon`)
         let icon = match r.kind {
             RowKind::User => r.session.and_then(|id| self.data.as_ref()?.snap.sessions.iter().find(|s| s.id == id).map(|s| format!("{}{}", crate::gfx::USER, s.sid))),
+            // `WdcStartupMonitor::_SetIcon` 0x140039e68: the file's icon, a packaged task's logo
+            RowKind::Startup => r.startup.and_then(|k| self.data.as_ref()?.snap.startup.as_ref()?.items.iter().find(|i| i.key == k).map(|i| i.icon.clone())),
             _ => icon,
         };
         let efficiency = r.cells.get("Status").is_some_and(|c| c.text == tm_res::mui(36016));
         let suspended = r.cells.get("Status").is_some_and(|c| c.text == tm_res::mui(32212));
-        VRow { key, kind: VKind::Item, row_kind: r.kind, depth, expandable, expanded, cells, heat, icon, efficiency, suspended, pid: r.pid, hwnd: r.hwnd, members: r.members.clone(), package_group: r.package_group, session: r.session }
+        VRow { key, kind: VKind::Item, row_kind: r.kind, depth, expandable, expanded, cells, heat, icon, efficiency, suspended, pid: r.pid, hwnd: r.hwnd, members: r.members.clone(), package_group: r.package_group, session: r.session, startup: r.startup }
     }
 
     /// The Status cell's glyph, its (light, dark) color, and the strings for its automation
@@ -929,7 +985,10 @@ impl Grid {
     /// selection fills cover them; the pointer outside them hits no row.
     fn item_span(&self, depth: u8) -> (f32, f32) {
         let end = self.xs().last().copied().unwrap_or(0.0);
-        if depth == 0 {
+        if depth == 0 && self.tab == Tab::Startup {
+            // observed: a startup item's fills run to the list's right edge past the columns
+            (1.0, (end + 2.0).max(self.view_w - 1.0))
+        } else if depth == 0 {
             (1.0, end + 2.0)
         } else {
             (7.0 + depth as f32 * INDENT, end + 1.0)
@@ -1004,9 +1063,12 @@ impl Grid {
         let (v, hz) = self.needs_bars(w, list_h);
         let t = self.bar_dip();
         if let Ok(sfe) = windows::core::Interface::cast::<FrameworkElement>(&self.scroller) {
+            // the Startup apps page's GridHost starts below its "Last BIOS time" line; the
+            // scroller (which takes the pointer input) shares ContentArea's top with it
+            let band = if self.tab == Tab::Startup { BIOS_BAND } else { 0.0 };
             let _ = sfe.SetMargin(tm_xaml::Windows::UI::Xaml::Thickness {
                 Left: 0.0,
-                Top: self.header_h as f64 + 1.0,
+                Top: (band + self.header_h) as f64 + 1.0,
                 Right: if v { t as f64 } else { 0.0 },
                 Bottom: if hz { t as f64 } else { 0.0 },
             });
@@ -1027,6 +1089,7 @@ impl Grid {
         let full = windows::Win32::Foundation::RECT { left: px(origin.X) + inset, top: px(origin.Y), right: px(origin.X + w), bottom: px(origin.Y + h) };
         let area = windows::Win32::Foundation::RECT { left: 0, top: px(origin.Y + self.header_h + 1.0) - full.top, right: full.right - full.left, bottom: full.bottom - full.top };
         let view_w = w - if v { t } else { 0.0 };
+        self.view_w = view_w;
         let view_h = list_h - if hz { t } else { 0.0 };
         let content_w = self.xs().last().copied().unwrap_or(0.0);
         let content_h = *self.row_y.last().unwrap_or(&0.0);
@@ -1034,6 +1097,20 @@ impl Grid {
         let hi = hz.then(|| (self.scroll_x.round() as i32, view_w.max(1.0) as i32, content_w.ceil() as i32 - 1));
         let visible = self.visible;
         self.bars.layout(area, vi, hi, visible);
+        if let Some(s) = self.sink {
+            use windows::Win32::UI::WindowsAndMessaging::*;
+            let shown = self.bars.shown().0;
+            unsafe {
+                match self.bars.rects().first().filter(|_| shown) {
+                    Some(r) => {
+                        let _ = SetWindowPos(s, Some(HWND_BOTTOM), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                    }
+                    None => {
+                        let _ = ShowWindow(s, SW_HIDE);
+                    }
+                }
+            }
+        }
         // The host covers the list; it shows only where the bars are.
         self.access.place(full, visible, self.bars.rects());
         let mut sc = windows::Win32::Foundation::POINT { x: full.left, y: full.top };
@@ -1046,6 +1123,8 @@ impl Grid {
         m.scale = s;
         m.size = (w - inset as f32 / s, h);
         m.header_h = self.header_h;
+        m.band = if self.tab == Tab::Startup { BIOS_BAND } else { 0.0 };
+        m.bios = self.bios.clone();
         m.view = (view_w, view_h);
         m.scroll = (self.scroll_x, self.scroll_y);
         m.content = (content_w, content_h);
@@ -1147,6 +1226,7 @@ impl Grid {
                 RowKind::Window => r.hwnd.unwrap_or(0) as u64,
                 RowKind::Group => 0xFFFF_FFFF_0000_0000 | self.group_ids.get(&r.key).copied().unwrap_or(0),
                 RowKind::User => r.session.unwrap_or(0) as u64,
+                RowKind::Startup => r.startup.unwrap_or(0),
                 _ => r.pid.unwrap_or(0) as u64,
             };
             let parent = if r.depth > 0 { last_top } else { None };
@@ -1650,8 +1730,9 @@ impl Grid {
                     self.up_at_group = true;
                     return o;
                 }
-                // observed on Users (no group header): Up on the first row does nothing
-                if cur.is_some() && cur == first_item && self.tab == Tab::Users {
+                // observed on Users and Startup apps (no group header): Up on the first row
+                // does nothing
+                if cur.is_some() && cur == first_item && matches!(self.tab, Tab::Users | Tab::Startup) {
                     return o;
                 }
                 if cur.is_none() || cur == first_item {
@@ -1875,7 +1956,8 @@ impl Grid {
             let f_leaf = gfx.icon_format(16.0);
             // Measured: a 9 x 5 px chevron with 2 px strokes (`SortAscending` is extra bold),
             // which Segoe Fluent Icons draws at 11 px.
-            let f_arrow = gfx.icon_format_weight(11.0, DWRITE_FONT_WEIGHT_EXTRA_BOLD);
+            // Startup apps' shorter header: a 9 x 4 px chevron (measured), 10 px
+            let f_arrow = gfx.icon_format_weight(if s.tab == Tab::Startup { 10.0 } else { 11.0 }, DWRITE_FONT_WEIGHT_EXTRA_BOLD);
 
             // Rows, clipped to the area the scroll bars leave.
             let top = hh + 1.0;
@@ -1934,7 +2016,10 @@ impl Grid {
                 let dy = if shift { 1.0 } else { 0.0 };
                 let y = slot + dy;
                 let rh = s.row_y[i + 1] - s.row_y[i];
-                let (ty, tb) = (y - 1.0, y + rh - 1.0);
+                // measured: the Startup apps cells' text sits 1 px lower than the Processes and
+                // Users cells' (the icons don't move)
+                let lift = if s.tab == Tab::Startup { 0.0 } else { 1.0 };
+                let (ty, tb) = (y - lift, y + rh - lift);
                 // fills cover the item's columns (see item_span), a block's rows the top
                 // item's
                 let in_block = |b: Option<(usize, usize)>| b.is_some_and(|(a, z)| (a..=z).contains(&i));
@@ -2138,8 +2223,10 @@ impl Grid {
                 // bottom-anchored label up and right, the top-anchored total down.
                 let b = if boxed { 1.0 } else { 0.0 };
                 set(pal.text_secondary);
-                utf16(tm_res::mui(def.header), &mut text);
                 let lpad = if ci == 0 { 16.0 } else { PAD + 1.0 };
+                // observed on Startup apps' narrow columns: GDI's end ellipsis, as in the cells
+                // ("Disk I...", "Running ..." with its trailing space)
+                utf16(&crate::uia::fit_text(tm_res::mui(def.header), (rr - PAD - b) - (l + lpad + b)), &mut text);
                 let f = if def.left_aligned() { &f_left } else { &f_right };
                 dc.DrawText(&text, f, &rect(l + lpad + b, hh - 22.0 - b, rr - PAD - b, hh - 2.0 - b), &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
                 if two_line {
@@ -2155,7 +2242,9 @@ impl Grid {
                     let cx = if def.left_aligned() { ((l + 4.0) + (rr - 13.0)) / 2.0 } else { l + 15.0 };
                     set(pal.text_secondary);
                     utf16(if cols::is_ascending(&s.cols[ci]) { "\u{E70E}" } else { "\u{E70D}" }, &mut text);
-                    dc.DrawText(&text, &f_arrow, &rect(cx - 10.0, -1.0, cx + 10.0, 19.0), &brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+                    // measured on Startup apps: the smaller chevron 1 px further right and down
+                    let (ax, ay) = if s.tab == Tab::Startup { (1.0, 1.0) } else { (0.0, 0.0) };
+                    dc.DrawText(&text, &f_arrow, &rect(cx - 10.0 + ax, -1.0 + ay, cx + 10.0 + ax, 19.0 + ay), &brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
                 }
             }
             set(pal.divider);
@@ -2227,6 +2316,11 @@ pub fn matches(r: &Row, needle: &str) -> bool {
             return true;
         }
     }
+    // a startup item's entity also carries its command line (`CreateEntityForStartupInfo`
+    // 0x14005f238: name, publisher, command line; observed: "exe" keeps every row)
+    if r.kind == RowKind::Startup && r.cells.get("Command line").is_some_and(|c| c.text.to_lowercase().contains(needle)) {
+        return true;
+    }
     if let Some(pid) = r.pid {
         if needle.chars().all(|c| c.is_ascii_digit()) && pid.to_string().starts_with(needle) {
             return true;
@@ -2242,6 +2336,7 @@ pub fn row_key(r: &Row) -> String {
         RowKind::Window => format!("w:{}", r.hwnd.unwrap_or(0)),
         RowKind::Service => format!("s:{}:{}", r.pid.unwrap_or(0), name_of(r)),
         RowKind::User => format!("u:{}", r.session.unwrap_or(0)),
+        RowKind::Startup => format!("st:{}", r.startup.unwrap_or(0)),
     }
 }
 

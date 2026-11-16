@@ -23,33 +23,51 @@
         <AppBarButton.Icon><FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xEFDA;" /></AppBarButton.Icon>
       </AppBarButton>
       <AppBarSeparator />
-      <AppBarButton x:Name="StartupAppsPage_EnableRunOnStartupButton" Label="@{StartupAppsPage_EnableRunOnStartupButton/Label}" AccessKey="@{StartupAppsPage_EnableRunOnStartupButton/AccessKey}" IsEnabled="False"
+      <AppBarButton x:Name="StartupAppsPage_EnableRunOnStartupButton" Label="@{StartupAppsPage_EnableRunOnStartupButton/Label}" AccessKey="@{StartupAppsPage_EnableRunOnStartupButton/AccessKey}" IsEnabled="{Binding CanEnableStartup}"
                     ToolTipService.ToolTip="@{StartupAppsPage_EnableRunOnStartupButton/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip}">
         <AppBarButton.Icon><FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xF78C;" /></AppBarButton.Icon>
       </AppBarButton>
-      <AppBarButton x:Name="StartupAppsPage_DisableRunOnStartupButton" Label="@{StartupAppsPage_DisableRunOnStartupButton/Label}" AccessKey="@{StartupAppsPage_DisableRunOnStartupButton/AccessKey}" IsEnabled="False"
+      <AppBarButton x:Name="StartupAppsPage_DisableRunOnStartupButton" Label="@{StartupAppsPage_DisableRunOnStartupButton/Label}" AccessKey="@{StartupAppsPage_DisableRunOnStartupButton/AccessKey}" IsEnabled="{Binding CanDisableStartup}"
                     ToolTipService.ToolTip="@{StartupAppsPage_DisableRunOnStartupButton/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip}">
         <AppBarButton.Icon><FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE733;" /></AppBarButton.Icon>
       </AppBarButton>
-      <AppBarButton x:Name="StartupAppsPage_PropertiesButton" Label="@{StartupAppsPage_PropertiesButton/Label}" AccessKey="@{StartupAppsPage_PropertiesButton/AccessKey}" IsEnabled="False"
+      <AppBarButton x:Name="StartupAppsPage_PropertiesButton" Label="@{StartupAppsPage_PropertiesButton/Label}" AccessKey="@{StartupAppsPage_PropertiesButton/AccessKey}" IsEnabled="{Binding HasSelection}"
                     ToolTipService.ToolTip="@{StartupAppsPage_PropertiesButton/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip}">
         <AppBarButton.Icon><FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE679;" /></AppBarButton.Icon>
       </AppBarButton>
       <!-- observed: secondary commands, in the "..." overflow at every width -->
       <CommandBar.SecondaryCommands>
-        <AppBarButton x:Name="TaskManager_OpenFileLocationButton" Label="@{TaskManager_OpenFileLocationButton/Label}" AccessKey="@{TaskManager_OpenFileLocationButton/AccessKey}" IsEnabled="False"
+        <AppBarButton x:Name="TaskManager_OpenFileLocationButton" Label="@{TaskManager_OpenFileLocationButton/Label}" AccessKey="@{TaskManager_OpenFileLocationButton/AccessKey}" IsEnabled="{Binding HasSelection}"
                       ToolTipService.ToolTip="@{TaskManager_OpenFileLocationButton/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip}">
           <AppBarButton.Icon><FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xED25;" /></AppBarButton.Icon>
         </AppBarButton>
-        <AppBarButton x:Name="TaskManager_SearchOnlineButton" Label="@{TaskManager_SearchOnlineButton/Label}" AccessKey="@{TaskManager_SearchOnlineButton/AccessKey}" IsEnabled="False"
+        <AppBarButton x:Name="TaskManager_SearchOnlineButton" Label="@{TaskManager_SearchOnlineButton/Label}" AccessKey="@{TaskManager_SearchOnlineButton/AccessKey}" IsEnabled="{Binding HasSelection}"
                       ToolTipService.ToolTip="@{TaskManager_SearchOnlineButton/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip}">
           <AppBarButton.Icon><FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xF78B;" /></AppBarButton.Icon>
         </AppBarButton>
       </CommandBar.SecondaryCommands>
     </CommandBar>
   </Grid>
+  <!-- observed: StartupAppsPage_CommandBarUpdate(enable, disable, open file location,
+       properties, search online) on a selection change: Enable for a disabled item, Disable
+       for any other, the other three whenever a row is selected -->
   <Grid x:Name="ContentArea" Grid.Row="1">
-    <Grid x:Name="GridHost" />
+    <!-- The DirectUI page's "Last BIOS time" line (BIOSPostTimeHolder), the list's header 47 px
+         below the command bar. Measured glyphs: the value's last pixel 20 px from the page's
+         right edge, the text's top 20 px below the command bar's divider, 9 px between the
+         label's colon and the value (the label's trailing space, which a TextBlock drops, and
+         DirectUI's padding). Its automation elements are the grid's (uia.rs), so the text
+         blocks are raw-view only. -->
+    <StackPanel x:Name="BIOSPostTimeHolder" Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,15,18,0" Visibility="Collapsed"
+                AutomationProperties.AccessibilityView="Raw">
+      <TextBlock x:Name="BIOSPostTimeLabel" FontSize="12" Margin="0,0,6,0" Foreground="{ThemeResource TextFillColorPrimaryBrush}" AutomationProperties.AccessibilityView="Raw" />
+      <TextBlock x:Name="BIOSPostTimeText" FontSize="12" Foreground="{ThemeResource TextFillColorPrimaryBrush}" AutomationProperties.AccessibilityView="Raw" />
+    </StackPanel>
+    <Grid x:Name="GridHost" Margin="0,47,0,0" />
+    <ScrollViewer x:Name="Scroller" Margin="0,47,0,0" HorizontalScrollMode="Enabled" HorizontalScrollBarVisibility="Hidden"
+                  VerticalScrollMode="Enabled" VerticalScrollBarVisibility="Hidden" ZoomMode="Disabled" IsTabStop="True">
+      <Canvas x:Name="ScrollContent" Background="Transparent" HorizontalAlignment="Left" VerticalAlignment="Top" />
+    </ScrollViewer>
     <!-- observed: centred under the command bar, 14 px regular title, the hint right below it,
          the link 17 px further down (EmptyListExperience.xbf) -->
     <StackPanel x:Name="EmptyState" Visibility="Collapsed" VerticalAlignment="Center" HorizontalAlignment="Center" MaxWidth="400">

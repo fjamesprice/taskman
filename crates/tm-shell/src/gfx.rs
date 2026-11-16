@@ -280,6 +280,10 @@ unsafe extern "system" fn icon_worker(_: windows::Win32::System::Threading::PTP_
                 user_tile_path(sid).and_then(|f| load_image(w, &f, size))
             } else if let Some(exe) = key.strip_prefix(APP) {
                 shortcut_icon(w, &mut resolver, exe, size).or_else(|| extract(w, exe, size))
+            } else if let Some(img) = key.strip_prefix(IMAGE) {
+                load_image(w, img, size)
+            } else if let Some(file) = key.strip_prefix(FILE) {
+                file_icon(w, &mut resolver, file, size)
             } else {
                 extract(w, &path, size)
             }
@@ -378,6 +382,36 @@ pub const LOGO: &str = "logo:";
 pub const APP: &str = "app:";
 /// Icon key prefix: the account picture of the user whose SID string follows (Users rows).
 pub const USER: &str = "user:";
+/// Icon key prefix: an image file, loaded as a logo (packaged startup tasks).
+pub const IMAGE: &str = "img:";
+/// Icon key prefix: a file's Start menu shortcut icon or its own icon, or for a file that
+/// doesn't exist the icon of its type
+/// (Startup apps rows; observed: a missing .exe shows the generic program icon, a path without
+/// an extension the blank document).
+pub const FILE: &str = "file:";
+
+fn file_icon(wic: &IWICImagingFactory, resolver: &mut Option<windows::core::IUnknown>, path: &str, size: u32) -> Option<Vec<u8>> {
+    use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL;
+    use windows::Win32::UI::Shell::{PathFileExistsW, SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_SMALLICON, SHGFI_USEFILEATTRIBUTES};
+    unsafe {
+        if !path.starts_with(r"\\") && PathFileExistsW(&HSTRING::from(path)).is_ok() {
+            // observed: as for a desktop process, the Start menu shortcut's icon first
+            // (Folding@home's HideConsole.exe shows its shortcut's icon)
+            if let Some(p) = shortcut_icon(wic, resolver, path, size).or_else(|| extract(wic, path, size)) {
+                return Some(p);
+            }
+        }
+        let mut info = SHFILEINFOW::default();
+        let w: Vec<u16> = path.encode_utf16().chain(Some(0)).collect();
+        let ok = SHGetFileInfoW(windows::core::PCWSTR(w.as_ptr()), FILE_ATTRIBUTE_NORMAL, Some(&mut info), std::mem::size_of::<SHFILEINFOW>() as u32, SHGFI_ICON | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES);
+        if ok == 0 || info.hIcon.is_invalid() {
+            return None;
+        }
+        let out = icon_pixels(wic, info.hIcon, size);
+        let _ = DestroyIcon(info.hIcon);
+        out
+    }
+}
 
 /// The account picture's file (`WdcUserMonitor::_SetSessionIcon` 0x1400888f8):
 /// `CLSID_UserTileStore` {09c5dd34-009d-40fa-bcb9-0165ad0c15d4} as

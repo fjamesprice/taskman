@@ -192,6 +192,8 @@ enum Ev {
     ServiceCmd(u32),
     /// A Users command bar button (the row menu's command id).
     UserCmd(u32),
+    /// A Startup apps command bar button (the row menu's command id).
+    StartupCmd(u32),
     /// The Disconnect or Sign off confirmation was accepted: (command, session).
     UserConfirmed(u32, u32),
     Rendering,
@@ -436,6 +438,8 @@ pub fn run(cfg: Config) -> Result<i32> {
     page_vm.set_bool("CanStopService", false);
     page_vm.set_bool("CanEfficiencyMode", false);
     page_vm.set_bool("HasSelection", false);
+    page_vm.set_bool("CanEnableStartup", false);
+    page_vm.set_bool("CanDisableStartup", false);
     let settings_vm = Vm::new();
     settings_vm.set_i32("AppThemeIndex", app_theme.index());
     let start_index = settings.get_u64(keys::DEFAULT_START_PAGE).and_then(PageId::from_index).unwrap_or(PageId::Processes).index();
@@ -1075,6 +1079,27 @@ impl Shell {
                 }
                 Content::Grid(g)
             }
+            PageId::StartupApps => {
+                // The original's Startup apps page is a DirectUI AtmView too
+                // (`TmStartupPageView`), with the "Last BIOS time" line above the header.
+                let g = Grid::new(&self.gfx, &root, self.hwnd, crate::grid::Tab::Startup, self.mode == Mode::Dark, false, self.settings.list_columns(crate::grid::STARTUP_TAB), false, [false; 3])?;
+                wire_grid_page(p, &root, &g)?;
+                for (name, c) in [
+                    ("StartupAppsPage_EnableRunOnStartupButton", menus::cmd::ENABLE_STARTUP),
+                    ("StartupAppsPage_DisableRunOnStartupButton", menus::cmd::DISABLE_STARTUP),
+                    ("StartupAppsPage_PropertiesButton", menus::cmd::PROPERTIES),
+                    ("TaskManager_OpenFileLocationButton", menus::cmd::OPEN_FILE_LOCATION),
+                    ("TaskManager_SearchOnlineButton", menus::cmd::SEARCH_ONLINE),
+                ] {
+                    if let Ok(b) = find::<ButtonBase>(&root, name) {
+                        b.Click(&RoutedEventHandler::new(move |_, _| {
+                            post(Ev::StartupCmd(c));
+                            Ok(())
+                        }))?;
+                    }
+                }
+                Content::Grid(g)
+            }
             PageId::Details => {
                 // The list is a SysListView32 in its own window over GridHost; the page's XAML
                 // ScrollViewer isn't used.
@@ -1249,7 +1274,10 @@ impl Shell {
         tm_data::services::set_all_wanted(p == PageId::Services);
         // Likewise the sessions, for the Users page.
         tm_data::sessions::set_wanted(p == PageId::Users);
-        if matches!(p, PageId::Services | PageId::Users) {
+        // And the startup items, for Startup apps (read once, then on Run key and Startup
+        // folder changes; `startup::current`).
+        tm_data::startup::set_wanted(p == PageId::StartupApps);
+        if matches!(p, PageId::Services | PageId::Users | PageId::StartupApps) {
             self.pump.refresh_now();
         }
         // AtmDashboard::OnNavigateTo -> OnWindowResize, before the page's next data.
@@ -1316,6 +1344,10 @@ impl Shell {
         }
         if p == PageId::Services && self.current == Some(p) {
             // The command bar follows the selected services' states (UpdateXamlCommandBar).
+            self.update_commands();
+        }
+        if p == PageId::StartupApps && self.current == Some(p) {
+            self.update_bios_time();
             self.update_commands();
         }
         if p == PageId::Details {
@@ -1394,6 +1426,21 @@ impl Shell {
 
     fn update_commands(&mut self) {
         let Some(p) = self.current else { return };
+        if p == PageId::StartupApps {
+            // `TmCommandBar::OnSelectedItemChanged` 0x140079f5c for tab 3:
+            // StartupAppsPage_CommandBarUpdate(state == 9, state != 9, sel, sel, sel) with the
+            // item's `WdcStartupMonitor::GetState` (8 enabled, 9 disabled, 0xE/0xF the same
+            // that the user can't change): Enable only for a disabled item the user may
+            // change, Disable for any other item (observed: Enable greyed and Disable enabled
+            // on an enabled item, the reverse on a disabled one; Properties, Open file
+            // location and Search online enabled for every row, packaged and missing files
+            // included).
+            let st = self.startup_selection().map(|(it, admin)| startup_state(&it, admin));
+            self.page_vm.set_bool("CanEnableStartup", st == Some(9));
+            self.page_vm.set_bool("CanDisableStartup", st.is_some_and(|s| s != 9));
+            self.page_vm.set_bool("HasSelection", st.is_some());
+            return;
+        }
         if p == PageId::Users {
             // UsersPage_CommandBarUpdate(sel, sel, sel): Disconnect, Open file location and
             // Search online follow whether any row is selected.
@@ -2301,6 +2348,7 @@ impl Shell {
             }
             Ev::ServiceCmd(c) => self.service_command(c),
             Ev::UserCmd(c) => self.user_command(c),
+            Ev::StartupCmd(c) => self.startup_command(c),
             Ev::UserConfirmed(c, session) => unsafe {
                 // DisconnectUser / LogoffUser (WTSDisconnectSession, WTSLogoffSession, no wait)
                 use windows::Win32::System::RemoteDesktop::{WTSDisconnectSession, WTSLogoffSession, WTS_CURRENT_SERVER_HANDLE};
@@ -2778,6 +2826,10 @@ impl Shell {
             self.user_menu(p, &sel);
             return;
         }
+        if sel.kind == tm_model::views::RowKind::Startup {
+            self.startup_menu();
+            return;
+        }
         let t = self.item_type(sel.kind, sel.pid.or(sel.members.first().copied()), sel.hwnd);
         let proc_ = sel.pid.and_then(|pid| self.data.as_ref().and_then(|d| d.snap.processes.iter().find(|q| q.pid == pid)));
         let ctx = menus::RowContext {
@@ -2822,6 +2874,93 @@ impl Shell {
         if c != 0 {
             self.command(p, c);
         }
+    }
+
+    /// The selected startup item and whether Task Manager runs as an administrator.
+    fn startup_selection(&mut self) -> Option<(tm_data::startup::Item, bool)> {
+        let key = self.grid_mut(PageId::StartupApps)?.selection_info()?.startup?;
+        let snap = self.data.as_ref()?.snap.clone();
+        let it = snap.startup.as_ref()?.items.iter().find(|i| i.key == key)?.clone();
+        Some((it, snap.is_admin))
+    }
+
+    /// Menu 30213 for a startup item (`TmCommandBar::_ItemTypeSpecificMenuItemShowCB`).
+    fn startup_menu(&mut self) {
+        let Some((it, admin)) = self.startup_selection() else { return };
+        let ctx = menus::StartupContext { item_type: it.item_type, state: startup_state(&it, admin) };
+        let Some(menu) = tm_res::menu(30213) else { return };
+        let m = menus::build(&menu, &|c| menus::startup_row_state(c, &ctx), &|_| true, &[menus::cmd::EXPAND, menus::cmd::COLLAPSE]);
+        let c = menus::track(self.hwnd, m);
+        if c != 0 {
+            self.startup_command(c);
+        }
+    }
+
+    /// `WdcStartupMonitor::AtmOnProcessCommand` 0x1401b4440 on the selected item.
+    fn startup_command(&mut self, c: u32) {
+        use menus::cmd;
+        let Some((it, _)) = self.startup_selection() else { return };
+        // Open file location, Search online and Properties parse the item's raw command line
+        // again (`TmGetDetailsFromCrudeCmdLine`)
+        let parsed = tm_data::startup::parse_command_line(&it.raw);
+        match c {
+            cmd::ENABLE_STARTUP | cmd::DISABLE_STARTUP => {
+                let enable = c == cmd::ENABLE_STARTUP;
+                // EnableItem/DisableItem do nothing when the item already has that state
+                if it.enabled != enable {
+                    let ok = if it.packaged() {
+                        tm_data::startup::set_packaged_enabled(it.key, &it.package_full_name, &it.task_id, enable)
+                    } else {
+                        match tm_data::startup::set_approval(it.key, &it.value_name, enable) {
+                            Ok(()) => true,
+                            Err(e) => {
+                                log!("startup item {:?}: {e:?}", it.value_name);
+                                false
+                            }
+                        }
+                    };
+                    log!("startup item {:?} {}: {}", it.name, if enable { "enabled" } else { "disabled" }, if ok { "ok" } else { "failed" });
+                    self.pump.refresh_now();
+                }
+            }
+            cmd::OPEN_FILE_LOCATION => {
+                if let Some(p) = parsed.filter(|p| !p.app.is_empty()) {
+                    open_file_location(&p.app);
+                }
+            }
+            cmd::SEARCH_ONLINE => {
+                // the application's file name and the item's name
+                let file = parsed.map(|p| p.app.rsplit('\\').next().unwrap_or("").to_string()).unwrap_or_default();
+                search_online(&file, &it.name);
+            }
+            cmd::PROPERTIES => {
+                if let Some(p) = parsed.filter(|p| !p.app.is_empty()) {
+                    unsafe {
+                        let _ = windows::Win32::UI::Shell::SHObjectProperties(Some(self.hwnd), windows::Win32::UI::Shell::SHOP_FILEPATH, &HSTRING::from(p.app.as_str()), None);
+                    }
+                }
+            }
+            _ => self.command(PageId::StartupApps, c),
+        }
+    }
+
+    /// The Startup apps page's "Last BIOS time" line (`_SetBIOSPostTime`), shown once a POST
+    /// time is known.
+    fn update_bios_time(&mut self) {
+        let Some(root) = self.pages.get(&PageId::StartupApps).map(|p| p.root.clone()) else { return };
+        let secs = self.data.as_ref().and_then(|d| d.snap.startup.as_ref().and_then(|s| s.bios_seconds));
+        let _ = (|| -> Result<()> {
+            let holder: UIElement = find(&root, "BIOSPostTimeHolder")?;
+            match secs {
+                Some(v) => {
+                    find::<tm_xaml::Windows::UI::Xaml::Controls::TextBlock>(&root, "BIOSPostTimeLabel")?.SetText(&HSTRING::from(tm_res::mui(37604)))?;
+                    find::<tm_xaml::Windows::UI::Xaml::Controls::TextBlock>(&root, "BIOSPostTimeText")?.SetText(&HSTRING::from(tm_res::fmt(tm_res::mui(37605), &[&format!("{v:.1}")])))?;
+                    holder.SetVisibility(Visibility::Visible)?;
+                }
+                None => holder.SetVisibility(Visibility::Collapsed)?,
+            }
+            Ok(())
+        })();
     }
 
     /// A Users command on the selected row (`WdcUserMonitor::AtmOnProcessCommand`: the user
@@ -2984,6 +3123,19 @@ impl Shell {
                 let _ = DestroyWindow(self.hwnd);
             }
         }
+    }
+}
+
+/// `WdcStartupMonitor::GetState` 0x1401b517c: 8 enabled, 9 disabled; without administrator
+/// rights an item outside the user's own Run key, Startup folder and packaged tasks is 0xF
+/// (enabled) or 0xE (disabled).
+fn startup_state(it: &tm_data::startup::Item, admin: bool) -> u32 {
+    let own = tm_data::startup::can_change(it.key, admin);
+    match (it.enabled, own) {
+        (true, true) => 8,
+        (false, true) => 9,
+        (true, false) => 0xF,
+        (false, false) => 0xE,
     }
 }
 

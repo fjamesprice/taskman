@@ -73,6 +73,9 @@ pub mod cmd {
     pub const START_SERVICE: u32 = 30415;
     pub const STOP_SERVICE_LIST: u32 = 30416;
     pub const RESTART_SERVICE: u32 = 30417;
+    /// Menu 30213 and the Startup apps command bar: Enable (37603), Disable (37602).
+    pub const ENABLE_STARTUP: u32 = 37603;
+    pub const DISABLE_STARTUP: u32 = 37602;
 }
 
 /// A row's `_tagTM_ITEMTYPE` from the snapshot (see the module comment).
@@ -93,6 +96,8 @@ pub fn item_type(snap: Option<&tm_data::snapshot::Snapshot>, kind: tm_model::vie
         RowKind::Service => SERVICE | if pid.and_then(proc_of).is_some_and(|p| p.name.eq_ignore_ascii_case("svchost.exe")) { SERVICE_HOST } else { 0 },
         // the own session adds 0x10000000; the grid sets it
         RowKind::User => 1,
+        // the grid takes the item's own type from the startup data
+        RowKind::Startup => 0x2000,
         RowKind::Group | RowKind::Process => {
             let mut f = PROCESS | if kind == RowKind::Group { GROUP } else { 0 };
             if let Some(p) = pid.and_then(proc_of) {
@@ -155,6 +160,38 @@ pub struct RowContext {
     pub users_page: bool,
     /// The process has a window in Task Manager's window list (`TmCanSwitchTo` tab 4).
     pub has_window: bool,
+}
+
+/// What menu 30213 needs about a startup item: its item type and its
+/// `WdcStartupMonitor::GetState` (8 enabled, 9 disabled, 0xF and 0xE when the user can't
+/// change it).
+pub struct StartupContext {
+    pub item_type: u32,
+    pub state: u32,
+}
+
+/// Menu 30213 (`TmCommandBar::_ItemTypeSpecificMenuItemShowCB` 0x1400e4818 for a 0x2000 item):
+/// of Enable and Disable only the one that applies shows, greyed when the user can't change
+/// the item; Open file location and Properties are greyed for an item whose file doesn't
+/// exist (0x8000; with feature 62257399, off here, Properties stays on for a packaged one);
+/// Expand and Collapse only for an item with processes under it (none in the clone).
+pub fn startup_row_state(id: u32, c: &StartupContext) -> State {
+    let missing = c.item_type & 0x8000 != 0;
+    match id {
+        cmd::EXPAND | cmd::COLLAPSE => State::HIDE,
+        cmd::ENABLE_STARTUP => match c.state {
+            9 => State::SHOW,
+            0xE => State::DISABLED,
+            _ => State::HIDE,
+        },
+        cmd::DISABLE_STARTUP => match c.state {
+            8 => State::SHOW,
+            0xF => State::DISABLED,
+            _ => State::HIDE,
+        },
+        cmd::OPEN_FILE_LOCATION | cmd::PROPERTIES if missing => State::DISABLED,
+        _ => State::SHOW,
+    }
 }
 
 /// What `_IsUserContextMenuEnabled` needs about a user row.

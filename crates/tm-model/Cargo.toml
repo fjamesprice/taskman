@@ -8,8 +8,9 @@ description = "Process tree, Apps/Background/Windows grouping, friendly names, c
 [dependencies]
 tm-data = { path = "../tm-data" }
 tm-settings = { path = "../tm-settings" }
+tm-res = { path = "../tm-res" }
 serde.workspace = true
 
 [dependencies.windows]
 workspace = true
-features = ["Win32_Foundation", "Win32_Globalization"]
+features = ["Win32_Foundation", "Win32_Globalization", "Win32_System_Time"]
