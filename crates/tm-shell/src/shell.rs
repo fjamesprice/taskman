@@ -194,6 +194,10 @@ enum Ev {
     UserCmd(u32),
     /// A Startup apps command bar button (the row menu's command id).
     StartupCmd(u32),
+    /// App history's Open app (Switch to) or a row menu command.
+    AppHistoryCmd(u32),
+    /// A press released in App history's band above the header, at (x, y) DIPs.
+    BandClick(f32, f32),
     /// The Disconnect or Sign off confirmation was accepted: (command, session).
     UserConfirmed(u32, u32),
     Rendering,
@@ -457,6 +461,8 @@ pub fn run(cfg: Config) -> Result<i32> {
         settings_vm.set_bool(name, settings.get_bool(key).unwrap_or(dflt));
     }
     tm_data::sessions::set_full_name(settings.get_bool(keys::SHOW_FULL_ACCOUNT_NAME).unwrap_or(false));
+    tm_data::apphistory::set_show_all(settings.get_bool(keys::APP_HISTORY_SHOW_ALL).unwrap_or(true));
+    tm_data::apphistory::set_last_reset(settings.get_u64(keys::APP_HISTORY_LAST_RESET).unwrap_or(0));
     // observed defaults: only "Abort if insufficient memory" is checked (the options are phase 7)
     for (name, on) in [("LkdAbortIfMemoryInsufficient", true), ("LkdCaptureHypervisorPages", false), ("LkdIncludeNonEssentialPages", false), ("LkdCaptureUserPages", false)] {
         settings_vm.set_bool(name, on);
@@ -1079,6 +1085,29 @@ impl Shell {
                 }
                 Content::Grid(g)
             }
+            PageId::AppHistory => {
+                // The original's App history page is a DirectUI AtmView too
+                // (`TmAppHistoryPageView`), with the "Resource usage since ..." line and the
+                // "Delete usage history" link above the header.
+                let g = Grid::new(&self.gfx, &root, self.hwnd, crate::grid::Tab::AppHistory, self.mode == Mode::Dark, false, self.settings.list_columns(crate::grid::APP_HISTORY_TAB), false, [false; 3])?;
+                wire_grid_page(p, &root, &g)?;
+                if let Ok(b) = find::<ButtonBase>(&root, "AppHistoryPage_OpenAppButton") {
+                    b.Click(&RoutedEventHandler::new(|_, _| {
+                        post(Ev::AppHistoryCmd(menus::cmd::SWITCH_TO));
+                        Ok(())
+                    }))?;
+                }
+                if let Ok(band) = find::<UIElement>(&root, "UsageHost") {
+                    let b2 = band.clone();
+                    band.PointerReleased(&PointerEventHandler::new(move |_: Ref<IInspectable>, a: Ref<PointerRoutedEventArgs>| {
+                        if let Some(p) = a.as_ref().and_then(|a| a.GetCurrentPoint(&b2).ok()).and_then(|p| p.Position().ok()) {
+                            post(Ev::BandClick(p.X, p.Y));
+                        }
+                        Ok(())
+                    }))?;
+                }
+                Content::Grid(g)
+            }
             PageId::StartupApps => {
                 // The original's Startup apps page is a DirectUI AtmView too
                 // (`TmStartupPageView`), with the "Last BIOS time" line above the header.
@@ -1277,7 +1306,10 @@ impl Shell {
         // And the startup items, for Startup apps (read once, then on Run key and Startup
         // folder changes; `startup::current`).
         tm_data::startup::set_wanted(p == PageId::StartupApps);
-        if matches!(p, PageId::Services | PageId::Users | PageId::StartupApps) {
+        // And App history, whose monitor starts at the first visit (`SetView`) and then runs
+        // on its own thread.
+        tm_data::apphistory::set_wanted(p == PageId::AppHistory);
+        if matches!(p, PageId::Services | PageId::Users | PageId::StartupApps | PageId::AppHistory) {
             self.pump.refresh_now();
         }
         // AtmDashboard::OnNavigateTo -> OnWindowResize, before the page's next data.
@@ -1439,6 +1471,13 @@ impl Shell {
             self.page_vm.set_bool("CanEnableStartup", st == Some(9));
             self.page_vm.set_bool("CanDisableStartup", st.is_some_and(|s| s != 9));
             self.page_vm.set_bool("HasSelection", st.is_some());
+            return;
+        }
+        if p == PageId::AppHistory {
+            // AppHistoryPage_CommandBarUpdate(sel): Open app follows whether any row is
+            // selected (observed: enabled for packaged, desktop and special rows alike)
+            let sel = self.grid_mut(p).is_some_and(|g| g.has_selection());
+            self.page_vm.set_bool("HasSelection", sel);
             return;
         }
         if p == PageId::Users {
@@ -2089,7 +2128,16 @@ impl Shell {
                 tm_data::sessions::set_full_name(on);
                 self.pump.refresh_now();
             }
-            "ShowHistory" => self.settings.set_bool(keys::APP_HISTORY_SHOW_ALL, vm::as_bool(v).unwrap_or(true)),
+            "ShowHistory" => {
+                // `ToggleShowAllProcesses`: the rows, heat map totals and line follow at once
+                let on = vm::as_bool(v).unwrap_or(true);
+                self.settings.set_bool(keys::APP_HISTORY_SHOW_ALL, on);
+                tm_data::apphistory::set_show_all(on);
+                if let Some(g) = self.grid_mut(PageId::AppHistory) {
+                    g.reset_view();
+                }
+                self.pump.refresh_now();
+            }
             "ShowEcoModeDialog" => self.settings.set_bool(keys::SHOW_ECO_MODE_DIALOG, vm::as_bool(v).unwrap_or(true)),
             _ => {}
         }
@@ -2349,6 +2397,12 @@ impl Shell {
             Ev::ServiceCmd(c) => self.service_command(c),
             Ev::UserCmd(c) => self.user_command(c),
             Ev::StartupCmd(c) => self.startup_command(c),
+            Ev::AppHistoryCmd(c) => self.app_history_command(c),
+            Ev::BandClick(x, y) => {
+                if self.grid_mut(PageId::AppHistory).is_some_and(|g| g.link_hit(x, y)) {
+                    self.reset_usage();
+                }
+            }
             Ev::UserConfirmed(c, session) => unsafe {
                 // DisconnectUser / LogoffUser (WTSDisconnectSession, WTSLogoffSession, no wait)
                 use windows::Win32::System::RemoteDesktop::{WTSDisconnectSession, WTSLogoffSession, WTS_CURRENT_SERVER_HANDLE};
@@ -2811,6 +2865,9 @@ impl Shell {
         if o.row_menu {
             self.row_menu(p);
         }
+        if o.reset_usage {
+            self.reset_usage();
+        }
     }
 
     /// A row's `_tagTM_ITEMTYPE` (see `menus`).
@@ -2828,6 +2885,10 @@ impl Shell {
         }
         if sel.kind == tm_model::views::RowKind::Startup {
             self.startup_menu();
+            return;
+        }
+        if sel.kind == tm_model::views::RowKind::AppHistory {
+            self.app_history_menu();
             return;
         }
         let t = self.item_type(sel.kind, sel.pid.or(sel.members.first().copied()), sel.hwnd);
@@ -2942,6 +3003,58 @@ impl Shell {
             }
             _ => self.command(PageId::StartupApps, c),
         }
+    }
+
+    /// The selected App history entry.
+    fn app_history_selection(&mut self) -> Option<tm_data::apphistory::Entry> {
+        let key = self.grid_mut(PageId::AppHistory)?.selection_info()?.app?;
+        self.data.as_ref()?.snap.app_history.as_ref()?.entries.iter().find(|e| e.key == key).cloned()
+    }
+
+    /// Menu 30214 for an App history row.
+    fn app_history_menu(&mut self) {
+        let Some(e) = self.app_history_selection() else { return };
+        let Some(menu) = tm_res::menu(30214) else { return };
+        let m = menus::build(&menu, &|c| menus::app_history_row_state(c, e.item_type), &|_| true, &[menus::cmd::SWITCH_TO]);
+        let c = menus::track(self.hwnd, m);
+        if c != 0 {
+            self.app_history_command(c);
+        }
+    }
+
+    /// `WdcAppHistoryMonitor::AtmOnProcessCommand` 0x14019b940 on the selected entry.
+    fn app_history_command(&mut self, c: u32) {
+        use menus::cmd;
+        let Some(e) = self.app_history_selection() else { return };
+        // the mapping's primary string; System's is the kernel's image
+        let path = if e.primary.eq_ignore_ascii_case("System") { expand_env(r"%windir%\system32\ntoskrnl.exe") } else { e.primary.clone() };
+        match c {
+            // a package with one app launches its app (`LaunchImmersiveApplication`); the
+            // others do nothing
+            cmd::SWITCH_TO if e.item_type & 0x40000 != 0 => {
+                if let Some(aumid) = e.apps.first() {
+                    launch_app(aumid);
+                }
+            }
+            cmd::SEARCH_ONLINE => {
+                let file = path.rsplit('\\').next().unwrap_or(&path).to_string();
+                let name = if e.name_id != 0 { tm_res::mui(e.name_id).to_string() } else { e.name.clone() };
+                search_online(&file, &name);
+            }
+            cmd::PROPERTIES => unsafe {
+                let _ = windows::Win32::UI::Shell::SHObjectProperties(Some(self.hwnd), windows::Win32::UI::Shell::SHOP_FILEPATH, &HSTRING::from(path.as_str()), None);
+            },
+            _ => {}
+        }
+    }
+
+    /// "Delete usage history" (`_ResetUsageData`): no confirmation; the begin time becomes now
+    /// and is kept in the settings.
+    fn reset_usage(&mut self) {
+        let t = tm_data::apphistory::reset();
+        self.settings.set_u64(keys::APP_HISTORY_LAST_RESET, t);
+        self.save_settings();
+        self.pump.refresh_now();
     }
 
     /// The Startup apps page's "Last BIOS time" line (`_SetBIOSPostTime`), shown once a POST
@@ -3198,6 +3311,30 @@ fn fast_user_switching() -> bool {
         RegGetValueW(HKEY_LOCAL_MACHINE, windows::core::w!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System"), windows::core::w!("HideFastUserSwitching"), RRF_RT_REG_DWORD, None, Some(&mut v as *mut u32 as *mut _), Some(&mut n)).is_ok() && v != 0
     };
     !hidden && unsafe { GetSystemMetrics(SM_REMOTESESSION) } == 0
+}
+
+fn expand_env(s: &str) -> String {
+    let mut buf = [0u16; 520];
+    let n = unsafe { windows::Win32::System::Environment::ExpandEnvironmentStringsW(&HSTRING::from(s), Some(&mut buf)) } as usize;
+    if n == 0 || n > buf.len() {
+        s.to_string()
+    } else {
+        String::from_utf16_lossy(&buf[..n - 1])
+    }
+}
+
+/// `LaunchImmersiveApplication`: `IApplicationActivationManager::ActivateApplication` with the
+/// app's AUMID, on a worker thread.
+fn launch_app(aumid: &str) {
+    let aumid = aumid.to_string();
+    std::thread::spawn(move || unsafe {
+        use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED};
+        use windows::Win32::UI::Shell::{ApplicationActivationManager, IApplicationActivationManager, AO_NONE};
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        if let Ok(m) = CoCreateInstance::<_, IApplicationActivationManager>(&ApplicationActivationManager, None, CLSCTX_LOCAL_SERVER) {
+            let _ = m.ActivateApplication(&HSTRING::from(aumid.as_str()), None, AO_NONE);
+        }
+    });
 }
 
 fn open_file_location(path: &str) {

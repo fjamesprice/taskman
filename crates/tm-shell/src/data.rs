@@ -101,6 +101,8 @@ pub struct UiData {
     pub users: ProcessesView,
     /// The Startup apps rows (only while the Startup apps page shows; `startup::set_wanted`).
     pub startup: ProcessesView,
+    /// The App history rows (only while its page shows; `apphistory::set_wanted`).
+    pub app_history: ProcessesView,
     pub history: History,
     /// False when the sample was taken while no list page was shown: `processes` and
     /// `details` are then empty (see `DataPump::set_lists_wanted`).
@@ -138,8 +140,9 @@ impl DataPump {
             let services = if snap.all_services.is_empty() { Vec::new() } else { views::services_rows(&snap) };
             let users = if snap.sessions.is_empty() { ProcessesView::default() } else { views::users_view(&snap, nf) };
             let startup = snap.startup.as_ref().map(|s| views::startup_view(s, nf)).unwrap_or_default();
+            let app_history = snap.app_history.as_ref().map(|h| views::app_history_view(h, nf, tm_data::apphistory::show_all(), tm_data::apphistory::live_only_display())).unwrap_or_default();
             record(&mut history, &snap);
-            let data = UiData { snap: snap.clone(), processes, details, services, users, startup, history: history.clone(), has_views, build_us: t0.elapsed().as_micros() as u64 };
+            let data = UiData { snap: snap.clone(), processes, details, services, users, startup, app_history, history: history.clone(), has_views, build_us: t0.elapsed().as_micros() as u64 };
             *l2.lock().unwrap() = Some(Arc::new(data));
             let h = h2.load(Ordering::Acquire);
             if h != 0 {
@@ -161,7 +164,7 @@ impl DataPump {
     pub fn with_views(&self, d: &UiData) -> Arc<UiData> {
         let t0 = std::time::Instant::now();
         let (processes, details) = build_views(&d.snap, self.self_pid, &NumberFormat::from_user_locale());
-        Arc::new(UiData { snap: d.snap.clone(), processes, details, services: d.services.clone(), users: d.users.clone(), startup: d.startup.clone(), history: d.history.clone(), has_views: true, build_us: t0.elapsed().as_micros() as u64 })
+        Arc::new(UiData { snap: d.snap.clone(), processes, details, services: d.services.clone(), users: d.users.clone(), startup: d.startup.clone(), app_history: d.app_history.clone(), history: d.history.clone(), has_views: true, build_us: t0.elapsed().as_micros() as u64 })
     }
 
     /// Where to post `WM_APP_DATA`. Data that arrived earlier is picked up by `take`.

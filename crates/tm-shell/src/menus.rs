@@ -98,6 +98,8 @@ pub fn item_type(snap: Option<&tm_data::snapshot::Snapshot>, kind: tm_model::vie
         RowKind::User => 1,
         // the grid takes the item's own type from the startup data
         RowKind::Startup => 0x2000,
+        // the grid takes the entry's own type from the App history data
+        RowKind::AppHistory => 2,
         RowKind::Group | RowKind::Process => {
             let mut f = PROCESS | if kind == RowKind::Group { GROUP } else { 0 };
             if let Some(p) = pid.and_then(proc_of) {
@@ -190,6 +192,22 @@ pub fn startup_row_state(id: u32, c: &StartupContext) -> State {
             _ => State::HIDE,
         },
         cmd::OPEN_FILE_LOCATION | cmd::PROPERTIES if missing => State::DISABLED,
+        _ => State::SHOW,
+    }
+}
+
+/// Menu 30214 for an App history row (`TmCommandBar::_ItemTypeSpecificMenuItemShowCB` and
+/// `_ItemSpecificMenuItemShowCB` for tab 2, observed): Switch to, the default item, only for a
+/// package with one app (0x40000, Settings included; 0x20000 for an app); Search online and
+/// Properties hidden for those, greyed for the special rows (0x20: "Uninstalled processes",
+/// "System interrupts") and shown for the others, packages of several apps included.
+pub fn app_history_row_state(id: u32, item_type: u64) -> State {
+    let app = item_type & 0x60000 != 0;
+    match id {
+        cmd::SWITCH_TO if app => State::SHOW,
+        cmd::SWITCH_TO => State::HIDE,
+        cmd::SEARCH_ONLINE | cmd::PROPERTIES if app => State::HIDE,
+        cmd::SEARCH_ONLINE | cmd::PROPERTIES if item_type & 0x20 != 0 => State::DISABLED,
         _ => State::SHOW,
     }
 }
@@ -528,5 +546,27 @@ pub fn column_menu(hwnd: HWND, defs: &[tm_model::columns::ColumnDef], cols: &[tm
             let _ = AppendMenuW(m, MF_POPUP, sub.0 as usize, &HSTRING::from(label));
         }
         track(hwnd, m)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The original's menus 30214 (observed): Calculator and Settings "Switch to" only, a
+    /// desktop row, System and a package of several apps Search online and Properties, the
+    /// special rows both greyed.
+    #[test]
+    fn app_history_menu_by_item_type() {
+        let row = |t: u64| [cmd::SWITCH_TO, cmd::SEARCH_ONLINE, cmd::PROPERTIES].map(|c| {
+            let s = app_history_row_state(c, t);
+            (s.show, s.enable)
+        });
+        let (show, grey, hide) = ((true, true), (true, false), (false, false));
+        assert_eq!(row(0x40000), [show, hide, hide]);
+        assert_eq!(row(0x1040000), [show, hide, hide]);
+        assert_eq!(row(0x2), [hide, show, show]);
+        assert_eq!(row(0x80000), [hide, show, show]);
+        assert_eq!(row(0x22), [hide, grey, grey]);
     }
 }

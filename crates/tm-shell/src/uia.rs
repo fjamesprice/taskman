@@ -56,6 +56,8 @@ pub enum Action {
     Sort(String),
     ScrollTo(Option<f32>, Option<f32>),
     Focus,
+    /// The App history page's "Delete usage history" (`ResetUsageData`) was invoked.
+    ResetUsage,
 }
 
 /// Queued actions with the host window of the grid they are for (Processes or Users).
@@ -133,6 +135,10 @@ pub struct Model {
     /// "Last BIOS time" line), and that line's label and value.
     pub band: f32,
     pub bios: Option<(String, String)>,
+    /// The App history list (`apphistorytab_tables`, `TmAppHistoryPageView`, DataGrid "App
+    /// history"), and its "Resource usage since ..." line above the header.
+    pub app_history: bool,
+    pub usage: Option<String>,
     pub grouped: bool,
     pub groups: Vec<Group>,
     pub items: Vec<Item>,
@@ -200,7 +206,7 @@ fn text_width_trimmed(t: &str, max: f32) -> f32 {
 }
 
 /// Width of `t` in Segoe UI at `size` DIPs (the header totals are 16).
-fn text_width_at(t: &str, size: f32) -> f32 {
+pub(crate) fn text_width_at(t: &str, size: f32) -> f32 {
     use windows::Win32::Graphics::DirectWrite::*;
     static CACHE: Mutex<Option<(IDWriteFactory, IDWriteTextFormat, HashMap<String, f32>)>> = Mutex::new(None);
     let mut g = CACHE.lock().unwrap();
@@ -264,6 +270,10 @@ enum Node {
     /// `BIOSPostTimeText`, `WdcStartupMonitor::_SetBIOSPostTime` 0x1401b68f0).
     BiosLabel,
     BiosText,
+    /// The App history page's "Resource usage since ..." line (Edit "Resource usage text",
+    /// `LastUpdateText`) and the "Delete usage history" link (`ResetUsageData`).
+    UsageText,
+    ResetButton,
     /// The common-control scroll bars (CCVScrollBar, CCHScrollBar), the grid's first children
     /// while they show, hosting the SCROLLBAR windows.
     VScroll,
@@ -325,6 +335,7 @@ impl Model {
             Node::Host => vec![Node::Page],
             Node::Page => vec![Node::Root],
             Node::Root if self.startup && self.bios.is_some() => vec![Node::BiosLabel, Node::BiosText, Node::Header, Node::Grid],
+            Node::Root if self.app_history && self.usage.is_some() => vec![Node::UsageText, Node::ResetButton, Node::Header, Node::Grid],
             Node::Root => vec![Node::Header, Node::Grid],
             Node::Header => self.columns.iter().map(|c| Node::HeaderItem(c.id.clone())).collect(),
             Node::HeaderItem(id) => self.columns.iter().filter(|c| &c.id == id && c.total.is_some()).map(|c| Node::HeatTotal(c.id.clone())).collect(),
@@ -360,7 +371,7 @@ impl Model {
                 None => vec![],
             },
             Node::Clipped(k) => self.item(k).map(|it| it.children.iter().map(|&i| Node::Item(self.items[i].key.clone())).collect()).unwrap_or_default(),
-            Node::HeatTotal(_) | Node::Icon(_) | Node::Cell(..) | Node::StatusIcon(_) | Node::VScroll | Node::HScroll | Node::BiosLabel | Node::BiosText => vec![],
+            Node::HeatTotal(_) | Node::Icon(_) | Node::Cell(..) | Node::StatusIcon(_) | Node::VScroll | Node::HScroll | Node::BiosLabel | Node::BiosText | Node::UsageText | Node::ResetButton => vec![],
         }
     }
 
@@ -369,7 +380,7 @@ impl Model {
             Node::Host => return None,
             Node::Page => Node::Host,
             Node::Root => Node::Page,
-            Node::Header | Node::Grid | Node::BiosLabel | Node::BiosText => Node::Root,
+            Node::Header | Node::Grid | Node::BiosLabel | Node::BiosText | Node::UsageText | Node::ResetButton => Node::Root,
             Node::HeaderItem(_) => Node::Header,
             Node::HeatTotal(id) => Node::HeaderItem(id.clone()),
             Node::Group(_) | Node::VScroll | Node::HScroll => Node::Grid,
@@ -395,6 +406,7 @@ impl Model {
             Node::Group(id) => self.grouped && self.groups.iter().any(|g| g.id == *id),
             Node::StatusIcon(k) => self.item(k).is_some_and(|it| it.status_icon.is_some()),
             Node::BiosLabel | Node::BiosText => self.startup && self.bios.is_some(),
+            Node::UsageText | Node::ResetButton => self.app_history && self.usage.is_some(),
             Node::VScroll => self.vbar.is_some(),
             Node::HScroll => self.hbar.is_some(),
             _ => true,
@@ -434,6 +446,17 @@ impl Model {
                 } else {
                     (right - wt - wl, y, right - wt, y + 15.0)
                 }
+            }
+            // measured: 13 px in from the page's left edge, the text 12 px and the link 29 px
+            // below its top, 15 high, each 4 px wider than the GDI width of its 12 px text
+            Node::UsageText => {
+                let w = text_width_at(self.usage.as_ref()?, 12.0).ceil() + 4.0;
+                (13.0, -self.band + 12.0, 13.0 + w, -self.band + 27.0)
+            }
+            // measured: the link is 6 px wider than its text (112 for "Delete usage history")
+            Node::ResetButton => {
+                let w = text_width_at(tm_res::mui(38504), 12.0).ceil() + 6.0;
+                (13.0, -self.band + 29.0, 13.0 + w, -self.band + 44.0)
             }
             Node::Header => (0.0, 0.0, self.size.0, self.header_h),
             Node::HeaderItem(id) | Node::HeatTotal(id) => {
@@ -531,9 +554,9 @@ impl Model {
     /// The right edge of items and their panes: 1 px past the last column on Processes, at
     /// it on Users (observed: the user item 627 wide for 627 px of columns).
     fn right(&self) -> f32 {
-        // observed: Startup apps items reach the list's right edge (946 wide with 628 px of
-        // columns)
-        if self.startup {
+        // observed: Startup apps and App history items reach the list's right edge (946 wide
+        // with 628 and 692 px of columns)
+        if self.startup || self.app_history {
             let edge = self.vbar.map(|r| (r.left as f32 - self.origin.0) / self.scale.max(0.1)).unwrap_or(self.size.0);
             return self.end().max(edge);
         }
@@ -581,7 +604,7 @@ impl Model {
         let Some((l, t, r, b)) = self.rect_dip(n) else { return true };
         let top = self.header_h + 1.0;
         match n {
-            Node::Host | Node::Page | Node::Root | Node::Header | Node::HeaderItem(_) | Node::HeatTotal(_) | Node::Grid | Node::VScroll | Node::HScroll | Node::BiosLabel | Node::BiosText => r <= 0.0 || l >= self.size.0,
+            Node::Host | Node::Page | Node::Root | Node::Header | Node::HeaderItem(_) | Node::HeatTotal(_) | Node::Grid | Node::VScroll | Node::HScroll | Node::BiosLabel | Node::BiosText | Node::UsageText | Node::ResetButton => r <= 0.0 || l >= self.size.0,
             // observed: a collapsed item's clipped pane is offscreen
             Node::Clipped(k) if self.item(k).is_some_and(|it| !it.expanded) => true,
             _ => b <= top || t >= top + self.view.1 || r <= 0.0 || l >= self.view.0,
@@ -621,7 +644,7 @@ impl IRawElementProviderSimple_Impl for Provider_Impl {
             (_, UIA_ValuePatternId) => true,
             (Node::Item(_), UIA_SelectionItemPatternId | UIA_ExpandCollapsePatternId) => true,
             (Node::Item(_), UIA_GridPatternId) => selected,
-            (Node::HeaderItem(_), UIA_InvokePatternId) => true,
+            (Node::HeaderItem(_) | Node::ResetButton, UIA_InvokePatternId) => true,
             (Node::Grid, UIA_GridPatternId | UIA_TablePatternId | UIA_ScrollPatternId | UIA_SelectionPatternId) => true,
             (Node::Cell(..), UIA_GridItemPatternId | UIA_TableItemPatternId) => true,
             (Node::Group(_) | Node::Item(_) | Node::Details(_) | Node::Icon(_) | Node::Cell(..) | Node::Clipped(_) | Node::StatusIcon(_), UIA_ScrollItemPatternId) => true,
@@ -646,6 +669,8 @@ impl IRawElementProviderSimple_Impl for Provider_Impl {
             UIA_ControlTypePropertyId => match n {
                 Node::Host | Node::Page | Node::Root | Node::Details(_) | Node::Icon(_) | Node::Clipped(_) | Node::StatusIcon(_) => ct(UIA_PaneControlTypeId),
                 Node::BiosLabel | Node::BiosText => ct(UIA_TextControlTypeId),
+                Node::UsageText => ct(UIA_EditControlTypeId),
+                Node::ResetButton => ct(UIA_ButtonControlTypeId),
                 // the SCROLLBAR window's proxy says ScrollBar
                 Node::VScroll | Node::HScroll => VARIANT::default(),
                 Node::Header => ct(UIA_HeaderControlTypeId),
@@ -667,6 +692,10 @@ impl IRawElementProviderSimple_Impl for Provider_Impl {
                 // Observed "Processes" and "Users" (the page titles), not the UIFILE default 37208.
                 // "Startup" (32404) on Startup apps
                 Node::Grid if m.startup => s(tm_res::mui(32404)),
+                // "App history" (32406) on App history
+                Node::Grid if m.app_history => s(tm_res::mui(32406)),
+                Node::UsageText => s(tm_res::mui(38502)),
+                Node::ResetButton => s(tm_res::mui(38504)),
                 Node::Grid => s(tm_res::s(if m.users { "UsersPage_TitleString/Text" } else { "ProcessesPage_TitleString/Text" })),
                 Node::BiosLabel => s(&m.bios.as_ref().map(|b| b.0.clone()).unwrap_or_default()),
                 Node::BiosText => s(&m.bios.as_ref().map(|b| b.1.clone()).unwrap_or_default()),
@@ -691,8 +720,10 @@ impl IRawElementProviderSimple_Impl for Provider_Impl {
             },
             UIA_AutomationIdPropertyId => match n {
                 Node::Host => s(""),
-                Node::Page => s(if m.startup { "startuptab_tables" } else if m.users { "userstab_tables" } else { "apptab_tables" }),
-                Node::Root => s(if m.startup { "TmStartupPageView" } else if m.users { "TmUsersPageViewWithNpu" } else { "TmAppPageViewWithNpu" }),
+                Node::Page => s(if m.app_history { "apphistorytab_tables" } else if m.startup { "startuptab_tables" } else if m.users { "userstab_tables" } else { "apptab_tables" }),
+                Node::Root => s(if m.app_history { "TmAppHistoryPageView" } else if m.startup { "TmStartupPageView" } else if m.users { "TmUsersPageViewWithNpu" } else { "TmAppPageViewWithNpu" }),
+                Node::UsageText => s("LastUpdateText"),
+                Node::ResetButton => s("ResetUsageData"),
                 Node::BiosLabel => s("BIOSPostTimeLabel"),
                 Node::BiosText => s("BIOSPostTimeText"),
                 Node::Header => s("TmColumnHeader"),
@@ -723,6 +754,7 @@ impl IRawElementProviderSimple_Impl for Provider_Impl {
                 Node::Group(_) => "TmGroupHeader",
                 Node::Item(_) => "TmViewItemSelector",
                 Node::Cell(..) => "TmRowTextElement",
+                Node::ResetButton => "accessiblebutton",
                 Node::VScroll => "CCVScrollBar",
                 Node::HScroll => "CCHScrollBar",
                 _ => "Element",
@@ -742,9 +774,10 @@ impl IRawElementProviderSimple_Impl for Provider_Impl {
                 Node::Details(_) => s(tm_res::mui(37201)),
                 Node::HeaderItem(id) => s(&m.columns.iter().find(|c| &c.id == id).map(|c| c.help.clone()).unwrap_or_default()),
                 Node::StatusIcon(k) => s(&m.item(k).and_then(|i| i.status_icon.as_ref().map(|t| t.1.clone())).unwrap_or_default()),
+                Node::ResetButton => s(tm_res::mui(38504)),
                 _ => VARIANT::default(),
             },
-            UIA_IsKeyboardFocusablePropertyId => VARIANT::from(matches!(n, Node::Item(_) | Node::HeaderItem(_) | Node::Grid | Node::StatusIcon(_))),
+            UIA_IsKeyboardFocusablePropertyId => VARIANT::from(matches!(n, Node::Item(_) | Node::HeaderItem(_) | Node::Grid | Node::StatusIcon(_) | Node::ResetButton)),
             UIA_HasKeyboardFocusPropertyId => VARIANT::from(
                 m.focused
                     && match n {
@@ -953,8 +986,10 @@ impl IExpandCollapseProvider_Impl for Provider_Impl {
 impl IInvokeProvider_Impl for Provider_Impl {
     fn Invoke(&self) -> windows::core::Result<()> {
         let h = self.with(|m| m.hwnd);
-        if let Node::HeaderItem(id) = &self.node {
-            queue(Action::Sort(id.clone()), h);
+        match &self.node {
+            Node::HeaderItem(id) => queue(Action::Sort(id.clone()), h),
+            Node::ResetButton => queue(Action::ResetUsage, h),
+            _ => {}
         }
         Ok(())
     }
@@ -969,6 +1004,7 @@ impl IValueProvider_Impl for Provider_Impl {
             // observed: only the Name cell carries its text as the value
             Node::Cell(k, c) if m.columns.get(*c).is_some_and(|col| col.id == "TmColFriendlyName") => m.item(k).and_then(|i| i.cells.get(*c)).cloned().unwrap_or_default(),
             Node::Group(id) => m.groups.iter().find(|g| g.id == *id).map(|g| g.value.clone()).unwrap_or_default(),
+            Node::UsageText => m.usage.clone().unwrap_or_default(),
             _ => String::new(),
         })))
     }

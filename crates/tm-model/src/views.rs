@@ -42,6 +42,8 @@ pub enum RowKind {
     User,
     /// A Startup apps item (item type 0x2000, `startup::Item::item_type`).
     Startup,
+    /// An App history entry (`apphistory::Entry::item_type`).
+    AppHistory,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -70,6 +72,23 @@ pub struct Row {
     /// A startup item's key (location bits and counter, `startup::Item::key`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub startup: Option<u64>,
+    /// An App history entry's key (`apphistory::Entry::key`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app: Option<u64>,
+    /// The original doesn't list the row: it only has history from before the page was first
+    /// opened (Known bugs).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub clone_only: bool,
+    /// App history: the levels of the CPU column and of the network columns have been
+    /// computed for this entry (`apphistory::AppHistory::done`).
+    #[serde(skip)]
+    pub heat_ready: [bool; 2],
+    /// App history's heat per heat column (`APP_HISTORY_HEAT`): the level (1-5,
+    /// `_AdjustHeatMaps`) | `HEAT_DATA` when the column got data (`AddSubtractNewData`'s
+    /// 0x10000: its tint shows; without it only once the row is added to the view after its
+    /// level was computed). Kept on the row, not the cells, to keep `Cell` small.
+    #[serde(skip)]
+    pub app_heat: [u8; 4],
     pub cells: BTreeMap<&'static str, Cell>,
 }
 
@@ -332,6 +351,112 @@ pub fn startup_view(s: &tm_data::startup::Startup, nf: &NumberFormat) -> Process
     }
     v.sections.push(sec);
     v
+}
+
+/// The App history rows (`WdcAppHistoryMonitor::UpdateView` 0x1400e2610 and `GetColumnText`
+/// 0x14009f290, columns.md "Cell formats"). The original's list takes each new entry at its
+/// head, so ties under the sort come newest first. Without "Show history for all processes"
+/// (`show_all`) desktop and special rows and Settings are left out (`IsAppHistoryHidden`), and
+/// the heat map's totals count only the packaged apps. With `live_only` the cells show what
+/// the original shows (values since the page was first opened; `TM_APP_HISTORY_LIVE_ONLY`).
+/// App history's heat-mapped columns, in `Row::app_heat` order.
+pub const APP_HISTORY_HEAT: [&str; 4] = ["CPU time", "Network", "Metered network", "Notifications"];
+/// `Row::app_heat` flag: the column got data.
+pub const HEAT_DATA: u8 = 0x80;
+
+pub fn app_history_view(h: &tm_data::apphistory::AppHistory, nf: &NumberFormat, show_all: bool, live_only: bool) -> ProcessesView {
+    use tm_data::apphistory::{col, Usage};
+    let mut v = ProcessesView::default();
+    let mut sec = Section { group: "", header: String::new(), rows: Vec::new() };
+    let pick = |e: &tm_data::apphistory::Entry| -> Usage { if live_only { e.live } else { e.usage } };
+    // `_UpdateHeatMappedColumnTotals`: every entry's values (`+0x42d0`), or the packaged apps'
+    // (`+0x42f0`) without Show history for all processes; after Delete usage history each
+    // total starts at 1
+    let totals = |live: bool| -> [u64; 4] {
+        let mut t = [u64::from(h.reset); 4];
+        for e in h.entries.iter().filter(|e| show_all || e.immersive()) {
+            let u = if live { e.live } else { e.usage };
+            for (i, c) in [col::CPU, col::NETWORK, col::METERED, col::NOTIFICATIONS].into_iter().enumerate() {
+                t[i] = t[i].saturating_add(u.v[c]);
+            }
+        }
+        t
+    };
+    let tot = totals(live_only);
+    let cps = h.cycles_per_second.max(1);
+    for e in h.entries.iter().rev() {
+        let u = pick(e);
+        if !show_all && e.hidden_without_show_all(&u) {
+            continue;
+        }
+        let mut row = Row { depth: 0, kind: RowKind::AppHistory, app: Some(e.key), clone_only: !live_only && !e.live_row, heat_ready: [h.done[0] > e.born[0], h.done[1] > e.born[1]], ..Default::default() };
+        let name = if e.name_id != 0 { tm_res::mui(e.name_id).to_string() } else { e.name.clone() };
+        let filter = if e.filter_name.is_empty() { name.clone() } else { e.filter_name.clone() };
+        row.cells.insert("Name", Cell::text(name));
+        // not a column: what the filter matches (`Entry::filter_name`)
+        row.cells.insert("Filter name", Cell::text(filter));
+        let cells: [(&'static str, usize, Option<usize>); 7] = [
+            ("CPU time", col::CPU, Some(0)),
+            ("Network", col::NETWORK, Some(1)),
+            ("Metered network", col::METERED, Some(2)),
+            ("Notifications", col::NOTIFICATIONS, Some(3)),
+            ("Non-metered network", col::NON_METERED, None),
+            ("Downloads", col::DOWNLOADS, None),
+            ("Uploads", col::UPLOADS, None),
+        ];
+        for (key, c, heat) in cells {
+            let text_of = |x: u64| if c == col::CPU { app_history_duration(x, cps) } else { app_history_mb(x, nf) };
+            let mut cell = Cell::num(text_of(u.v[c]), u.v[c] as f64);
+            if let Some(t) = heat {
+                row.app_heat[t] = app_history_level(u.v[c], tot[t], c == col::CPU, cps) | if u.seen & (1 << c) != 0 { HEAT_DATA } else { 0 };
+            }
+            if !live_only && e.live.v[c] != e.usage.v[c] {
+                let o = text_of(e.live.v[c]);
+                cell = with_original(cell, o, e.live.v[c] as f64);
+            }
+            row.cells.insert(key, cell);
+        }
+        sec.rows.push(row);
+    }
+    v.sections.push(sec);
+    v
+}
+
+/// `GetColumnText` for CPU time: cycles / cycles per second as 100 ns ticks, anything above 0
+/// and below a second shown as one second, through `GetDurationFormatEx` with "h:mm:ss".
+pub fn app_history_duration(cycles: u64, cycles_per_second: u64) -> String {
+    use windows::Win32::Globalization::GetDurationFormatEx;
+    let t = cycles as f64 / cycles_per_second.max(1) as f64 * 1e7;
+    let mut d = if t >= 9.223372036854776e18 { (t - 9.223372036854776e18) as u64 | (1 << 63) } else { t as u64 };
+    if d.wrapping_sub(1) < 9_999_999 {
+        d = 10_000_000;
+    }
+    let mut buf = [0u16; 64];
+    let n = unsafe { GetDurationFormatEx(windows::core::PCWSTR::null(), 0, None, d, windows::core::w!("h:mm:ss"), Some(&mut buf)) };
+    if n <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buf[..(n - 1) as usize])
+}
+
+/// `GetColumnText` for the six network columns: bytes x 2^-20 with the one-decimal rule (a
+/// positive value below the single-precision 0.1 shows as 0.1) into "%s MB" (37032).
+pub fn app_history_mb(bytes: u64, nf: &NumberFormat) -> String {
+    let mb = bytes as f64 * 9.5367431640625e-07;
+    let v = if mb > 0.0 && mb < 0.1f32 as f64 { 0.1f32 as f64 } else { mb };
+    tm_res::mui(37032).replace("%s", &nf.one_decimal(v))
+}
+
+/// `_AdjustHeatMaps` 0x14002a52c: the share of the column total and the total itself against
+/// the level tables (0x1402e46c0 for CPU time in seconds, 0x1402dc870 for the network columns
+/// in bytes), scanned from level 5 down; level 1 when none applies.
+pub fn app_history_level(v: u64, total: u64, cpu: bool, cycles_per_second: u64) -> u8 {
+    const CPU: [(u64, f64, u8); 5] = [(1, 0.0, 1), (10, 0.0, 2), (20, 0.1, 3), (30, 0.3, 4), (40, 0.5, 5)];
+    const NET: [(u64, f64, u8); 5] = [(0, 0.0, 1), (7 << 20, 0.0, 2), (12 << 20, 0.1, 3), (19 << 20, 0.3, 4), (26 << 20, 0.5, 5)];
+    let share = v as f64 / total as f64;
+    let t = if cpu { total / cycles_per_second.max(1) } else { total };
+    let table = if cpu { &CPU } else { &NET };
+    table.iter().rev().find(|(min, s, _)| share > *s && *min < t).map(|e| e.2).unwrap_or(1)
 }
 
 /// `TmGetLocalTimeFromSystemTime` 0x14015a14c: the local date with `DATE_LONGDATE |
@@ -732,6 +857,57 @@ pub fn build_tree(snap: &Snapshot, self_pid: u32) -> Tree {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_history_cells() {
+        let nf = NumberFormat::from_user_locale();
+        let cps = 3_500_000_000;
+        assert_eq!(app_history_duration(0, cps), "0:00:00");
+        // anything from one 100 ns tick to below a second is one second; less than a tick is 0
+        assert_eq!(app_history_duration(1, cps), "0:00:00");
+        assert_eq!(app_history_duration(1000, cps), "0:00:01");
+        assert_eq!(app_history_duration(cps * 3725, cps), "1:02:05");
+        assert_eq!(app_history_mb(0, &nf), "0 MB");
+        assert_eq!(app_history_mb(1, &nf), "0.1 MB");
+        assert_eq!(app_history_mb(13_736_345, &nf), "13.1 MB");
+        // CPU: 5 s of a 50 s total is a share of 0.1, not above it: level 2 (total > 10 s)
+        assert_eq!(app_history_level(5 * cps, 50 * cps, true, cps), 2);
+        assert_eq!(app_history_level(26 * cps, 50 * cps, true, cps), 5);
+        assert_eq!(app_history_level(1, 5 * cps, true, cps), 1);
+        // network: 20 MiB of 30 MiB (share 0.67, total above 26 MiB) is level 5
+        assert_eq!(app_history_level(20 << 20, 30 << 20, false, cps), 5);
+        assert_eq!(app_history_level(1 << 20, 8 << 20, false, cps), 2);
+        assert_eq!(app_history_level(0, 0, false, cps), 1);
+    }
+
+    #[test]
+    fn app_history_rows_newest_first_and_hidden_without_show_all() {
+        use tm_data::apphistory::{AppHistory, Entry, Usage, TYPE_DESKTOP, TYPE_PACKAGE};
+        let nf = NumberFormat::from_user_locale();
+        let mut live = Usage::default();
+        live.v[0] = 3_500_000_000;
+        live.seen = 1;
+        let mut usage = live;
+        usage.v[0] *= 10;
+        let h = AppHistory {
+            cycles_per_second: 3_500_000_000,
+            entries: vec![
+                Entry { key: 1, item_type: TYPE_PACKAGE, name: "Calculator".into(), live_row: true, ..Default::default() },
+                Entry { key: 2, item_type: TYPE_DESKTOP, name: "a.exe".into(), usage, live, live_row: true, ..Default::default() },
+                Entry { key: 3, item_type: TYPE_DESKTOP, name: "b.exe".into(), usage, ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        let v = app_history_view(&h, &nf, true, false);
+        let rows = &v.sections[0].rows;
+        assert_eq!(rows.iter().map(|r| r.app).collect::<Vec<_>>(), [Some(3), Some(2), Some(1)]);
+        assert!(rows[0].clone_only && !rows[1].clone_only);
+        assert_eq!(rows[1].cells["CPU time"].text, "0:00:10");
+        assert_eq!(rows[1].cells["CPU time"].original.as_deref(), Some("0:00:01"));
+        assert!(rows[2].app_heat[0] & HEAT_DATA == 0 && rows[1].app_heat[0] & HEAT_DATA != 0);
+        let v = app_history_view(&h, &nf, false, true);
+        assert_eq!(v.sections[0].rows.iter().map(|r| r.app).collect::<Vec<_>>(), [Some(1)]);
+    }
 
     #[test]
     fn startup_rows_newest_first_with_zero_values() {

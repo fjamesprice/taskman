@@ -125,6 +125,10 @@ pub struct Palette {
     /// Text color on a level-4/5 cell, where the tint is opaque.
     pub heat_text_strong: Rgba,
     pub accent: Rgba,
+    /// A DirectUI link's text (App history's "Delete usage history"; measured #99EBFF in dark
+    /// with a system accent whose third light shade is #D9E6EA, so not taken from the accent;
+    /// light and High Contrast not measured).
+    pub link: Rgba,
     pub chart_cpu: Rgba,
     pub chart_memory: Rgba,
     pub chart_disk: Rgba,
@@ -183,6 +187,7 @@ impl Palette {
                     heat,
                     heat_text_strong: Rgba::hex(0xFFFFFF),
                     accent: accent(UIColorType::AccentLight2, 0x60CCFE),
+                    link: Rgba::hex(0x99EBFF),
                     chart_cpu: Rgba::hex(0x117DBB),
                     chart_memory: Rgba::hex(0x9B3EC4),
                     chart_disk: Rgba::hex(0x4DA60C),
@@ -218,6 +223,7 @@ impl Palette {
                     heat,
                     heat_text_strong: Rgba::hex(0x000000),
                     accent: accent(UIColorType::AccentDark1, 0x005EB7),
+                    link: Rgba::hex(0x003E92),
                     chart_cpu: Rgba::hex(0x117DBB),
                     chart_memory: Rgba::hex(0x8B12AE),
                     chart_disk: Rgba::hex(0x4DA60C),
@@ -249,6 +255,7 @@ impl Palette {
                     heat,
                     heat_text_strong: sys(COLOR_WINDOWTEXT),
                     accent: sys(COLOR_HIGHLIGHT),
+                    link: sys(COLOR_HOTLIGHT),
                     chart_cpu: sys(COLOR_HIGHLIGHT),
                     chart_memory: sys(COLOR_HIGHLIGHT),
                     chart_disk: sys(COLOR_HIGHLIGHT),

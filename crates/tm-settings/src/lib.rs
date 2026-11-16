@@ -90,6 +90,9 @@ pub mod keys {
     pub const HIDE_WHEN_MIN: &str = "HideWhenMin";
     pub const SHOW_FULL_ACCOUNT_NAME: &str = "ShowFullAccountName";
     pub const APP_HISTORY_SHOW_ALL: &str = "AppHistoryShowAllProcesses";
+    /// App history's begin time after Delete usage history (UTC FILETIME; `DAT_14052ec78`,
+    /// read by `_LoadBeginTimestamp`, written by `_ResetUsageData`).
+    pub const APP_HISTORY_LAST_RESET: &str = "AppHistoryLastResetTime";
     pub const SHOW_ECO_MODE_DIALOG: &str = "ShowEcoModeDialog";
     pub const GROUPING_ON: &str = "GroupingOn";
     /// Resource values > Percents (columns.md: monitor bytes +0x3668/+0x3669 and the global

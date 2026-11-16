@@ -284,6 +284,8 @@ unsafe extern "system" fn icon_worker(_: windows::Win32::System::Threading::PTP_
                 load_image(w, img, size)
             } else if let Some(file) = key.strip_prefix(FILE) {
                 file_icon(w, &mut resolver, file, size)
+            } else if let Some(hex) = key.strip_prefix(FILL) {
+                u32::from_str_radix(hex, 16).ok().map(|c| (0..size * size).flat_map(|_| [c as u8, (c >> 8) as u8, (c >> 16) as u8, 0xFF]).collect())
             } else {
                 extract(w, &path, size)
             }
@@ -389,6 +391,10 @@ pub const IMAGE: &str = "img:";
 /// (Startup apps rows; observed: a missing .exe shows the generic program icon, a path without
 /// an extension the blank document).
 pub const FILE: &str = "file:";
+/// Icon key prefix: a solid square of the RGB hex color that follows (App history's packages
+/// of several apps: observed a 16 px #404040 square, the original's logo load leaving the
+/// icon empty).
+pub const FILL: &str = "fill:";
 
 fn file_icon(wic: &IWICImagingFactory, resolver: &mut Option<windows::core::IUnknown>, path: &str, size: u32) -> Option<Vec<u8>> {
     use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL;

@@ -32,6 +32,8 @@ pub const PROCESSES_TAB: u32 = 0;
 pub const USERS_TAB: u32 = 4;
 /// settings.json `ListSettings` tab id of the Startup apps list.
 pub const STARTUP_TAB: u32 = 3;
+/// settings.json `ListSettings` tab id of the App history list.
+pub const APP_HISTORY_TAB: u32 = 2;
 
 /// Which of the original's DirectUI lists a grid is: the Processes page's, or the Users page's
 /// (the same `AtmView` with the Users columns, `TmUsersPageView[WithNpu]`, one row per
@@ -42,6 +44,8 @@ pub enum Tab {
     Users,
     /// The Startup apps page's `AtmView` (`TmStartupPageView`): one row per startup item.
     Startup,
+    /// The App history page's `AtmView` (`TmAppHistoryPageView`): one row per app.
+    AppHistory,
 }
 
 impl Tab {
@@ -50,6 +54,24 @@ impl Tab {
             Tab::Processes => PROCESSES_TAB,
             Tab::Users => USERS_TAB,
             Tab::Startup => STARTUP_TAB,
+            Tab::AppHistory => APP_HISTORY_TAB,
+        }
+    }
+
+    /// A header without heat columns' totals (flag 0x200000 on every column): 34 px, with the
+    /// smaller sort chevron.
+    fn short_header(self) -> bool {
+        matches!(self, Tab::Startup | Tab::AppHistory)
+    }
+
+    /// The page's line above the header: Startup apps' "Last BIOS time", App history's
+    /// "Resource usage since ..." and "Delete usage history" (measured: the header 56 px below
+    /// the command bar's divider).
+    pub fn band(self) -> f32 {
+        match self {
+            Tab::Startup => BIOS_BAND,
+            Tab::AppHistory => USAGE_BAND,
+            _ => 0.0,
         }
     }
 }
@@ -59,6 +81,7 @@ fn view_of(tab: Tab, d: &UiData) -> &tm_model::views::ProcessesView {
         Tab::Processes => &d.processes,
         Tab::Users => &d.users,
         Tab::Startup => &d.startup,
+        Tab::AppHistory => &d.app_history,
     }
 }
 
@@ -72,6 +95,11 @@ const HEADER_H_STARTUP: f32 = 34.0;
 /// The Startup apps page's "Last BIOS time" line above the header (measured: the header 47 px
 /// below the command bar's divider); the XAML page puts GridHost below it.
 pub const BIOS_BAND: f32 = 47.0;
+pub const USAGE_BAND: f32 = 56.0;
+/// Where the band's text is drawn (the layout box's left and top).
+const BAND_TEXT_X: f32 = 16.0;
+const BAND_TEXT_Y: f32 = 12.0;
+const BAND_LINK_Y: f32 = 29.0;
 const ROW_H: f32 = 28.0;
 /// `TmGroupHeaderName`: 16 px text with padding 14/10/0/7 -> 38 px rows.
 const GROUP_H: f32 = 38.0;
@@ -126,6 +154,8 @@ struct VRow {
     session: Option<u32>,
     /// A startup item's key.
     startup: Option<u64>,
+    /// An App history entry's key.
+    app: Option<u64>,
 }
 
 /// The selected row, for its context menu and commands.
@@ -141,6 +171,8 @@ pub struct Selection {
     pub session: Option<u32>,
     /// A startup item's key.
     pub startup: Option<u64>,
+    /// An App history entry's key.
+    pub app: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -166,6 +198,8 @@ pub struct Outcome {
     pub header_menu: bool,
     /// Show the row context menu for the selected row at the cursor.
     pub row_menu: bool,
+    /// App history's "Delete usage history" was invoked through UI Automation.
+    pub reset_usage: bool,
 }
 
 pub struct Grid {
@@ -188,6 +222,18 @@ pub struct Grid {
     header_totals: HashMap<&'static str, String>,
     /// The Startup apps page's "Last BIOS time: " and its value ("21.1 seconds").
     bios: Option<(String, String)>,
+    /// The App history page's "Resource usage since ..." line.
+    usage: Option<String>,
+    /// The App history page's band above the header (`UsageHost`), and the "Delete usage
+    /// history" link's rectangle in it (DIPs) once drawn.
+    band_surface: Option<Surface>,
+    link_rect: Option<(f32, f32, f32, f32)>,
+    /// App history: whether each row's CPU and network levels were computed when the row was
+    /// added to the view. The original's view adds a row with every cell's level and later
+    /// updates only the cells that got data, and adds every row again when the page is shown
+    /// or Show history for all processes changes (observed: zero cells untinted at first,
+    /// all tinted after either).
+    heat_added: HashMap<String, [bool; 2]>,
     /// The rows' visible width (without the vertical bar), from the last layout.
     view_w: f32,
     expanded: HashSet<String>,
@@ -271,6 +317,7 @@ impl Grid {
             Tab::Processes => cols::processes_catalog(npu),
             Tab::Users => cols::users_catalog(npu),
             Tab::Startup => cols::startup_catalog(),
+            Tab::AppHistory => cols::app_history_catalog(),
         };
         // The Users list has no group headers.
         let grouping = grouping && tab == Tab::Processes;
@@ -297,8 +344,9 @@ impl Grid {
             m.vbar_hwnd = bars.vbar.0 as isize;
             m.hbar_hwnd = bars.hbar.0 as isize;
             // the Startup list's items and panes are laid out as the Users list's
-            m.users = matches!(tab, Tab::Users | Tab::Startup);
+            m.users = matches!(tab, Tab::Users | Tab::Startup | Tab::AppHistory);
             m.startup = tab == Tab::Startup;
+            m.app_history = tab == Tab::AppHistory;
         }
         let mut g = Grid {
             sink,
@@ -315,6 +363,14 @@ impl Grid {
             row_y: vec![0.0],
             header_totals: HashMap::new(),
             bios: None,
+            usage: None,
+            band_surface: if tab == Tab::AppHistory {
+                find("UsageHost").ok().and_then(|e| windows::core::Interface::cast::<FrameworkElement>(&e).ok()).and_then(|h| Surface::new_opaque(gfx, &h).ok())
+            } else {
+                None
+            },
+            link_rect: None,
+            heat_added: HashMap::new(),
             view_w: 0.0,
             expanded: HashSet::new(),
             selected: None,
@@ -407,7 +463,7 @@ impl Grid {
     fn set_header_height(&mut self) {
         self.sync_header_focus();
         let boxed_heat = self.focused && !self.hdr_mouse && self.hdr_focus.and_then(|v| self.vis.get(v)).is_some_and(|&i| self.defs[i].heat());
-        let base = if self.tab == Tab::Startup { HEADER_H_STARTUP } else { HEADER_H };
+        let base = if self.tab.short_header() { HEADER_H_STARTUP } else { HEADER_H };
         let h = base + if boxed_heat { 2.0 } else { 0.0 };
         if h != self.header_h {
             self.header_h = h;
@@ -609,6 +665,44 @@ impl Grid {
         self.rows.iter().find(|r| &r.key == key)
     }
 
+    /// The App history page's "Resource usage since ..." line, once the monitor has started.
+    pub fn usage_text(&self) -> Option<&str> {
+        self.usage.as_deref()
+    }
+
+    /// A press at (x, y) in the App history band falls on "Delete usage history".
+    pub fn link_hit(&self, x: f32, y: f32) -> bool {
+        self.link_rect.is_some_and(|(l, t, r, b)| x >= l && x < r && y >= t && y < b)
+    }
+
+    /// The App history band: the line in the text color and the link in the link color, both
+    /// 12 px with GDI widths and ClearType like DirectUI's (`LastUpdateText`, `ResetUsageData`:
+    /// boxes at 13,12 and 13,29, the text 3 px into each (measured)).
+    fn render_band(&mut self, gfx: &Gfx, pal: &Palette) -> Result<()> {
+        let Some(mut bs) = self.band_surface.take() else { return Ok(()) };
+        let usage = self.usage.clone();
+        let mut link = None;
+        let r = bs.draw(gfx, |dc, _w, _h| unsafe {
+            dc.Clear(Some(&pal.background.d2d()));
+            let Some(t) = &usage else { return Ok(()) };
+            let brush = dc.CreateSolidColorBrush(&pal.text.d2d(), None)?;
+            let f = gfx.format(FONT, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, false);
+            let mut text = Vec::new();
+            utf16(t, &mut text);
+            dc.DrawText(&text, &f, &rect(BAND_TEXT_X, BAND_TEXT_Y, 2000.0, BAND_TEXT_Y + 16.0), &brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_GDI_CLASSIC);
+            let l = tm_res::mui(38504);
+            utf16(l, &mut text);
+            brush.SetColor(&pal.link.d2d());
+            dc.DrawText(&text, &f, &rect(BAND_TEXT_X, BAND_LINK_Y, 2000.0, BAND_LINK_Y + 16.0), &brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_GDI_CLASSIC);
+            let w = crate::uia::text_width_at(l, FONT).ceil() + 6.0;
+            link = Some((13.0, 29.0, 13.0 + w, 44.0));
+            Ok(())
+        });
+        self.band_surface = Some(bs);
+        self.link_rect = link;
+        r.map(|_| ())
+    }
+
     pub fn has_selection(&self) -> bool {
         self.selected_row().is_some_and(|r| r.kind == VKind::Item)
     }
@@ -628,6 +722,7 @@ impl Grid {
             members: r.members.clone(),
             session: r.session,
             startup: r.startup,
+            app: r.app,
         })
     }
 
@@ -648,10 +743,18 @@ impl Grid {
         if self.tab == Tab::Startup {
             self.bios = data.snap.startup.as_ref().and_then(|s| s.bios_seconds).map(|v| (tm_res::mui(37604).to_string(), tm_res::fmt(tm_res::mui(37605), &[&format!("{v:.1}")])));
         }
+        if self.tab == Tab::AppHistory {
+            self.usage = data.snap.app_history.as_ref().map(|h| usage_line(h.begin, tm_data::apphistory::show_all() && h.admin));
+        }
         for (k, c) in &view.headers {
             self.header_totals.insert(*k, c.text.clone());
         }
         let needle = self.filter.trim().to_lowercase();
+        if self.tab == Tab::AppHistory {
+            for r in view.sections.iter().flat_map(|s| s.rows.iter()) {
+                self.heat_added.entry(row_key(r)).or_insert(r.heat_ready);
+            }
+        }
         let ctx = HeatCtx::new(&data);
         // observed: an immersive process shows its package's logo, a desktop process its Start
         // menu shortcut's icon or else its file's (`WdcApplicationsMonitor::ResolveImageIcon`
@@ -767,6 +870,7 @@ impl Grid {
                     package_group: false,
                     session: None,
                     startup: None,
+                    app: None,
                 });
             }
             out.extend(sec_rows);
@@ -841,6 +945,12 @@ impl Grid {
                     let t = r.startup.and_then(|k| data.snap.startup.as_ref()?.items.iter().find(|i| i.key == k).map(|i| i.item_type)).unwrap_or(0x2000);
                     return (r.key.clone(), t);
                 }
+                // an App history entry's own type (2 desktop, 0x22 special, 0x40000 package,
+                // 0x80000 package of several apps, 0x1040000 Settings)
+                if r.row_kind == RowKind::AppHistory {
+                    let t = r.app.and_then(|k| data.snap.app_history.as_ref()?.entries.iter().find(|e| e.key == k).map(|e| e.item_type as u32)).unwrap_or(2);
+                    return (r.key.clone(), t);
+                }
                 if r.row_kind == RowKind::User {
                     let own = r.session.is_some_and(|id| data.snap.sessions.iter().any(|s| s.id == id && s.current));
                     return (r.key.clone(), 1 | if own { 0x1000_0000 } else { 0 });
@@ -910,7 +1020,22 @@ impl Grid {
         let heat: Vec<f64> = self
             .defs
             .iter()
-            .map(|c| if c.heat() && !matches!(r.kind, RowKind::Window | RowKind::Service) { ctx.heat(c.cell, r) } else { f64::NAN })
+            .map(|c| {
+                if r.kind == RowKind::AppHistory {
+                    // `TmGetHeatMappedColorByIndex`: the level `_AdjustHeatMaps` gave a column
+                    // that got data, or any column whose level was computed when the row was
+                    // added (`heat_added`), as the value the grid's level steps put in that level
+                    let ready = self.heat_added.get(&key).is_some_and(|a| a[usize::from(c.cell != "CPU time")]);
+                    let h = tm_model::views::APP_HISTORY_HEAT.iter().position(|&n| n == c.cell).map(|i| r.app_heat[i]).unwrap_or(0);
+                    let l = h & !tm_model::views::HEAT_DATA;
+                    return if c.heat() && l > 0 && (h & tm_model::views::HEAT_DATA != 0 || ready) { [0.5, 20.0, 50.0, 70.0, 90.0][(l.min(5) - 1) as usize] } else { f64::NAN };
+                }
+                if c.heat() && !matches!(r.kind, RowKind::Window | RowKind::Service) {
+                    ctx.heat(c.cell, r)
+                } else {
+                    f64::NAN
+                }
+            })
             .collect();
         let cells: Vec<String> = self
             .defs
@@ -934,7 +1059,7 @@ impl Grid {
             .collect();
         let icon_pid = match r.kind {
             RowKind::Group => r.icon_pid.or(r.members.first().copied()),
-            RowKind::User | RowKind::Startup => None,
+            RowKind::User | RowKind::Startup | RowKind::AppHistory => None,
             _ => r.pid,
         };
         // a package group is immersive: its root's package logo whatever the root's own icon
@@ -948,11 +1073,15 @@ impl Grid {
             RowKind::User => r.session.and_then(|id| self.data.as_ref()?.snap.sessions.iter().find(|s| s.id == id).map(|s| format!("{}{}", crate::gfx::USER, s.sid))),
             // `WdcStartupMonitor::_SetIcon` 0x140039e68: the file's icon, a packaged task's logo
             RowKind::Startup => r.startup.and_then(|k| self.data.as_ref()?.snap.startup.as_ref()?.items.iter().find(|i| i.key == k).map(|i| i.icon.clone())),
+            // `_SetIcon` 0x140022a0c: the executable's shell icon, an app's logo; the stacked
+            // icon for "Uninstalled processes" and "Remote processes", the default icon for
+            // System and System interrupts (an empty key is the stock application icon)
+            RowKind::AppHistory => r.app.and_then(|k| self.data.as_ref()?.snap.app_history.as_ref()?.entries.iter().find(|e| e.key == k).map(|e| e.icon.clone())),
             _ => icon,
         };
         let efficiency = r.cells.get("Status").is_some_and(|c| c.text == tm_res::mui(36016));
         let suspended = r.cells.get("Status").is_some_and(|c| c.text == tm_res::mui(32212));
-        VRow { key, kind: VKind::Item, row_kind: r.kind, depth, expandable, expanded, cells, heat, icon, efficiency, suspended, pid: r.pid, hwnd: r.hwnd, members: r.members.clone(), package_group: r.package_group, session: r.session, startup: r.startup }
+        VRow { key, kind: VKind::Item, row_kind: r.kind, depth, expandable, expanded, cells, heat, icon, efficiency, suspended, pid: r.pid, hwnd: r.hwnd, members: r.members.clone(), package_group: r.package_group, session: r.session, startup: r.startup, app: r.app }
     }
 
     /// The Status cell's glyph, its (light, dark) color, and the strings for its automation
@@ -985,7 +1114,7 @@ impl Grid {
     /// selection fills cover them; the pointer outside them hits no row.
     fn item_span(&self, depth: u8) -> (f32, f32) {
         let end = self.xs().last().copied().unwrap_or(0.0);
-        if depth == 0 && self.tab == Tab::Startup {
+        if depth == 0 && matches!(self.tab, Tab::Startup | Tab::AppHistory) {
             // observed: a startup item's fills run to the list's right edge past the columns
             (1.0, (end + 2.0).max(self.view_w - 1.0))
         } else if depth == 0 {
@@ -1065,7 +1194,7 @@ impl Grid {
         if let Ok(sfe) = windows::core::Interface::cast::<FrameworkElement>(&self.scroller) {
             // the Startup apps page's GridHost starts below its "Last BIOS time" line; the
             // scroller (which takes the pointer input) shares ContentArea's top with it
-            let band = if self.tab == Tab::Startup { BIOS_BAND } else { 0.0 };
+            let band = self.tab.band();
             let _ = sfe.SetMargin(tm_xaml::Windows::UI::Xaml::Thickness {
                 Left: 0.0,
                 Top: (band + self.header_h) as f64 + 1.0,
@@ -1123,8 +1252,9 @@ impl Grid {
         m.scale = s;
         m.size = (w - inset as f32 / s, h);
         m.header_h = self.header_h;
-        m.band = if self.tab == Tab::Startup { BIOS_BAND } else { 0.0 };
+        m.band = self.tab.band();
         m.bios = self.bios.clone();
+        m.usage = self.usage.clone();
         m.view = (view_w, view_h);
         m.scroll = (self.scroll_x, self.scroll_y);
         m.content = (content_w, content_h);
@@ -1227,6 +1357,7 @@ impl Grid {
                 RowKind::Group => 0xFFFF_FFFF_0000_0000 | self.group_ids.get(&r.key).copied().unwrap_or(0),
                 RowKind::User => r.session.unwrap_or(0) as u64,
                 RowKind::Startup => r.startup.unwrap_or(0),
+                RowKind::AppHistory => r.app.unwrap_or(0),
                 _ => r.pid.unwrap_or(0) as u64,
             };
             let parent = if r.depth > 0 { last_top } else { None };
@@ -1336,14 +1467,22 @@ impl Grid {
                 let _ = self.scroller.ChangeViewWithOptionalAnimation(px.as_ref(), py.as_ref(), None, true);
             }
             uia::Action::Focus => self.focus(),
+            uia::Action::ResetUsage => o.reset_usage = true,
         }
         o
+    }
+
+    /// App history adds every row again (Show history for all processes changed).
+    pub fn reset_view(&mut self) {
+        self.heat_added.clear();
+        self.dirty = true;
     }
 
     /// The page was shown or hidden.
     pub fn set_visible(&mut self, v: bool) {
         self.visible = v;
         if v {
+            self.heat_added.clear();
             self.layout_bars();
         } else {
             self.bars.hide();
@@ -1732,7 +1871,7 @@ impl Grid {
                 }
                 // observed on Users and Startup apps (no group header): Up on the first row
                 // does nothing
-                if cur.is_some() && cur == first_item && matches!(self.tab, Tab::Users | Tab::Startup) {
+                if cur.is_some() && cur == first_item && matches!(self.tab, Tab::Users | Tab::Startup | Tab::AppHistory) {
                     return o;
                 }
                 if cur.is_none() || cur == first_item {
@@ -1932,6 +2071,7 @@ impl Grid {
 
     pub fn render(&mut self, gfx: &Gfx, pal: &Palette, icons: &mut IconCache) -> Result<()> {
         self.dirty = false;
+        self.render_band(gfx, pal)?;
         let scale = self.surf().scale;
         let mut text = std::mem::take(&mut self.text);
         let xs = self.xs();
@@ -1957,7 +2097,7 @@ impl Grid {
             // Measured: a 9 x 5 px chevron with 2 px strokes (`SortAscending` is extra bold),
             // which Segoe Fluent Icons draws at 11 px.
             // Startup apps' shorter header: a 9 x 4 px chevron (measured), 10 px
-            let f_arrow = gfx.icon_format_weight(if s.tab == Tab::Startup { 10.0 } else { 11.0 }, DWRITE_FONT_WEIGHT_EXTRA_BOLD);
+            let f_arrow = gfx.icon_format_weight(if s.tab.short_header() { 10.0 } else { 11.0 }, DWRITE_FONT_WEIGHT_EXTRA_BOLD);
 
             // Rows, clipped to the area the scroll bars leave.
             let top = hh + 1.0;
@@ -2018,7 +2158,7 @@ impl Grid {
                 let rh = s.row_y[i + 1] - s.row_y[i];
                 // measured: the Startup apps cells' text sits 1 px lower than the Processes and
                 // Users cells' (the icons don't move)
-                let lift = if s.tab == Tab::Startup { 0.0 } else { 1.0 };
+                let lift = if s.tab.short_header() { 0.0 } else { 1.0 };
                 let (ty, tb) = (y - lift, y + rh - lift);
                 // fills cover the item's columns (see item_span), a block's rows the top
                 // item's
@@ -2243,7 +2383,12 @@ impl Grid {
                     set(pal.text_secondary);
                     utf16(if cols::is_ascending(&s.cols[ci]) { "\u{E70E}" } else { "\u{E70D}" }, &mut text);
                     // measured on Startup apps: the smaller chevron 1 px further right and down
-                    let (ax, ay) = if s.tab == Tab::Startup { (1.0, 1.0) } else { (0.0, 0.0) };
+                    // and on App history's 371 px Name column 1 px further left (measured)
+                    let (ax, ay) = match s.tab {
+                        Tab::Startup => (1.0, 1.0),
+                        Tab::AppHistory => (-1.0, 1.0),
+                        _ => (0.0, 0.0),
+                    };
                     dc.DrawText(&text, &f_arrow, &rect(cx - 10.0 + ax, -1.0 + ay, cx + 10.0 + ax, 19.0 + ay), &brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
                 }
             }
@@ -2311,6 +2456,10 @@ pub fn compare_text(a: &str, b: &str) -> Ordering {
 /// Case-insensitive substring on Name, Publisher, Process name and Description; PID matches
 /// as a prefix of the decimal PID.
 pub fn matches(r: &Row, needle: &str) -> bool {
+    // an App history entity carries the name its row had when it was made
+    if r.kind == RowKind::AppHistory {
+        return r.cells.get("Filter name").is_some_and(|c| c.text.to_lowercase().contains(needle));
+    }
     for k in ["Name", "Publisher", "Process name", "Description"] {
         if r.cells.get(k).is_some_and(|c| c.text.to_lowercase().contains(needle)) {
             return true;
@@ -2329,6 +2478,28 @@ pub fn matches(r: &Row, needle: &str) -> bool {
     false
 }
 
+/// `WdcAppHistoryMonitor::_RefreshLastUpdatedText` 0x140057484: the begin time as the local
+/// short date (`GetDateFormatEx` with `DATE_SHORTDATE | DATE_AUTOLAYOUT`, so with U+200E marks)
+/// in "Resource usage since %1!s! for current user and system accounts." (38508) with Show
+/// history for all processes and `IsUserAdmin`, else "... for current user account." (38513).
+pub fn usage_line(begin: u64, all_accounts: bool) -> String {
+    use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows::Win32::Globalization::GetDateFormatEx;
+    use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+    let date = unsafe {
+        let f = FILETIME { dwLowDateTime: begin as u32, dwHighDateTime: (begin >> 32) as u32 };
+        let (mut utc, mut local) = (SYSTEMTIME::default(), SYSTEMTIME::default());
+        if FileTimeToSystemTime(&f, &mut utc).is_err() || SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).is_err() {
+            String::new()
+        } else {
+            let mut buf = [0u16; 100];
+            let n = GetDateFormatEx(windows::core::PCWSTR::null(), windows::Win32::Globalization::ENUM_DATE_FORMATS_FLAGS(0x41), Some(&local), windows::core::PCWSTR::null(), Some(&mut buf), windows::core::PCWSTR::null());
+            String::from_utf16_lossy(&buf[..(n.max(1) - 1) as usize])
+        }
+    };
+    tm_res::mui(if all_accounts { 38508 } else { 38513 }).replace("%1!s!", &date)
+}
+
 pub fn row_key(r: &Row) -> String {
     match r.kind {
         RowKind::Group => format!("g:{}", r.members.first().copied().unwrap_or(0)),
@@ -2337,6 +2508,7 @@ pub fn row_key(r: &Row) -> String {
         RowKind::Service => format!("s:{}:{}", r.pid.unwrap_or(0), name_of(r)),
         RowKind::User => format!("u:{}", r.session.unwrap_or(0)),
         RowKind::Startup => format!("st:{}", r.startup.unwrap_or(0)),
+        RowKind::AppHistory => format!("ah:{}", r.app.unwrap_or(0)),
     }
 }
 

@@ -624,6 +624,7 @@ impl Collector {
         phase("sessions");
         let startup = if crate::startup::wanted() { Some(crate::startup::current()) } else { None };
         phase("startup");
+        let app_history = if crate::apphistory::wanted() { crate::apphistory::current() } else { None };
 
         let mut sys_cpu = SystemCpu::default();
         if let Some(p) = &self.pcw {
@@ -689,6 +690,7 @@ impl Collector {
             all_services,
             sessions,
             startup,
+            app_history,
             totals,
             collect_cpu_100ns: thread_cpu_100ns() - cpu0,
             collect_wall_us: wall0.elapsed().as_micros() as u64,

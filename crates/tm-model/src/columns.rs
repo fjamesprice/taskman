@@ -157,6 +157,25 @@ pub fn startup_catalog() -> Vec<ColumnDef> {
     STARTUP.to_vec()
 }
 
+/// App history tab (`g_TmDefaultSettings`, columns.md "App history"), in `TM_LIST_SETTING`
+/// order; `ChildColIndex` follows flag bit 0 as on Startup apps (observed in settings.json: Name
+/// 0, the others -1). CPU time, Network, Metered network and Notifications are heat-mapped by
+/// level (`_AdjustHeatMaps`).
+pub const APP_HISTORY: [ColumnDef; 8] = [
+    st("TmColFriendlyName", "Name", 37040, 198, 0, 0x2500101, 0),
+    st("TmColProcessorCycles", "CPU time", 37041, 107, 1, 0x250400, 33457),
+    st("TmColNetworkTotal", "Network", 37042, 107, 2, 0x250400, 33458),
+    st("TmColNetworkCosted", "Metered network", 37044, 107, 3, 0x1250400, 33459),
+    st("TmColNetworkNotifications", "Notifications", 37043, 107, 4, 0x250400, 33460),
+    st("TmColNetworkUncosted", "Non-metered network", 37045, 160, 5, 0x1200400, 33461),
+    st("TmColNetworkDownstream", "Downloads", 37046, 125, 6, 0x1200400, 33462),
+    st("TmColNetworkUpstream", "Uploads", 37047, 125, 7, 0x1200400, 33463),
+];
+
+pub fn app_history_catalog() -> Vec<ColumnDef> {
+    APP_HISTORY.to_vec()
+}
+
 pub use tm_settings::ListColumn as ColumnState;
 
 /// Defaults for one column: `SortDir` 255 on Name and 0 elsewhere, `ChildColIndex` -1.
@@ -268,6 +287,18 @@ mod tests {
     fn startup_child_indexes_follow_flag_bit_0() {
         let c: Vec<i64> = startup_catalog().iter().map(|d| d.child).collect();
         assert_eq!(c, [0, 1, -1, 3, -1, 5, 6, 7, -1, 9]);
+    }
+
+    #[test]
+    fn app_history_defaults() {
+        let defs = app_history_catalog();
+        let c: Vec<i64> = defs.iter().map(|d| d.child).collect();
+        assert_eq!(c, [0, -1, -1, -1, -1, -1, -1, -1]);
+        // columns.md "Needs screenshot check" 3: Name, CPU time, Network and Notifications show
+        let shown: Vec<&str> = defs.iter().filter(|d| d.flags & flags::HIDDEN == 0).map(|d| d.cell).collect();
+        assert_eq!(shown, ["Name", "CPU time", "Network", "Notifications"]);
+        let heat: Vec<&str> = defs.iter().filter(|d| d.heat()).map(|d| d.cell).collect();
+        assert_eq!(heat, ["CPU time", "Network", "Metered network", "Notifications"]);
     }
 
     #[test]

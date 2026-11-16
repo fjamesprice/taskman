@@ -25,15 +25,26 @@
       <AppBarSeparator />
       <!-- observed: secondary commands, in the "..." overflow at every width -->
       <CommandBar.SecondaryCommands>
-        <AppBarButton x:Name="AppHistoryPage_OpenAppButton" Label="@{AppHistoryPage_OpenAppButton/Label}" AccessKey="@{AppHistoryPage_OpenAppButton/AccessKey}" IsEnabled="False"
+        <AppBarButton x:Name="AppHistoryPage_OpenAppButton" Label="@{AppHistoryPage_OpenAppButton/Label}" AccessKey="@{AppHistoryPage_OpenAppButton/AccessKey}" IsEnabled="{Binding HasSelection}"
                       ToolTipService.ToolTip="@{AppHistoryPage_OpenAppButton/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip}">
           <AppBarButton.Icon><FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE8A7;" /></AppBarButton.Icon>
         </AppBarButton>
       </CommandBar.SecondaryCommands>
     </CommandBar>
   </Grid>
+  <!-- observed: AppHistoryPage_CommandBarUpdate(sel) enables Open app whenever a row is
+       selected -->
   <Grid x:Name="ContentArea" Grid.Row="1">
-    <Grid x:Name="GridHost" />
+    <!-- The DirectUI page's "Resource usage since ..." line (LastUpdateText) and the "Delete
+         usage history" link (ResetUsageData) above the list's header, 56 px below the command
+         bar: drawn by the grid with GDI widths as the original's text is (grid.rs). Their
+         automation elements are the grid's (uia.rs), so the host is raw-view only. -->
+    <Grid x:Name="UsageHost" Height="56" VerticalAlignment="Top" Background="Transparent" AutomationProperties.AccessibilityView="Raw" />
+    <Grid x:Name="GridHost" Margin="0,56,0,0" />
+    <ScrollViewer x:Name="Scroller" Margin="0,56,0,0" HorizontalScrollMode="Enabled" HorizontalScrollBarVisibility="Hidden"
+                  VerticalScrollMode="Enabled" VerticalScrollBarVisibility="Hidden" ZoomMode="Disabled" IsTabStop="True">
+      <Canvas x:Name="ScrollContent" Background="Transparent" HorizontalAlignment="Left" VerticalAlignment="Top" />
+    </ScrollViewer>
     <!-- observed: centred under the command bar, 14 px regular title, the hint right below it,
          the link 17 px further down (EmptyListExperience.xbf) -->
     <StackPanel x:Name="EmptyState" Visibility="Collapsed" VerticalAlignment="Center" HorizontalAlignment="Center" MaxWidth="400">

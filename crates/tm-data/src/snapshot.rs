@@ -37,6 +37,9 @@ pub struct Snapshot {
     /// The startup items, for the Startup apps page (only while it shows; `startup::set_wanted`).
     #[serde(default)]
     pub startup: Option<Arc<crate::startup::Startup>>,
+    /// App history, for its page (only while it shows; `apphistory::set_wanted`).
+    #[serde(default)]
+    pub app_history: Option<Arc<crate::apphistory::AppHistory>>,
     pub totals: Totals,
     /// CPU time the collector thread spent on this sample, 100 ns.
     pub collect_cpu_100ns: i64,

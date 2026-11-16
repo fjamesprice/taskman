@@ -9,7 +9,14 @@
 //!                                void** handle, SRU_STATS_RECORD_SET** initial_set);
 //! void  SruUnregisterRealTimeStats(void* handle);
 //! void  SruFreeRecordSet(SRU_STATS_RECORD_SET* set);
+//! DWORD SruQueryStats(SRU_PROVIDER_CLASS cls, SYSTEMTIME* start, SYSTEMTIME* end, DWORD flags,
+//!                     SRU_STATS_RECORD_SET** set);
 //! ```
+//!
+//! `SruQueryStats`' arguments are read from its call in `WdcAppHistoryMonitor::_RetireOldUsageData`
+//! (0x14019e63f: class, start, end, flags 1, the set in the fifth argument); it returns the
+//! records SRUM holds for that span (observed: hourly records of 30 days, up to the current
+//! minute, about 1.5-2.5 s for the CPU and network classes).
 
 use core::ffi::c_void;
 use windows::core::{s, w};
@@ -25,6 +32,9 @@ pub struct RecordSet {
 
 #[repr(C)]
 pub struct Record {
+    /// +0x00 the record's time (SYSTEMTIME, UTC), +0x10 the app id's kind (0 a desktop image
+    /// path, 1 a service name, 2 a package full name; `_ProcessSrumRecordSet`), +0x18 the app id
+    /// string, +0x20 unknown (observed).
     pub unknown: [u8; 0x28],
     /// Non-NULL for per-app records, NULL for the global record.
     pub app: *const c_void,
@@ -61,6 +71,27 @@ impl RecordSet {
 }
 
 impl Record {
+    /// The app id's kind: 0 desktop, 1 service, 2 package.
+    pub fn kind(&self) -> i32 {
+        i32::from_le_bytes(self.unknown[0x10..0x14].try_into().unwrap())
+    }
+
+    /// The app id string.
+    ///
+    /// # Safety
+    /// The record must belong to a live record set.
+    pub unsafe fn app_id(&self) -> String {
+        let p = usize::from_le_bytes(self.unknown[0x18..0x20].try_into().unwrap()) as *const u16;
+        if p.is_null() {
+            return String::new();
+        }
+        let mut n = 0;
+        while *p.add(n) != 0 {
+            n += 1;
+        }
+        String::from_utf16_lossy(core::slice::from_raw_parts(p, n))
+    }
+
     /// # Safety
     /// The record must belong to a live record set.
     pub unsafe fn fields(&self) -> &[Field] {
@@ -89,6 +120,10 @@ pub const CLASS_NOTIFICATIONS: u32 = 2;
 pub const FLAG_USER: u32 = 1;
 pub const FLAG_ALL_USERS: u32 = 2;
 pub const FLAG_GLOBAL: u32 = 4;
+/// App history's registration flag (`_RegisterForSrumData`: `(IsUserAdmin + 1) | 0x100`):
+/// observed to suppress the initial record set, which without it holds every record since the
+/// start time; the callbacks carry the intervals since registration either way.
+pub const FLAG_NO_INITIAL_SET: u32 = 0x100;
 
 pub type Callback = unsafe extern "system" fn(ctx: *mut c_void, set: *mut RecordSet);
 
@@ -103,12 +138,14 @@ type RegisterFn = unsafe extern "system" fn(
 ) -> u32;
 type UnregisterFn = unsafe extern "system" fn(*mut c_void);
 type FreeFn = unsafe extern "system" fn(*mut RecordSet);
+type QueryFn = unsafe extern "system" fn(u32, *const SYSTEMTIME, *const SYSTEMTIME, u32, *mut *mut RecordSet) -> u32;
 
 pub struct SrumApi {
     module: HMODULE,
     register: RegisterFn,
     unregister: UnregisterFn,
     free: FreeFn,
+    query: Option<QueryFn>,
 }
 
 unsafe impl Send for SrumApi {}
@@ -129,11 +166,13 @@ impl SrumApi {
             let register = GetProcAddress(module, s!("SruRegisterRealTimeStats"))?;
             let unregister = GetProcAddress(module, s!("SruUnregisterRealTimeStats"))?;
             let free = GetProcAddress(module, s!("SruFreeRecordSet"))?;
+            let query = GetProcAddress(module, s!("SruQueryStats"));
             Some(SrumApi {
                 module,
                 register: core::mem::transmute::<_, RegisterFn>(register),
                 unregister: core::mem::transmute::<_, UnregisterFn>(unregister),
                 free: core::mem::transmute::<_, FreeFn>(free),
+                query: query.map(|q| core::mem::transmute::<_, QueryFn>(q)),
             })
         }
     }
@@ -165,6 +204,19 @@ impl SrumApi {
     /// `h` must come from [`SrumApi::register`].
     pub unsafe fn unregister(&self, h: *mut c_void) {
         (self.unregister)(h)
+    }
+
+    /// The records of `class` between `start` and `end` (`SruQueryStats`); the caller frees the
+    /// set with [`SrumApi::free`].
+    pub fn query(&self, class: u32, start: &SYSTEMTIME, end: &SYSTEMTIME, flags: u32) -> Result<*mut RecordSet, u32> {
+        let Some(q) = self.query else { return Err(0x32) };
+        let mut set = core::ptr::null_mut();
+        let e = unsafe { q(class, start, end, flags, &mut set) };
+        if e == 0 {
+            Ok(set)
+        } else {
+            Err(e)
+        }
     }
 
     /// # Safety

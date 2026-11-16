@@ -135,6 +135,11 @@ pub fn svchost_group(cmdline: &str) -> String {
     }
 }
 
+/// The program of a service's binary path (`CommandLineToArgvW`'s first argument).
+pub fn first_argument(cmdline: &str) -> Option<String> {
+    argv(cmdline).into_iter().next().filter(|a| !a.is_empty())
+}
+
 fn argv(cmdline: &str) -> Vec<String> {
     use windows::Win32::UI::Shell::CommandLineToArgvW;
     let w: Vec<u16> = cmdline.encode_utf16().chain(Some(0)).collect();
