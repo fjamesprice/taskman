@@ -58,8 +58,8 @@ impl Tab {
         }
     }
 
-    /// A header without heat columns' totals (flag 0x200000 on every column): 34 px, with the
-    /// smaller sort chevron.
+    /// A header without heat columns' totals (flag 0x200000 on every column): 32 px, 34 with
+    /// the focus box on any item, with the smaller sort chevron.
     fn short_header(self) -> bool {
         matches!(self, Tab::Startup | Tab::AppHistory)
     }
@@ -90,8 +90,10 @@ fn view_of(tab: Tab, d: &UiData) -> &tm_model::views::ProcessesView {
 /// one of the two-line (heat-mapped) columns the header grows by 2 px (observed: 50 px with
 /// the focus box on CPU, 48 with it on Name or with no focus box).
 const HEADER_H: f32 = 48.0;
-/// The Startup apps header has no heat columns' totals: 34 px (measured).
-const HEADER_H_STARTUP: f32 = 34.0;
+/// The Startup apps and App history header has no heat columns' totals: 32 px, and 34 while
+/// an item shows the focus box (observed on App history: 34 after navigation, 32 once the
+/// focus moves to the rows or the window is deactivated).
+const HEADER_H_SHORT: f32 = 32.0;
 /// The Startup apps page's "Last BIOS time" line above the header (measured: the header 47 px
 /// below the command bar's divider); the XAML page puts GridHost below it.
 pub const BIOS_BAND: f32 = 47.0;
@@ -228,12 +230,6 @@ pub struct Grid {
     /// history" link's rectangle in it (DIPs) once drawn.
     band_surface: Option<Surface>,
     link_rect: Option<(f32, f32, f32, f32)>,
-    /// App history: whether each row's CPU and network levels were computed when the row was
-    /// added to the view. The original's view adds a row with every cell's level and later
-    /// updates only the cells that got data, and adds every row again when the page is shown
-    /// or Show history for all processes changes (observed: zero cells untinted at first,
-    /// all tinted after either).
-    heat_added: HashMap<String, [bool; 2]>,
     /// The rows' visible width (without the vertical bar), from the last layout.
     view_w: f32,
     expanded: HashSet<String>,
@@ -258,6 +254,10 @@ pub struct Grid {
     /// Keyboard cues (`WM_CHANGEUISTATE`): the row focus rectangle shows only after keyboard
     /// input; observed: none after a click on a row or its chevron until a key is pressed.
     cues: bool,
+    /// The window is the active one (observed: the original drops the row focus frame, and on
+    /// Startup apps and App history the 2 px it adds, while another window is active, but keeps
+    /// the header item's box).
+    active: bool,
     drag: Option<Drag>,
     /// `GroupingOn` (View > Group by type).
     grouping_setting: bool,
@@ -370,7 +370,6 @@ impl Grid {
                 None
             },
             link_rect: None,
-            heat_added: HashMap::new(),
             view_w: 0.0,
             expanded: HashSet::new(),
             selected: None,
@@ -382,6 +381,7 @@ impl Grid {
             cell: None,
             focused: false,
             cues: true,
+            active: true,
             drag: None,
             grouping_setting: grouping,
             grouped: grouping && name_sorted,
@@ -459,17 +459,21 @@ impl Grid {
         self.vis.iter().position(|&i| i == s)
     }
 
-    /// The header grows by the focus box's border when it is on a two-line column.
+    /// The header grows by the focus box's border when it is on its tallest items: a two-line
+    /// column, or any column of a header without totals.
     fn set_header_height(&mut self) {
-        self.sync_header_focus();
-        let boxed_heat = self.focused && !self.hdr_mouse && self.hdr_focus.and_then(|v| self.vis.get(v)).is_some_and(|&i| self.defs[i].heat());
-        let base = if self.tab.short_header() { HEADER_H_STARTUP } else { HEADER_H };
-        let h = base + if boxed_heat { 2.0 } else { 0.0 };
+        let short = self.tab.short_header();
+        let grows = self.focused && !self.hdr_mouse && self.hdr_focus.and_then(|v| self.vis.get(v)).is_some_and(|&i| short || self.defs[i].heat());
+        let base = if short { HEADER_H_SHORT } else { HEADER_H };
+        let h = base + if grows { 2.0 } else { 0.0 };
         if h != self.header_h {
             self.header_h = h;
             self.layout_bars();
             self.dirty = true;
         }
+        // after the height, so the focus event's rectangles are the new ones
+        self.sync_frame();
+        self.sync_header_focus();
     }
 
     /// The header item with the keyboard focus, for automation clients: a focus event when it
@@ -565,6 +569,18 @@ impl Grid {
                     }
                 }
             }
+        }
+    }
+
+    /// Where a row menu opened from the keyboard goes: the selected item's bottom-left.
+    pub fn menu_anchor(&self) -> Option<(i32, i32)> {
+        self.access.item_bottom_left(self.selected.as_deref()?)
+    }
+
+    pub fn set_active(&mut self, a: bool) {
+        if self.active != a {
+            self.active = a;
+            self.dirty = true;
         }
     }
 
@@ -750,11 +766,6 @@ impl Grid {
             self.header_totals.insert(*k, c.text.clone());
         }
         let needle = self.filter.trim().to_lowercase();
-        if self.tab == Tab::AppHistory {
-            for r in view.sections.iter().flat_map(|s| s.rows.iter()) {
-                self.heat_added.entry(row_key(r)).or_insert(r.heat_ready);
-            }
-        }
         let ctx = HeatCtx::new(&data);
         // observed: an immersive process shows its package's logo, a desktop process its Start
         // menu shortcut's icon or else its file's (`WdcApplicationsMonitor::ResolveImageIcon`
@@ -1023,9 +1034,11 @@ impl Grid {
             .map(|c| {
                 if r.kind == RowKind::AppHistory {
                     // `TmGetHeatMappedColorByIndex`: the level `_AdjustHeatMaps` gave a column
-                    // that got data, or any column whose level was computed when the row was
-                    // added (`heat_added`), as the value the grid's level steps put in that level
-                    let ready = self.heat_added.get(&key).is_some_and(|a| a[usize::from(c.cell != "CPU time")]);
+                    // that got data, or any column once its class's levels were computed after
+                    // the entry was made (observed: every cell tinted within a second of the
+                    // first view, zero cells at level 1), as the value the grid's level steps put
+                    // in that level
+                    let ready = r.heat_ready[usize::from(c.cell != "CPU time")];
                     let h = tm_model::views::APP_HISTORY_HEAT.iter().position(|&n| n == c.cell).map(|i| r.app_heat[i]).unwrap_or(0);
                     let l = h & !tm_model::views::HEAT_DATA;
                     return if c.heat() && l > 0 && (h & tm_model::views::HEAT_DATA != 0 || ready) { [0.5, 20.0, 50.0, 70.0, 90.0][(l.min(5) - 1) as usize] } else { f64::NAN };
@@ -1413,6 +1426,7 @@ impl Grid {
 
     /// The selection changed: tell automation clients.
     fn selection_event(&mut self) {
+        self.sync_frame();
         let key = self.selected.clone();
         {
             let mut m = self.access.model.lock().unwrap();
@@ -1467,6 +1481,12 @@ impl Grid {
                 let _ = self.scroller.ChangeViewWithOptionalAnimation(px.as_ref(), py.as_ref(), None, true);
             }
             uia::Action::Focus => self.focus(),
+            uia::Action::FocusRows => {
+                if self.hdr_focus.take().is_some() {
+                    self.set_header_height();
+                    self.dirty = true;
+                }
+            }
             uia::Action::ResetUsage => o.reset_usage = true,
         }
         o
@@ -1474,7 +1494,6 @@ impl Grid {
 
     /// App history adds every row again (Show history for all processes changed).
     pub fn reset_view(&mut self) {
-        self.heat_added.clear();
         self.dirty = true;
     }
 
@@ -1482,7 +1501,6 @@ impl Grid {
     pub fn set_visible(&mut self, v: bool) {
         self.visible = v;
         if v {
-            self.heat_added.clear();
             self.layout_bars();
         } else {
             self.bars.hide();
@@ -2048,6 +2066,27 @@ impl Grid {
         }
     }
 
+    /// The last row of the framed item (its block) when the rows below it are pushed down:
+    /// observed on App history, the row focus frame's border is part of the item's extent, so
+    /// the rows below are 2 px lower; the same is assumed for Startup apps, which shares the
+    /// layout (Processes and Users overlap the next row instead). Written to the automation
+    /// model too, before focus events, so their rectangles are the framed ones.
+    fn sync_frame(&mut self) -> Option<usize> {
+        let push_after = if self.focused && self.active && self.cues && self.hdr_focus.is_none() && self.cell.filter(|&c| c > 0).is_none() && self.tab.short_header() {
+            self.selected.as_ref().and_then(|k| self.rows.iter().position(|r| &r.key == k)).map(|i| self.item_block(i).map_or(i, |(_, z)| z))
+        } else {
+            None
+        };
+        let framed = push_after.and(self.selected.clone());
+        let from = push_after.map(|z| self.row_y[z + 1]);
+        let mut m = self.access.model.lock().unwrap();
+        if m.framed != framed || m.push_from != from {
+            m.framed = framed;
+            m.push_from = from;
+        }
+        push_after
+    }
+
     fn ensure_visible(&mut self, i: usize) {
         let top = self.row_y[i];
         let bottom = self.row_y[i + 1];
@@ -2060,6 +2099,13 @@ impl Grid {
             None
         };
         if let Some(y) = target {
+            // the ScrollViewer reports the new offset later; focus events raised before then
+            // must already give the scrolled rectangles (observed: the original's do)
+            self.scroll_y = y;
+            self.access.model.lock().unwrap().scroll.1 = y;
+            // sync_scroll will find the offset unchanged, so the bars follow here
+            self.layout_bars();
+            self.dirty = true;
             let v = windows::Foundation::PropertyValue::CreateDouble(y as f64)
                 .ok()
                 .and_then(|v| windows::core::Interface::cast::<windows::Foundation::IReference<f64>>(&v).ok());
@@ -2079,6 +2125,8 @@ impl Grid {
         let hh = self.header_h;
         let icon_px = (16.0 * scale).round() as u32;
         let mut surface = self.surface.take().expect("grid surface");
+        let push_after = self.sync_frame();
+        let push = |i: usize| if push_after.is_some_and(|z| i > z) { 2.0 } else { 0.0 };
         let s = &*self;
         let res = surface.draw(gfx, |dc, w, h| unsafe {
             dc.Clear(Some(&pal.background.d2d()));
@@ -2135,7 +2183,7 @@ impl Grid {
             // is drawn as a box 2 px taller than its rows with a 1 px border, its contents 1 px
             // lower (the Name column's also 1 px right), over the next row's first pixel row;
             // so its rows are drawn last
-            let row_focus = s.focused && s.hdr_focus.is_none() && s.cell.filter(|&c| c > 0).is_none();
+            let row_focus = s.focused && s.active && s.hdr_focus.is_none() && s.cell.filter(|&c| c > 0).is_none();
             let lifted = |i: usize| row_focus && (sel_index == Some(i) || sel_block.is_some_and(|(a, z)| (a..=z).contains(&i)));
             let mut order: Vec<(usize, bool)> = Vec::new();
             for i in first..s.rows.len() {
@@ -2152,14 +2200,14 @@ impl Grid {
             }
             for (i, shift) in order {
                 let r = &s.rows[i];
-                let slot = top + s.row_y[i] - sy;
+                let slot = top + s.row_y[i] - sy + push(i);
                 let dy = if shift { 1.0 } else { 0.0 };
                 let y = slot + dy;
                 let rh = s.row_y[i + 1] - s.row_y[i];
-                // measured: the Startup apps cells' text sits 1 px lower than the Processes and
-                // Users cells' (the icons don't move)
-                let lift = if s.tab.short_header() { 0.0 } else { 1.0 };
-                let (ty, tb) = (y - lift, y + rh - lift);
+                // measured on every grid page: the text's top 3 px below the 16 px icon's (the
+                // original's Processes text was the same in an October capture; the clone's
+                // Processes and Users text had been 1 px higher since GDI-classic measuring)
+                let (ty, tb) = (y, y + rh);
                 // fills cover the item's columns (see item_span), a block's rows the top
                 // item's
                 let in_block = |b: Option<(usize, usize)>| b.is_some_and(|(a, z)| (a..=z).contains(&i));
@@ -2181,7 +2229,7 @@ impl Grid {
                     // observed: the border on the item's outer columns from its slot's top to
                     // 2 px past its last row's slot; on a focused cell a rectangle on the
                     // cell's columns (separator included) along the slot's top and bottom
-                    if s.focused && s.hdr_focus.is_none() && sel_index == Some(i) {
+                    if s.focused && s.active && s.hdr_focus.is_none() && sel_index == Some(i) {
                         let bottom = match sel_block {
                             Some((_, z)) => top + s.row_y[z + 1] - sy,
                             None => slot + rh,
@@ -2268,7 +2316,7 @@ impl Grid {
             // Column separators through the rows, on each column's last pixel; observed: not
             // below the last row (the Users list with one row).
             set(pal.divider);
-            let rows_end = h.min(top + s.row_y.last().copied().unwrap_or(0.0) - sy);
+            let rows_end = h.min(top + s.row_y.last().copied().unwrap_or(0.0) - sy + if push_after.is_some() { 2.0 } else { 0.0 });
             // observed: one after the last column as well
             for v in 1..=s.vis.len() {
                 let x = (xs[v] - sx).floor() + 0.5;
@@ -2325,12 +2373,14 @@ impl Grid {
             // of a dragged column has none. In a contrast theme the fills are opaque and the
             // separators go over them.
             let seps: Vec<f32> = items.iter().map(|&(v, _, _, rr, ghost)| rr.floor() + 0.5 - if !ghost && key_box(v) { 1.0 } else { 0.0 }).collect();
+            let hc = pal.mode == Mode::HighContrast;
+            // observed in High Contrast Black: the keyboard-focused item has its border only
+            // (the fill's alpha comes from GetThemeAlphaValue, 0 in a contrast theme)
             let fills: Vec<_> = items
                 .iter()
-                .filter(|&&(v, _, _, _, ghost)| ghost || (s.focused && s.hdr_focus == Some(v)) || (dragging.is_none() && s.hdr_hover == Some(v)))
+                .filter(|&&(v, _, _, _, ghost)| ghost || (s.focused && s.hdr_focus == Some(v) && !(hc && key_box(v))) || (dragging.is_none() && s.hdr_hover == Some(v)))
                 .map(|&(_, _, l, rr, _)| rect(l + 1.0, 0.0, rr + 1.0, hh))
                 .collect();
-            let hc = pal.mode == Mode::HighContrast;
             for pass in 0..2 {
                 if (pass == 0) != hc {
                     set(pal.divider);
@@ -2382,11 +2432,12 @@ impl Grid {
                     let cx = if def.left_aligned() { ((l + 4.0) + (rr - 13.0)) / 2.0 } else { l + 15.0 };
                     set(pal.text_secondary);
                     utf16(if cols::is_ascending(&s.cols[ci]) { "\u{E70E}" } else { "\u{E70D}" }, &mut text);
-                    // measured on Startup apps: the smaller chevron 1 px further right and down
-                    // and on App history's 371 px Name column 1 px further left (measured)
+                    // measured on Startup apps: the smaller chevron 1 px further right and on
+                    // App history's 371 px Name column 1 px further left; on both it moves
+                    // down with the focus box's border, not sideways (measured on App history)
                     let (ax, ay) = match s.tab {
-                        Tab::Startup => (1.0, 1.0),
-                        Tab::AppHistory => (-1.0, 1.0),
+                        Tab::Startup => (1.0, b),
+                        Tab::AppHistory => (-1.0, b),
                         _ => (0.0, 0.0),
                     };
                     dc.DrawText(&text, &f_arrow, &rect(cx - 10.0 + ax, -1.0 + ay, cx + 10.0 + ax, 19.0 + ay), &brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
@@ -2397,6 +2448,12 @@ impl Grid {
             if let Some(b) = box_rect {
                 set(pal.focus);
                 dc.DrawRectangle(&b, &brush, 1.0, None);
+                if hc {
+                    // observed in High Contrast Black: 2 px of white, the item's own 1 px
+                    // WindowText frame (its pressed look) inside the focus border, as on the
+                    // Performance page's sidebar entries; the label stays 1 px in
+                    dc.DrawRectangle(&rect(b.left + 1.0, b.top + 1.0, b.right - 1.0, b.bottom - 1.0), &brush, 1.0, None);
+                }
             }
             dc.PopAxisAlignedClip();
             Ok(())

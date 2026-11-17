@@ -15,6 +15,10 @@ tm-parity: compare the Task Manager clone with the real Task Manager (run elevat
       presses keys in the window and prints the UIA focus events and the focused element after each
   tm-parity lists <process> [--header-only]
       every SysListView32 in the window (Details, Services): header and each row's cells as JSON
+  tm-parity page <services|users|startup|apphistory> [--out DIR] [--interval MS]
+      the phase 5 page checks on both apps open side by side on the page: every row's cells (two reads a
+      refresh apart; numbers within one refresh's change or the Processes tolerance), the rows and their
+      order, and the UI Automation tree's geometry; exit code 1 on a difference
   tm-parity test-service
       a do-nothing service for checking Start/Stop/Restart (sc create TmParityTestSvc binPath= ...)
 

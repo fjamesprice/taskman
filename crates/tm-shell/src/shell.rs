@@ -41,7 +41,7 @@ use windows::core::{Interface, Result, HSTRING};
 use windows::Foundation::{EventHandler, TypedEventHandler};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_SINGLETHREADED};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, GetKeyState, SetFocus, VK_CONTROL, VK_F, VK_F5, VK_MENU, VK_SHIFT, VK_TAB};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, SetFocus, VK_CONTROL, VK_F, VK_F5, VK_MENU, VK_SHIFT, VK_TAB};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows_core::{IInspectable, Ref};
 
@@ -2186,7 +2186,15 @@ impl Shell {
                 let _ = self.filter.SelectAll();
             }
             Ev::Activation => {
-                let active = unsafe { GetActiveWindow() } == self.hwnd;
+                // GetActiveWindow stays this window for its own thread after another process's
+                // window takes the foreground (observed in a contrast theme, where the caption
+                // is drawn here: active colours while another process's window was in front)
+                let active = unsafe { GetForegroundWindow() } == self.hwnd;
+                for pg in self.pages.values_mut() {
+                    if let Content::Grid(g) = &mut pg.content {
+                        g.set_active(active);
+                    }
+                }
                 if self.caption.active != active {
                     self.caption.active = active;
                     self.caption_visuals();
@@ -2496,6 +2504,9 @@ impl Shell {
                 if let Some(g) = self.grid_mut(p) {
                     if vk == VK_APPS.0 || vk == VK_F10.0 {
                         out.row_menu = g.has_selection();
+                        if out.row_menu {
+                            menus::set_anchor(g.menu_anchor());
+                        }
                     } else {
                         out = g.key(vk);
                     }
@@ -2864,6 +2875,8 @@ impl Shell {
         }
         if o.row_menu {
             self.row_menu(p);
+            // a menu that didn't open leaves no anchor for the next one
+            menus::set_anchor(None);
         }
         if o.reset_usage {
             self.reset_usage();

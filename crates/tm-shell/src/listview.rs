@@ -237,7 +237,8 @@ impl DetailsList {
                 let col = LVCOLUMNW {
                     mask: LVCF_FMT | LVCF_WIDTH | LVCF_TEXT | LVCF_SUBITEM,
                     fmt: if def.right { LVCFMT_RIGHT } else { LVCFMT_LEFT },
-                    cx: if w == 0 { 100 } else { (w as f32 * s).round() as i32 },
+                    // observed at 150 %: 361 gives 541 px, so w x dpi / 96 truncated
+                    cx: if w == 0 { 100 } else { (w as i64 * (s * 96.0).round() as i64 / 96) as i32 },
                     pszText: PWSTR(text.as_mut_ptr()),
                     iSubItem: i as i32,
                     ..Default::default()
@@ -375,7 +376,11 @@ impl DetailsList {
             // rect(0rp,1rp,0rp,1rp)); the Services list covers the page's whole height (its UI
             // Automation rectangle is the page's), although its UIFILE entry has the same rect
             let m = (s.round() as i32).max(1);
-            let (x, cw) = (x + m, cw - m);
+            // the host is 2 px right of the content area, whose card border GridHost is inside
+            // (1 px at 100 %, 2 px at 150 %): 1 px in at 100 %, none at 150 % (measured; as the
+            // Performance page's DirectUI root, perf.rs SB_X)
+            let dx = (2 - s.round() as i32).max(0);
+            let (x, cw) = (x + dx, cw - dx);
             let inset = if self.kind == ListKind::Services { 0 } else { m };
             let _ = SetWindowPos(self.host, Some(HWND_TOP), x, y, cw, ch, SWP_NOACTIVATE);
             let _ = SetWindowPos(self.dui, None, 0, 0, cw, ch, SWP_NOZORDER | SWP_NOACTIVATE);
@@ -556,11 +561,12 @@ impl DetailsList {
     }
 
     /// Fills the image list with the rows' icons as they arrive from the icon cache.
-    /// The image list cells are 24 DIPs with the 16 DIP icon centred (observed: icon 4 px in
-    /// from the column edge, text 25 px after it, 25 px rows at 100 %).
+    /// The image list cells are 24 px with the 16 px icon centred (observed: icon 4 px in
+    /// from the column edge, text 25 px after it, 25 px rows at 100 %). Neither scales with the
+    /// DPI (observed at 150 %: a 16 px gear in a 24 px cell, 32 px rows from the font alone).
     pub fn load_icons(&mut self, icons: &mut IconCache) {
-        let px = (16.0 * self.scale()).round() as u32;
-        let cell = (24.0 * self.scale()).round() as u32;
+        let px = 16;
+        let cell = 24;
         unsafe {
             if self.icon_px != px || self.himl.is_invalid() {
                 if !self.himl.is_invalid() {

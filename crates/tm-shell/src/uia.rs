@@ -56,6 +56,9 @@ pub enum Action {
     Sort(String),
     ScrollTo(Option<f32>, Option<f32>),
     Focus,
+    /// SetFocus on an item: the keyboard focus leaves the header for the rows (observed on
+    /// App history: the original's item then has the focus and the header loses its box).
+    FocusRows,
     /// The App history page's "Delete usage history" (`ResetUsageData`) was invoked.
     ResetUsage,
 }
@@ -152,6 +155,11 @@ pub struct Model {
     pub hdr_focus: Option<String>,
     /// Displayed rows in order (for Grid.GetItem).
     pub shown: Vec<usize>,
+    /// The item drawn with the row focus frame, and (Startup apps, App history) the content y
+    /// from which the rows below it are 2 px lower (observed: the frame's border is part of the
+    /// item's extent there; the item's rectangle is the border's inside).
+    pub framed: Option<String>,
+    pub push_from: Option<f32>,
 }
 
 pub type Shared = Arc<Mutex<Model>>;
@@ -362,7 +370,8 @@ impl Model {
                     let mut v = vec![Node::Icon(k.clone())];
                     for (c, col) in self.columns.iter().enumerate() {
                         v.push(Node::Cell(k.clone(), c));
-                        if col.id == "TmColAppStatus" && it.status_icon.is_some() {
+                        // observed on Users too: a process row's efficiency or suspended icon
+                        if (col.id == "TmColAppStatus" || col.id == "TmColUsersStatus") && it.status_icon.is_some() {
                             v.push(Node::StatusIcon(k.clone()));
                         }
                     }
@@ -419,7 +428,8 @@ impl Model {
         let row = |k: &str| -> Option<(f32, f32)> {
             let it = self.item(k)?;
             if !it.y.is_nan() {
-                return Some((top + it.y - self.scroll.1, it.h));
+                let push = if self.push_from.is_some_and(|p| it.y >= p) { 2.0 } else { 0.0 };
+                return Some((top + it.y + push - self.scroll.1, it.h));
             }
             // observed: a collapsed item's children are laid out upwards from its bottom edge
             // (the last one on the item's own row, the clipped pane from far above to there)
@@ -492,7 +502,12 @@ impl Model {
                 let it = self.item(k)?;
                 let (y, h) = row(k)?;
                 let bottom = it.children.iter().rev().filter_map(|&i| row(&self.items[i].key)).next().filter(|_| it.expanded).map_or(y + h, |(cy, ch)| cy + ch);
-                (self.item_left(it) - self.scroll.0, y, self.right() - self.scroll.0, bottom)
+                if self.push_from.is_some() && self.framed.as_ref() == Some(k) {
+                    // observed on App history: inside the 1 px border, which adds 2 px to the item
+                    (self.item_left(it) + 1.0 - self.scroll.0, y + 1.0, self.right() - 1.0 - self.scroll.0, bottom + 1.0)
+                } else {
+                    (self.item_left(it) - self.scroll.0, y, self.right() - self.scroll.0, bottom)
+                }
             }
             Node::Details(k) => {
                 let it = self.item(k)?;
@@ -546,7 +561,12 @@ impl Model {
             Node::StatusIcon(k) => {
                 let (y, h) = row(k)?;
                 let col = self.columns.iter().find(|c| c.id == "TmColAppStatus" || c.id == "TmColUsersStatus")?;
-                (col.x1 - self.scroll.0 - 30.0, y, col.x1 - self.scroll.0 - 8.0, y + h)
+                if col.id == "TmColUsersStatus" {
+                    // measured on Users: 32 px wide, ending 1 px before the column's edge
+                    (col.x1 - self.scroll.0 - 33.0, y, col.x1 - self.scroll.0 - 1.0, y + h)
+                } else {
+                    (col.x1 - self.scroll.0 - 30.0, y, col.x1 - self.scroll.0 - 8.0, y + h)
+                }
             }
         })
     }
@@ -879,6 +899,7 @@ impl IRawElementProviderFragment_Impl for Provider_Impl {
         let h = self.with(|m| m.hwnd);
         if let Some(k) = self.item_key() {
             queue(Action::Select(k.to_string()), h);
+            queue(Action::FocusRows, h);
         }
         queue(Action::Focus, h);
         Ok(())
@@ -1290,6 +1311,19 @@ impl Access {
         unsafe {
             let _ = UiaRaiseAutomationPropertyChangedEvent(&p, UIA_NamePropertyId, &VARIANT::default(), &VARIANT::from(BSTR::from(name.as_str())));
         }
+    }
+
+    /// An item's bottom-left corner in screen pixels (the extent's, the frame's border
+    /// included, when it has the row focus frame).
+    pub fn item_bottom_left(&self, key: &str) -> Option<(i32, i32)> {
+        let m = self.model.lock().unwrap();
+        let (mut l, _, _, mut b) = m.rect_dip(&Node::Item(key.to_string()))?;
+        if m.push_from.is_some() && m.framed.as_deref() == Some(key) {
+            l -= 1.0;
+            b += 1.0;
+        }
+        let s = m.scale;
+        Some(((m.origin.0 + l * s).round() as i32, (m.origin.1 + b * s).round() as i32))
     }
 
     /// The keyboard focus moved to a header item.

@@ -463,6 +463,14 @@ pub fn build(item: &MenuItem, state: &dyn Fn(u32) -> State, submenu: &dyn Fn(u32
 thread_local! {
     /// Dark mode: menus are owner-drawn like the original's ImmersiveContextMenuHelper.
     static IMMERSIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Where the next `track` opens instead of the cursor (set for the Apps key and Shift+F10).
+    static ANCHOR: std::cell::Cell<Option<(i32, i32)>> = const { std::cell::Cell::new(None) };
+}
+
+/// The next menu opens with its top-left at this screen point (observed: the original opens a
+/// list's row menu from the keyboard at the focused item's bottom-left).
+pub fn set_anchor(at: Option<(i32, i32)>) {
+    ANCHOR.with(|c| c.set(at));
 }
 
 /// Set by the shell when the theme changes (owner-drawn unless a contrast theme is on; the
@@ -472,11 +480,17 @@ pub fn set_immersive(on: bool) {
     crate::immersive_menu::set_dark(crate::theme::system_uses_dark());
 }
 
-/// Shows the menu at the cursor and returns the chosen command (0 when dismissed).
+/// Shows the menu at the cursor (or the anchor) and returns the chosen command (0 when
+/// dismissed).
 pub fn track(hwnd: HWND, m: HMENU) -> u32 {
     unsafe {
         let mut pt = POINT::default();
-        let _ = windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt);
+        match ANCHOR.with(|c| c.take()) {
+            Some((x, y)) => pt = POINT { x, y },
+            None => {
+                let _ = windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt);
+            }
+        }
         let _ = SetForegroundWindow(hwnd);
         let immersive = IMMERSIVE.with(|c| c.get());
         if immersive {

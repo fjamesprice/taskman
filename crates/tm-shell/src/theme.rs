@@ -206,7 +206,9 @@ impl Palette {
                 Palette {
                     mode,
                     background: Rgba::hex(0xFFFFFF),
-                    text: Rgba::hex(0x1B1B1B),
+                    // measured: the grid's cell text and App history's line are #000000 (the
+                    // DirectUI theme's WindowText), on Processes as on the phase 5 pages
+                    text: Rgba::hex(0x000000),
                     text_secondary: Rgba::hex(0x616161),
                     divider: Rgba::hex(0xE9E9E9),
                     // observed #F5F5F5 on white, a layer as in dark (inferred)
@@ -215,7 +217,7 @@ impl Palette {
                     // under the heat tint like dark's layers
                     row_hover: Rgba(0.0, 0.0, 0.0, 9.0 / 255.0),
                     row_selected: Rgba(0.0, 0.0, 0.0, 9.0 / 255.0),
-                    selected_text: Rgba::hex(0x1B1B1B),
+                    selected_text: Rgba::hex(0x000000),
                     // observed: #8B8B8B at full coverage in light (#D9D9D9 in dark)
                     chevron: Rgba::hex(0x8B8B8B),
                     focus: Rgba::hex(0x000000),
@@ -235,8 +237,10 @@ impl Palette {
             Mode::HighContrast => {
                 let sys = |i| Rgba::from_colorref(unsafe { GetSysColor(i) });
                 let mut heat = [Rgba(0.0, 0.0, 0.0, 0.0); 6];
+                // painted twice as in dark and light (measured in High Contrast Black over
+                // #202020: level 1 #486A93, level 2 #405E83)
                 for i in 1..6 {
-                    heat[i] = Rgba::hex(HEAT_RGB_HC[i]).with_alpha(HEAT_ALPHA_HC[i] as f32 / 255.0);
+                    heat[i] = Rgba::hex(HEAT_RGB_HC[i]).with_alpha(doubled(HEAT_ALPHA_HC[i]));
                 }
                 Palette {
                     mode,
@@ -249,7 +253,10 @@ impl Palette {
                     row_hover: sys(COLOR_HOTLIGHT),
                     row_selected: sys(COLOR_HIGHLIGHT),
                     selected_text: sys(COLOR_HIGHLIGHTTEXT),
-                    chevron: sys(COLOR_WINDOWTEXT),
+                    // measured in High Contrast Black (#6E6E6E at full coverage over #202020);
+                    // not a system colour of the scheme, so its source is unknown and other
+                    // contrast themes may differ
+                    chevron: Rgba::hex(0x6E6E6E),
                     focus: sys(COLOR_WINDOWTEXT),
                     scroll_corner: sys(COLOR_BTNFACE),
                     heat,

@@ -40,7 +40,7 @@ pub fn cmd_lists(args: &[String]) {
     }
 }
 
-fn find_main_window(process: &str) -> Option<HWND> {
+pub fn find_main_window(process: &str) -> Option<HWND> {
     let want = process.trim_end_matches(".exe").to_ascii_lowercase();
     let mut pids = Vec::new();
     unsafe {

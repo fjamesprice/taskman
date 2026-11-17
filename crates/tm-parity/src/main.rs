@@ -16,6 +16,7 @@ mod compare;
 mod grid;
 mod inspect;
 mod listview;
+mod page;
 mod taskmgr;
 mod testsvc;
 mod uia;
@@ -799,6 +800,7 @@ fn main() {
         Some("uia") => return inspect::cmd_uia(&raw[1..]),
         Some("keys") => return inspect::cmd_keys(&raw[1..]),
         Some("lists") => return inspect::cmd_lists(&raw[1..]),
+        Some("page") => return page::cmd_page(&raw[1..]),
         Some("test-service") => return testsvc::run(),
         _ => {}
     }
