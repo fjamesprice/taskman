@@ -1020,8 +1020,10 @@ impl Grid {
         } else {
             tm_xaml::Windows::UI::Xaml::Visibility::Collapsed
         });
-        self.hover = None;
         self.update_extent();
+        // the rows were re-sorted and re-indexed: the hover goes to the row under the cursor
+        // (observed: the original keeps a resting pointer's row highlighted across refreshes)
+        self.rehover();
         self.update_uia();
         self.dirty = true;
     }
@@ -1541,6 +1543,7 @@ impl Grid {
             self.scroll_y = y;
             self.dirty = true;
             self.layout_bars();
+            self.rehover();
             return true;
         }
         false
@@ -1570,11 +1573,51 @@ impl Grid {
         }
     }
 
+    /// XAML says the pointer left the rows. The island also says so while the pointer rests on
+    /// a row (after a refresh changed the layout under it), so the hover goes only when the
+    /// cursor really is off the rows.
     pub fn pointer_exited(&mut self) {
-        if self.hover.is_some() {
-            self.hover = None;
+        self.rehover();
+    }
+
+    /// The hover follows the row under the cursor without a pointer move: after a refresh, a
+    /// scroll or an exit.
+    fn rehover(&mut self) {
+        let h = if self.drag.is_none() { self.cursor_point().and_then(|(x, y)| self.row_hit(x, y)) } else { None };
+        if h != self.hover {
+            self.hover = h;
             self.dirty = true;
         }
+    }
+
+    /// The cursor in ScrollContent coordinates while it is over the rows: over this window's
+    /// island inside the scroller's viewport, not over a scroll bar (the access host's), the
+    /// header, a menu or another window.
+    fn cursor_point(&self) -> Option<(f32, f32)> {
+        use tm_xaml::Windows::UI::Xaml::UIElement;
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::Graphics::Gdi::ScreenToClient;
+        use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GetCursorPos, IsChild, WindowFromPoint, GA_ROOT};
+        if !self.visible {
+            return None;
+        }
+        let scale = self.surface.as_ref()?.scale;
+        let mut pt = POINT::default();
+        unsafe {
+            GetCursorPos(&mut pt).ok()?;
+            let root = GetAncestor(self.access.hwnd, GA_ROOT);
+            let hit = WindowFromPoint(pt);
+            if hit.is_invalid() || GetAncestor(hit, GA_ROOT) != root || hit == self.access.host || IsChild(self.access.host, hit).as_bool() {
+                return None;
+            }
+            let _ = ScreenToClient(root, &mut pt);
+        }
+        let origin = |e: &UIElement| e.TransformToVisual(None).ok()?.TransformPoint(windows::Foundation::Point { X: 0.0, Y: 0.0 }).ok();
+        let sv: UIElement = windows::core::Interface::cast(&self.scroller).ok()?;
+        let sfe: FrameworkElement = windows::core::Interface::cast(&self.scroller).ok()?;
+        let content: UIElement = windows::core::Interface::cast(&self.content).ok()?;
+        let (v, c) = (origin(&sv)?, origin(&content)?);
+        content_point((pt.x, pt.y), scale, (v.X, v.Y, sfe.ActualWidth().ok()? as f32, sfe.ActualHeight().ok()? as f32), (c.X, c.Y))
     }
 
     /// Selects the row, or toggles it when the chevron was hit.
@@ -2603,6 +2646,41 @@ impl HeatCtx {
             "Disk" => share(self.disk_total, self.disk_pct),
             "Network" => share(self.net_total, self.net_pct),
             _ => v,
+        }
+    }
+}
+
+/// A cursor position in the main window's client pixels (the island's root is at its client
+/// origin) as ScrollContent coordinates, in DIPs, when it falls inside the scroller's viewport
+/// (`view`: left, top, width, height); `content` is ScrollContent's origin, which scrolling
+/// moves above and left of the viewport's.
+fn content_point(client: (i32, i32), scale: f32, view: (f32, f32, f32, f32), content: (f32, f32)) -> Option<(f32, f32)> {
+    let s = scale.max(0.5);
+    let (x, y) = (client.0 as f32 / s, client.1 as f32 / s);
+    let (l, t, w, h) = view;
+    (x >= l && x < l + w && y >= t && y < t + h).then(|| (x - content.0, y - content.1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::content_point;
+
+    #[test]
+    fn cursor_inside_the_viewport_maps_to_content() {
+        // viewport at (57, 200), 800 x 400 DIPs; scrolled 300 down, so the content starts 300
+        // above it
+        let view = (57.0, 200.0, 800.0, 400.0);
+        assert_eq!(content_point((100, 250), 1.0, view, (57.0, -100.0)), Some((43.0, 350.0)));
+        // 150 %: client pixels are DIPs times 1.5
+        assert_eq!(content_point((150, 375), 1.5, view, (57.0, -100.0)), Some((43.0, 350.0)));
+    }
+
+    #[test]
+    fn cursor_outside_the_viewport_has_no_row() {
+        let view = (57.0, 200.0, 800.0, 400.0);
+        // on the header above the rows, left of the list, at the right and bottom edges
+        for p in [(100, 199), (56, 250), (857, 250), (100, 600)] {
+            assert_eq!(content_point(p, 1.0, view, (57.0, 200.0)), None, "{p:?}");
         }
     }
 }
