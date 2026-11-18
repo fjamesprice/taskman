@@ -75,6 +75,9 @@ pub struct Row {
     /// An App history entry's key (`apphistory::Entry::key`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub app: Option<u64>,
+    /// A service child row's service name (End task stops it, `QueueKillService`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
     /// The original doesn't list the row: it only has history from before the page was first
     /// opened (Known bugs).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -539,7 +542,9 @@ fn push_node(c: &Ctx, node: &Node, out: &mut Vec<Row>) {
             out.push(child_row(RowKind::Window, title, root.pid, Some(hwnd)));
         }
         for s in svcs {
-            out.push(child_row(RowKind::Service, s.display_name.clone(), root.pid, None));
+            let mut r = child_row(RowKind::Service, s.display_name.clone(), root.pid, None);
+            r.service = Some(s.name.clone());
+            out.push(r);
         }
         return;
     }
@@ -846,6 +851,13 @@ pub fn details_description(p: &Process, all: &[Process]) -> String {
     } else {
         d.to_string()
     }
+}
+
+/// `WdcApplicationsMonitor::IsCriticalProcess` for one process of a snapshot (the critical
+/// byte at WAI+0x4BC that End task's confirmation tests).
+pub fn is_critical_process(snap: &Snapshot, p: &Process) -> bool {
+    let g = Grouping { procs: &snap.processes, windows: &snap.windows, features: snap.features, self_pid: std::process::id() };
+    g.is_critical(p, &PathTables::new(&snap.features))
 }
 
 /// Builds the Processes tree for a snapshot.

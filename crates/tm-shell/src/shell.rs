@@ -200,6 +200,10 @@ enum Ev {
     BandClick(f32, f32),
     /// The Disconnect or Sign off confirmation was accepted: (command, session).
     UserConfirmed(u32, u32),
+    /// End task's confirmation for a system process was accepted (`pending_end_task`).
+    EndTaskConfirmed,
+    /// The Delete accelerator (Taskmgr.exe.mui RT_ACCELERATOR 26100: WM_COMMAND 0x76F3).
+    DeleteKey,
     Rendering,
 }
 
@@ -285,6 +289,8 @@ struct Shell {
     rendering_token: Option<i64>,
     /// Go to details: the PID to select once the Details page has data.
     pending_details_pid: Option<u32>,
+    /// End task waiting for its confirmation: the PIDs to end.
+    pending_end_task: Vec<u32>,
     filter_focused: bool,
     /// The navigation view is in Minimal mode (window narrower than 540 DIPs).
     minimal: bool,
@@ -521,6 +527,7 @@ pub fn run(cfg: Config) -> Result<i32> {
         rate,
         rendering_token,
         pending_details_pid: None,
+        pending_end_task: Vec::new(),
         filter_focused: false,
         minimal: false,
         search_expanded: false,
@@ -2419,6 +2426,20 @@ impl Shell {
                     log!("user command {c} on session {session} failed: {e:?}");
                 }
             },
+            Ev::EndTaskConfirmed => {
+                let pids = std::mem::take(&mut self.pending_end_task);
+                self.end_processes(&pids, false);
+            }
+            Ev::DeleteKey => {
+                // `WdcMonitor::OnFileMenuInvoke` 0x1400bfdb8: only on the Details page (tab 5),
+                // as that list's End process (0x76C0); on every other page the key does nothing
+                // (the grid's own Delete handling in `AtmView::OnInput` never sees the key)
+                if self.current == Some(PageId::Details) {
+                    if let Some(&pid) = self.details().map(|l| l.selected_pids()).unwrap_or_default().first() {
+                        self.details_command(pid, menus::cmd::END_PROCESS);
+                    }
+                }
+            }
             Ev::IslandBoundary(forward) => {
                 use tm_xaml::Windows::UI::Xaml::Controls::Control;
                 // Tab from the search box's second stop (last in the clone's tree) goes on to
@@ -2803,6 +2824,8 @@ impl Shell {
             cmd::PROVIDE_FEEDBACK => unsafe {
                 let _ = windows::Win32::UI::Shell::ShellExecuteW(Some(self.hwnd), windows::core::w!("open"), windows::core::w!("feedback-hub:?tabid=2&origin=taskmanager"), None, None, SW_SHOWNORMAL);
             },
+            // `WdcApplicationsMonitor::RestartExplorerByPid` 0x14018b984
+            cmd::RESTART if self.item_type(tm_model::views::RowKind::Process, Some(pid), None) & menus::item::PROCESS != 0 => self.end_processes(&[pid], true),
             _ => log!("command {c} is not implemented yet (phase 6)"),
         }
     }
@@ -3115,19 +3138,26 @@ impl Shell {
     /// The confirmation the original shows before disconnecting or signing out a user
     /// (`DialogView::ShowDialog`: DialogPage_DisconnectDialog, DialogPage_LogoffDialog).
     fn confirm_user_command(&mut self, c: u32, session: u32) {
+        let disconnect = c == menus::cmd::DISCONNECT;
+        let (title, text, primary, close) = if disconnect {
+            ("DialogPage_DisconnectDialogTitle/Text", None, "DialogPage_DisconnectDialog/PrimaryButtonText", "DialogPage_DisconnectDialog/CloseButtonText")
+        } else {
+            ("DialogPage_LogoffDialogTitle/Text", Some("DialogPage_LogoffDialogText/Text"), "DialogPage_LogoffDialog/PrimaryButtonText", "DialogPage_LogoffDialog/CloseButtonText")
+        };
+        self.show_dialog(tm_res::s(title), text.map(tm_res::s), Some(tm_res::s(primary)), tm_res::s(close), move || post(Ev::UserConfirmed(c, session)));
+    }
+
+    /// A WinUI ContentDialog over the window (`DialogView::ShowDialog`): the title, an optional
+    /// description, an optional primary button and the close button; `on_primary` runs on the
+    /// UI thread when the primary button closes it.
+    fn show_dialog(&self, title: &str, text: Option<&str>, primary: Option<&str>, close: &str, on_primary: impl Fn() + Send + 'static) {
         let r = (|| -> Result<()> {
-            let disconnect = c == menus::cmd::DISCONNECT;
-            let (title, text, primary, close) = if disconnect {
-                ("DialogPage_DisconnectDialogTitle/Text", None, "DialogPage_DisconnectDialog/PrimaryButtonText", "DialogPage_DisconnectDialog/CloseButtonText")
-            } else {
-                ("DialogPage_LogoffDialogTitle/Text", Some("DialogPage_LogoffDialogText/Text"), "DialogPage_LogoffDialog/PrimaryButtonText", "DialogPage_LogoffDialog/CloseButtonText")
-            };
-            let esc = |k: &str| tm_res::s(k).replace('&', "&amp;").replace('<', "&lt;").replace('"', "&quot;");
+            let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\r', "&#13;").replace('\n', "&#10;");
             let body = text.map(|t| format!(r#"<TextBlock Text="{}" TextWrapping="Wrap" />"#, esc(t))).unwrap_or_default();
+            let primary = primary.map(|p| format!(r#" PrimaryButtonText="{}""#, esc(p))).unwrap_or_default();
             let src = format!(
-                r#"<ContentDialog xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" Title="{}" PrimaryButtonText="{}" CloseButtonText="{}">{body}</ContentDialog>"#,
+                r#"<ContentDialog xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" Title="{}"{primary} CloseButtonText="{}">{body}</ContentDialog>"#,
                 esc(title),
-                esc(primary),
                 esc(close)
             );
             let dlg: tm_xaml::Windows::UI::Xaml::Controls::ContentDialog = XamlReader::Load(&HSTRING::from(src))?.cast()?;
@@ -3136,14 +3166,99 @@ impl Shell {
             let op = dlg.ShowAsync()?;
             op.SetCompleted(&windows_future::AsyncOperationCompletedHandler::new(move |op: Ref<windows_future::IAsyncOperation<tm_xaml::Windows::UI::Xaml::Controls::ContentDialogResult>>, _| {
                 if op.as_ref().and_then(|o| o.GetResults().ok()) == Some(tm_xaml::Windows::UI::Xaml::Controls::ContentDialogResult::Primary) {
-                    post(Ev::UserConfirmed(c, session));
+                    on_primary();
                 }
                 Ok(())
             }))?;
             Ok(())
         })();
         if let Err(e) = r {
-            log!("user dialog failed: {e:?}");
+            log!("dialog failed: {e:?}");
+        }
+    }
+
+    /// End task on the selected row of page `p` (`WdcApplicationsMonitor::_HandleEndTask`
+    /// 0x14018eba4, `taskmgr-exe.md` 6.3): a window row closes the window; a process row asks
+    /// first when the process is critical, then ends it, or each member of a group root (each
+    /// with its frame processes, `_EndProcessAndFrames`; the clone has none); a service row
+    /// stops the service.
+    fn end_task(&mut self, p: PageId) {
+        use menus::item;
+        let Some(sel) = self.grid_mut(p).and_then(|g| g.selection_info()) else { return };
+        let root = sel.pid.or(sel.members.first().copied());
+        let t = self.item_type(sel.kind, root, sel.hwnd);
+        if t & item::WINDOW != 0 {
+            if let Some(h) = sel.hwnd {
+                crate::endtask::queue_kill_window(crate::endtask::KillWindow { hwnd: h, no_report: false, refresh: true }, crate::endtask::window_sink(self.hwnd));
+            }
+            return;
+        }
+        if t & item::PROCESS != 0 {
+            let pids: Vec<u32> = if sel.kind == tm_model::views::RowKind::Group { sel.members.clone() } else { sel.pid.into_iter().collect() };
+            // the critical byte (WAI+0x4BC) of the row's item; for a group root, its root
+            // process's (inferred)
+            let critical = self.data.as_ref().is_some_and(|d| root.and_then(|pid| d.snap.processes.iter().find(|q| q.pid == pid)).is_some_and(|q| tm_model::views::is_critical_process(&d.snap, q)));
+            if critical {
+                let Some((title, text, primary)) = crate::endtask::confirm_text(menus::cmd::END_PROCESS, 1, true, &sel.name) else { return };
+                self.pending_end_task = pids;
+                self.show_dialog(&title, Some(&text), Some(&primary), tm_res::s("DialogPage_ConfirmationDialog/CloseButtonText"), || post(Ev::EndTaskConfirmed));
+                return;
+            }
+            self.end_processes(&pids, false);
+            return;
+        }
+        if t & item::SERVICE != 0 {
+            if let Some(name) = sel.service {
+                crate::endtask::queue_kill_service(name, crate::endtask::window_sink(self.hwnd));
+            }
+        }
+    }
+
+    /// Restart (`_HandleRestartExplorer` 0x14018f174): the row's process ended with exit code 0,
+    /// without a confirmation.
+    fn restart_task(&mut self, p: PageId) {
+        let Some(sel) = self.grid_mut(p).and_then(|g| g.selection_info()) else { return };
+        let root = sel.pid.or(sel.members.first().copied());
+        if self.item_type(sel.kind, root, sel.hwnd) & menus::item::PROCESS != 0 {
+            if let Some(pid) = root {
+                self.end_processes(&[pid], true);
+            }
+        }
+    }
+
+    /// `QueueKillProcess` 0x1401afa18 for each PID: the app's windows and services go with it
+    /// unless the app is immersive or a broker (item flags 0x100000, 0x200000).
+    fn end_processes(&self, pids: &[u32], restart: bool) {
+        let Some(d) = self.data.as_ref() else { return };
+        let snap = &d.snap;
+        let windows = tm_model::views::task_manager_windows(&snap.windows);
+        let sink = crate::endtask::window_sink(self.hwnd);
+        for &pid in pids {
+            let Some(q) = snap.processes.iter().find(|q| q.pid == pid) else { continue };
+            let immersive = matches!(q.info.ui_context, Some(1) | Some(2));
+            let (wins, svcs) = if immersive {
+                (Vec::new(), Vec::new())
+            } else {
+                (
+                    windows.get(&pid).map(|v| v.iter().map(|(h, _)| crate::endtask::KillWindow { hwnd: *h, no_report: false, refresh: false }).collect()).unwrap_or_default(),
+                    snap.services.iter().filter(|s| s.pid == pid).map(|s| s.name.clone()).collect(),
+                )
+            };
+            log!("end task {pid} (restart {restart}): {} windows, {} services", wins.len(), svcs.len());
+            crate::endtask::queue_kill_process(crate::endtask::KillProcess { pid, create_time: q.create_time, windows: wins, services: svcs, restart }, sink.clone());
+        }
+    }
+
+    /// A kill worker's result (`crate::endtask::WM_APP_ENDTASK`).
+    fn on_end_task_event(&mut self, kind: usize, hr: i32) {
+        if kind == 0 {
+            self.pump.refresh_now();
+            return;
+        }
+        // `TmShowErrorMessage`: the XAML ErrorDialog (DialogPage_ErrorMessageDialog)
+        let admin = tm_data::collector::is_elevated();
+        if let Some((title, text)) = crate::endtask::error_text(hr, admin, tm_data::collector::admin_menu_items_shown()) {
+            self.show_dialog(&title, Some(&text), None, tm_res::s("DialogPage_ErrorMessageDialog/CloseButtonText"), || {});
         }
     }
 
@@ -3223,6 +3338,8 @@ impl Shell {
                     }
                 }
             }
+            cmd::END_TASK => self.end_task(p),
+            cmd::RESTART => self.restart_task(p),
             _ => log!("command {c} is not implemented yet (phase 6)"),
         }
     }
@@ -3473,11 +3590,19 @@ fn message_loop() -> i32 {
 
 /// Ctrl+F focuses the filter box (`TaskManager_SearchBoxButtonHotKey`, Key F). The original's
 /// accelerator table (Taskmgr.exe.mui RT_ACCELERATOR 26100) maps F5 to refresh now (0x98BC)
-/// and Delete to End task (0x76F3); End task is phase 6.
+/// and Delete to End task (0x76F3); `FocusManager::MessageLoop` 0x1400fd3c8 translates it
+/// before any window sees the key, except in the search box (`IsDeleteKeyInvokedInSearchBox`).
 fn handle_accelerator(msg: &MSG) -> bool {
     let down = |vk: u16| unsafe { (GetKeyState(vk as i32) as u16 & 0x8000) != 0 };
     let ctrl = down(VK_CONTROL.0);
     let vk = msg.wParam.0 as u16;
+    if vk == windows::Win32::UI::Input::KeyboardAndMouse::VK_DELETE.0 && msg.message == WM_KEYDOWN && !ctrl && !down(VK_MENU.0) && !down(VK_SHIFT.0) {
+        if with_shell(|sh| sh.filter_focused).unwrap_or(true) {
+            return false;
+        }
+        post(Ev::DeleteKey);
+        return true;
+    }
     if ctrl && !down(VK_MENU.0) && !down(VK_SHIFT.0) && vk == VK_F.0 {
         post(Ev::FocusFilter);
         return true;
@@ -3794,6 +3919,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 DefWindowProcW(hwnd, msg, wp, lp)
             }
             WM_APP_EVENTS => {
+                drain_events();
+                LRESULT(0)
+            }
+            crate::endtask::WM_APP_ENDTASK => {
+                with_shell(|sh| sh.on_end_task_event(wp.0, lp.0 as i32));
                 drain_events();
                 LRESULT(0)
             }
