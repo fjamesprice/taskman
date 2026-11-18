@@ -230,7 +230,7 @@ pub fn end_task_process(k: &KillProcess, sink: &Sink, relaunch_shell: bool) -> i
     }
     // `_EndTaskService`: WdcStopService queues the stop (no error dialog: its string id is 0)
     for s in &k.services {
-        crate::svcctl::stop(vec![s.clone()]);
+        crate::svcctl::stop(vec![s.clone()], None);
     }
     let ok = unsafe { TerminateProcess(h.0, if k.restart { 0 } else { 1 }) }.is_ok();
     let hr = if ok { 0 } else { last_hr() };
@@ -289,9 +289,70 @@ pub fn queue_kill_window(w: KillWindow, sink: Sink) {
 /// refreshes once the stop is queued.
 pub fn queue_kill_service(name: String, sink: Sink) {
     queue(move || {
-        crate::svcctl::stop(vec![name]);
+        crate::svcctl::stop(vec![name], None);
         sink(Event::Refresh);
     });
+}
+
+/// `IS_FAKE_PID` 0x140166bc8 with feature 59416109 off: PID 1 (System interrupts).
+pub fn is_fake_pid(pid: u32) -> bool {
+    pid == 1
+}
+
+/// `WdcGetProcessCritical` 0x140194ac0: ProcessBreakOnTermination, read through
+/// PROCESS_QUERY_INFORMATION; false when the process can't be opened (the Details list ignores
+/// the error).
+pub fn process_critical(pid: u32, create_time: i64) -> bool {
+    if is_fake_pid(pid) {
+        return false;
+    }
+    let Ok(h) = safe_open_process(0x400, pid, create_time) else { return false };
+    let mut v = 0u32;
+    let st = unsafe { tm_sys::nt::NtQueryInformationProcess(h.0 .0, tm_sys::nt::process_class::PROCESS_BREAK_ON_TERMINATION, &mut v as *mut u32 as *mut _, 4, std::ptr::null_mut()) };
+    st >= 0 && v as u8 != 0
+}
+
+/// `WdcProcessMonitor::OnProcessCommand(pid, 0x76C0)` 0x1401922ec, the Details list's End
+/// process: synchronous, `WdcSafeOpenProcess(PROCESS_TERMINATE)` with the create time the
+/// monitor has, `TerminateProcess` with exit code 1, no windows or services first. A fake PID
+/// does nothing; `create_time` None is a process the monitor doesn't have (E_FAIL, inferred).
+pub fn end_process_now(pid: u32, create_time: Option<i64>) -> i32 {
+    if is_fake_pid(pid) {
+        return 0;
+    }
+    let Some(ct) = create_time else { return E_FAIL };
+    let h = match safe_open_process(1, pid, ct) {
+        Ok(h) => h,
+        Err(hr) => return hr,
+    };
+    if unsafe { TerminateProcess(h.0, 1) }.is_ok() {
+        0
+    } else {
+        last_hr()
+    }
+}
+
+/// `WdcQueryProcessInformation`: (PID, parent PID, create time) of every process now.
+pub fn process_list() -> Vec<(u32, u32, i64)> {
+    let mut b = tm_sys::spi::ProcessBuffer::new();
+    if b.query().is_err() {
+        return Vec::new();
+    }
+    b.iter().map(|e| (e.pid(), e.parent_pid(), e.spi.create_time)).collect()
+}
+
+/// `WdcListView::KillProcessTree` 0x140169454: every process whose parent is `pid` and that was
+/// created after it, depth first, then `pid` itself; the first error stops the walk.
+pub fn kill_tree(pid: u32, create_time: i64, procs: &[(u32, u32, i64)], kill: &mut dyn FnMut(u32) -> i32) -> i32 {
+    for &(p, parent, ct) in procs {
+        if parent == pid && p != pid && create_time < ct {
+            let hr = kill_tree(p, ct, procs, kill);
+            if hr < 0 {
+                return hr;
+            }
+        }
+    }
+    kill(pid)
 }
 
 /// The texts of `WdcConfirmProcessCommand` 0x14016d104 (rejuvenated view): title, description
@@ -429,6 +490,58 @@ mod tests {
         assert!(end_task_window(&KillWindow { hwnd, no_report: true, refresh: true }, &sink));
         assert_eq!(*ev.lock().unwrap(), vec![Event::Refresh]);
         t.join().unwrap();
+    }
+
+    #[test]
+    fn tree_order_children_first() {
+        // 10 -> 11 -> 13, 10 -> 12; 14 claims parent 10 but is older (a reused PID); 10 is its
+        // own parent's child too
+        let procs = [(10, 2, 100), (11, 10, 110), (12, 10, 120), (13, 11, 130), (14, 10, 50), (10, 10, 100)];
+        let mut order = Vec::new();
+        assert_eq!(kill_tree(10, 100, &procs, &mut |p| { order.push(p); 0 }), 0);
+        assert_eq!(order, vec![13, 11, 12, 10]);
+        let mut order = Vec::new();
+        assert_eq!(kill_tree(10, 100, &procs, &mut |p| { order.push(p); if p == 11 { E_ACCESSDENIED } else { 0 } }), E_ACCESSDENIED);
+        assert_eq!(order, vec![13, 11]);
+    }
+
+    #[test]
+    fn ends_a_spawned_process_tree() {
+        let mut child = std::process::Command::new("cmd").args(["/c", "ping -n 60 127.0.0.1 >nul"]).spawn().expect("spawn cmd");
+        let root = child.id();
+        let start = Instant::now();
+        let procs = loop {
+            let procs = process_list();
+            if procs.iter().any(|p| p.1 == root) || start.elapsed() > Duration::from_secs(5) {
+                break procs;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let kids: Vec<(u32, i64)> = procs.iter().filter(|p| p.1 == root).map(|p| (p.0, p.2)).collect();
+        assert!(!kids.is_empty(), "cmd started no child");
+        let ct = |pid: u32| procs.iter().find(|p| p.0 == pid).map(|p| p.2);
+        let mut ended = Vec::new();
+        let hr = kill_tree(root, ct(root).unwrap(), &procs, &mut |pid| {
+            ended.push(pid);
+            end_process_now(pid, ct(pid))
+        });
+        assert_eq!(hr, 0);
+        assert_eq!(ended.last(), Some(&root));
+        assert_eq!(child.wait().unwrap().code(), Some(1));
+        for (pid, _) in kids {
+            assert!(ended.contains(&pid));
+            assert!(!process_list().iter().any(|p| p.0 == pid && p.1 == root), "child {pid} still runs");
+        }
+    }
+
+    #[test]
+    fn end_process_now_rules() {
+        assert_eq!(end_process_now(1, None), 0);
+        assert_eq!(end_process_now(4, Some(0)), E_INVALIDARG);
+        assert_eq!(end_process_now(12345, None), E_FAIL);
+        let me = std::process::id();
+        let ct = process_list().into_iter().find(|p| p.0 == me).unwrap().2;
+        assert!(!process_critical(me, ct));
     }
 
     #[test]

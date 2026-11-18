@@ -3,8 +3,11 @@
 //! `QueueUserWorkItem` callbacks that open the service manager with `SC_MANAGER_CONNECT` and the
 //! service with only `SERVICE_START` or `SERVICE_STOP`); Restart stops the service and then
 //! tries to start it every 2 s, ten times at most (`WdcListView::RestartService`, timer 0x765D);
-//! Open Services runs services.msc (`OpenServiceManager`). Errors are logged; the original's
-//! error dialogs (`TmShowErrorMessage`) are phase 6.
+//! Open Services runs services.msc (`OpenServiceManager`). Errors go to an `endtask::Sink`
+//! when one is given (the Services page's commands pass string ids 0x9173 and 0x9174, End
+//! task's stops pass 0 and show nothing): E_FAIL is never shown, and a failed StartServiceW
+//! isn't either (`WdcStartServiceCallback` 0x14017f420 tests the open's result there). Restart's
+//! errors are logged.
 
 use crate::log;
 use windows::core::{w, HSTRING, PCWSTR};
@@ -31,11 +34,20 @@ fn close((scm, h): (SC_HANDLE, SC_HANDLE)) {
     }
 }
 
-fn start_now(name: &str) -> windows::core::Result<()> {
-    let hs = open(name, SERVICE_START)?;
+/// Err(error, shown): `shown` is false for a failed StartServiceW (see the module comment).
+fn start_now(name: &str) -> Result<(), (windows::core::Error, bool)> {
+    let hs = open(name, SERVICE_START).map_err(|e| (e, true))?;
     let r = unsafe { StartServiceW(hs.1, None) };
     close(hs);
-    r
+    r.map_err(|e| (e, false))
+}
+
+fn report(errors: &Option<crate::endtask::Sink>, e: &windows::core::Error) {
+    if let Some(s) = errors {
+        if e.code().0 != crate::endtask::E_FAIL {
+            s(crate::endtask::Event::Error(e.code().0));
+        }
+    }
 }
 
 fn stop_now(name: &str) -> windows::core::Result<()> {
@@ -54,21 +66,25 @@ fn state(name: &str) -> Option<u32> {
     ok.then_some(st.dwCurrentState.0)
 }
 
-pub fn start(names: Vec<String>) {
+pub fn start(names: Vec<String>, errors: Option<crate::endtask::Sink>) {
     std::thread::spawn(move || {
         for n in names {
-            if let Err(e) = start_now(&n) {
+            if let Err((e, shown)) = start_now(&n) {
                 log!("start service {n}: {e:?}");
+                if shown {
+                    report(&errors, &e);
+                }
             }
         }
     });
 }
 
-pub fn stop(names: Vec<String>) {
+pub fn stop(names: Vec<String>, errors: Option<crate::endtask::Sink>) {
     std::thread::spawn(move || {
         for n in names {
             if let Err(e) = stop_now(&n) {
                 log!("stop service {n}: {e:?}");
+                report(&errors, &e);
             }
         }
     });
@@ -86,7 +102,7 @@ pub fn restart(names: Vec<String>) {
                 if state(n) != Some(SERVICE_STOPPED.0) {
                     return true;
                 }
-                if let Err(e) = start_now(n) {
+                if let Err((e, _)) = start_now(n) {
                     log!("restart: start service {n}: {e:?}");
                 }
                 false

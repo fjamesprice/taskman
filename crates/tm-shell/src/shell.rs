@@ -202,8 +202,13 @@ enum Ev {
     UserConfirmed(u32, u32),
     /// End task's confirmation for a system process was accepted (`pending_end_task`).
     EndTaskConfirmed,
+    /// The Details list's End process or End process tree confirmation was accepted
+    /// (`pending_details_end`).
+    DetailsEndConfirmed,
     /// The Delete accelerator (Taskmgr.exe.mui RT_ACCELERATOR 26100: WM_COMMAND 0x76F3).
     DeleteKey,
+    /// A Processes or Details command bar button (End task, Restart task): (page, command).
+    PageCmd(PageId, u32),
     Rendering,
 }
 
@@ -291,6 +296,8 @@ struct Shell {
     pending_details_pid: Option<u32>,
     /// End task waiting for its confirmation: the PIDs to end.
     pending_end_task: Vec<u32>,
+    /// Details End process (false) or End process tree (true) waiting for its confirmation.
+    pending_details_end: (Vec<u32>, bool),
     filter_focused: bool,
     /// The navigation view is in Minimal mode (window narrower than 540 DIPs).
     minimal: bool,
@@ -528,6 +535,7 @@ pub fn run(cfg: Config) -> Result<i32> {
         rendering_token,
         pending_details_pid: None,
         pending_end_task: Vec::new(),
+        pending_details_end: (Vec::new(), false),
         filter_focused: false,
         minimal: false,
         search_expanded: false,
@@ -1052,6 +1060,14 @@ impl Shell {
                 let grouping = self.settings.get_bool(keys::GROUPING_ON).unwrap_or(true);
                 let g = Grid::new(&self.gfx, &root, self.hwnd, crate::grid::Tab::Processes, self.mode == Mode::Dark, npu, self.settings.list_columns(crate::grid::PROCESSES_TAB), grouping, pct)?;
                 wire_grid_page(p, &root, &g)?;
+                for (name, c) in [("ProcessesPage_EndTaskButton", menus::cmd::END_TASK), ("ProcessesPage_RestartTaskButton", menus::cmd::RESTART)] {
+                    if let Ok(b) = find::<ButtonBase>(&root, name) {
+                        b.Click(&RoutedEventHandler::new(move |_, _| {
+                            post(Ev::PageCmd(PageId::Processes, c));
+                            Ok(())
+                        }))?;
+                    }
+                }
                 {
                     let group: ToggleMenuFlyoutItem = find(&root, "ProcessesPage_View_GroupByTypeOption")?;
                     group.SetIsChecked(self.settings.get_bool(keys::GROUPING_ON).unwrap_or(true))?;
@@ -1150,6 +1166,15 @@ impl Shell {
                         post(Ev::ResetFilter);
                         Ok(())
                     }))?;
+                }
+                // `TmCommandBar::InvokeMenu(0x76F3)` sends the list WM_COMMAND 0x76C0 (End process)
+                for (name, c) in [("DetailsPage_EndTaskButton", menus::cmd::END_PROCESS), ("DetailsPage_RestartTaskButton", menus::cmd::RESTART)] {
+                    if let Ok(b) = find::<ButtonBase>(&root, name) {
+                        b.Click(&RoutedEventHandler::new(move |_, _| {
+                            post(Ev::PageCmd(PageId::Details, c));
+                            Ok(())
+                        }))?;
+                    }
                 }
                 let saved = self.settings.table(0, crate::listview::VARIANT);
                 let list = DetailsList::new(ListKind::Details, self.hwnd, host, self.mode == Mode::Dark, saved, |e| post(Ev::List(e)))?;
@@ -1510,8 +1535,37 @@ impl Shell {
             }
             _ => (false, false),
         };
-        // End task and Efficiency mode act on processes; the actions themselves are phase 6.
-        self.page_vm.set_bool("CanEndTask", proc_sel);
+        // `OnSelectedItemChanged` 0x140079bc8 -> ProcessesPage_CommandBarUpdate(end task,
+        // restartable, efficiency mode): End task for a selected process, group or window row
+        // that is not a kernel process (service rows: no); the item flag 0x10 (Explorer) swaps
+        // End task for Restart task (inferred from the menus, which do the same). The
+        // AllowEndTask policy of `RunTimeSettings::IsEndTaskAllowed` (MDM, non-administrators)
+        // is not read.
+        let (can_end, restart) = match self.pages.get(&p).map(|pg| &pg.content) {
+            Some(Content::Grid(g)) => match g.selection_info() {
+                Some(s) if matches!(s.kind, tm_model::views::RowKind::Process | tm_model::views::RowKind::Group | tm_model::views::RowKind::Window) => {
+                    let t = self.item_type(s.kind, s.pid.or(s.members.first().copied()), s.hwnd);
+                    (t & menus::item::KERNEL == 0, t & menus::item::RESTARTABLE != 0)
+                }
+                _ => (false, false),
+            },
+            Some(Content::Details(l)) => {
+                let first = l.selected_pids().first().copied();
+                (first.is_some(), first.is_some_and(|pid| self.item_type(tm_model::views::RowKind::Process, Some(pid), None) & menus::item::RESTARTABLE != 0))
+            }
+            _ => (false, false),
+        };
+        if let Some(pg) = self.pages.get(&p) {
+            let (end, rs) = if p == PageId::Details { ("DetailsPage_EndTaskButton", "DetailsPage_RestartTaskButton") } else { ("ProcessesPage_EndTaskButton", "ProcessesPage_RestartTaskButton") };
+            let vis = |on: bool| if on { Visibility::Visible } else { Visibility::Collapsed };
+            if let Ok(b) = find::<UIElement>(&pg.root, end) {
+                let _ = b.SetVisibility(vis(!restart));
+            }
+            if let Ok(b) = find::<UIElement>(&pg.root, rs) {
+                let _ = b.SetVisibility(vis(restart));
+            }
+        }
+        self.page_vm.set_bool("CanEndTask", can_end);
         self.page_vm.set_bool("CanEfficiencyMode", proc_sel && p == PageId::Processes);
         self.page_vm.set_bool("HasSelection", sel);
     }
@@ -2430,6 +2484,16 @@ impl Shell {
                 let pids = std::mem::take(&mut self.pending_end_task);
                 self.end_processes(&pids, false);
             }
+            Ev::DetailsEndConfirmed => self.details_end_run(),
+            Ev::PageCmd(p, c) => {
+                if p == PageId::Details {
+                    if let Some(&pid) = self.details().map(|l| l.selected_pids()).unwrap_or_default().first() {
+                        self.details_command(pid, c);
+                    }
+                } else {
+                    self.command(p, c);
+                }
+            }
             Ev::DeleteKey => {
                 // `WdcMonitor::OnFileMenuInvoke` 0x1400bfdb8: only on the Details page (tab 5),
                 // as that list's End process (0x76C0); on every other page the key does nothing
@@ -2719,8 +2783,8 @@ impl Shell {
         let sel = self.service_selection();
         let names = |running: bool| sel.iter().filter(|s| tm_model::views::service_running(s.2) == running).map(|s| s.0.clone()).collect::<Vec<_>>();
         match c {
-            cmd::START_SERVICE => crate::svcctl::start(names(false)),
-            cmd::STOP_SERVICE_LIST => crate::svcctl::stop(names(true)),
+            cmd::START_SERVICE => crate::svcctl::start(names(false), Some(crate::endtask::window_sink(self.hwnd))),
+            cmd::STOP_SERVICE_LIST => crate::svcctl::stop(names(true), Some(crate::endtask::window_sink(self.hwnd))),
             cmd::RESTART_SERVICE => crate::svcctl::restart(names(true)),
             cmd::OPEN_SERVICES => crate::svcctl::open_services(self.hwnd),
             cmd::SEARCH_ONLINE_DETAILS => {
@@ -2824,6 +2888,8 @@ impl Shell {
             cmd::PROVIDE_FEEDBACK => unsafe {
                 let _ = windows::Win32::UI::Shell::ShellExecuteW(Some(self.hwnd), windows::core::w!("open"), windows::core::w!("feedback-hub:?tabid=2&origin=taskmanager"), None, None, SW_SHOWNORMAL);
             },
+            cmd::END_PROCESS => self.details_end(false),
+            cmd::END_PROCESS_TREE => self.details_end(true),
             // `WdcApplicationsMonitor::RestartExplorerByPid` 0x14018b984
             cmd::RESTART if self.item_type(tm_model::views::RowKind::Process, Some(pid), None) & menus::item::PROCESS != 0 => self.end_processes(&[pid], true),
             _ => log!("command {c} is not implemented yet (phase 6)"),
@@ -3246,6 +3312,65 @@ impl Shell {
             };
             log!("end task {pid} (restart {restart}): {} windows, {} services", wins.len(), svcs.len());
             crate::endtask::queue_kill_process(crate::endtask::KillProcess { pid, create_time: q.create_time, windows: wins, services: svcs, restart }, sink.clone());
+        }
+    }
+
+    /// Details End process (30400) and End process tree (30401) on the selected rows
+    /// (`WdcListView::OnProcessCommand` 0x14016a6c0, `EndProcessTree` 0x1401680d0): always
+    /// confirmed first. `GetSelectedProcessCount` gives the count (one or several), the critical
+    /// state of the first selected process that is critical (`WdcGetProcessCritical`) and the
+    /// name: that process's, else the only row's.
+    fn details_end(&mut self, tree: bool) {
+        let pids = self.details().map(|l| l.selected_pids()).unwrap_or_default();
+        let Some(d) = self.data.as_ref() else { return };
+        let found: Vec<&tm_data::snapshot::Process> = pids.iter().filter_map(|&pid| d.snap.processes.iter().find(|q| q.pid == pid)).collect();
+        let critical = found.iter().find(|q| crate::endtask::process_critical(q.pid, q.create_time));
+        let name = critical.map(|q| q.name.clone()).or_else(|| (found.len() == 1).then(|| found[0].name.clone())).unwrap_or_default();
+        let c = if tree { menus::cmd::END_PROCESS_TREE } else { menus::cmd::END_PROCESS };
+        let Some((title, text, primary)) = crate::endtask::confirm_text(c, found.len().min(2), critical.is_some(), &name) else { return };
+        self.pending_details_end = (pids, tree);
+        self.show_dialog(&title, Some(&text), Some(&primary), tm_res::s("DialogPage_ConfirmationDialog/CloseButtonText"), || post(Ev::DetailsEndConfirmed));
+    }
+
+    /// The confirmed Details End process or End process tree: each selected row in list order
+    /// until the first error, on the UI thread as in the original; Task Manager's own row closes
+    /// the window (WM_CLOSE). The error dialog shows for any error but E_FAIL, access denied
+    /// included.
+    fn details_end_run(&mut self) {
+        let (pids, tree) = std::mem::take(&mut self.pending_details_end);
+        let Some(d) = self.data.as_ref() else { return };
+        let snap = d.snap.clone();
+        let hwnd = self.hwnd;
+        let me = std::process::id();
+        let mut kill = |pid: u32| -> i32 {
+            if pid == me {
+                unsafe {
+                    let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
+                return 0;
+            }
+            crate::endtask::end_process_now(pid, snap.processes.iter().find(|q| q.pid == pid).map(|q| q.create_time))
+        };
+        let procs = if tree { crate::endtask::process_list() } else { Vec::new() };
+        let mut hr = 0;
+        for pid in pids {
+            hr = if tree && !crate::endtask::is_fake_pid(pid) {
+                match procs.iter().find(|p| p.0 == pid) {
+                    Some(&(_, _, ct)) => crate::endtask::kill_tree(pid, ct, &procs, &mut kill),
+                    None => 0,
+                }
+            } else {
+                kill(pid)
+            };
+            if hr < 0 {
+                break;
+            }
+        }
+        log!("details end process (tree {tree}): {hr:#x}");
+        // `TriggerUIRefreshWorkaroundForLegacyTabs` after each kill
+        self.pump.refresh_now();
+        if hr < 0 && hr != crate::endtask::E_FAIL {
+            self.on_end_task_event(1, hr);
         }
     }
 
