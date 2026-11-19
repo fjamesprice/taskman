@@ -8,6 +8,7 @@ pub mod listview;
 pub mod chartv;
 pub mod data;
 pub mod duihost;
+pub mod ecomode;
 pub mod endtask;
 pub mod gfx;
 pub mod immersive_menu;

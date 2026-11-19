@@ -134,6 +134,7 @@ pub mod xaml {
     pub const SETTINGS: &str = include_str!("../xaml/SettingsPage.xaml");
     pub const STYLES: &str = include_str!("../xaml/Styles.xaml");
     pub const SELECT_COLUMNS: &str = include_str!("../xaml/SelectColumnsDialog.xaml");
+    pub const ECO_MODE_DIALOG: &str = include_str!("../xaml/EcoModeDialog.xaml");
 }
 
 /// Keys used in a XAML source that are missing from the string table.
@@ -180,6 +181,8 @@ mod tests {
             xaml::DETAILS,
             xaml::SERVICES,
             xaml::SETTINGS,
+            xaml::SELECT_COLUMNS,
+            xaml::ECO_MODE_DIALOG,
         ] {
             assert_eq!(missing_keys(src), Vec::<String>::new());
             assert!(!localize(src).contains("@{"));

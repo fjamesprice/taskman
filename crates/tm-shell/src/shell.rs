@@ -207,8 +207,11 @@ enum Ev {
     DetailsEndConfirmed,
     /// The Delete accelerator (Taskmgr.exe.mui RT_ACCELERATOR 26100: WM_COMMAND 0x76F3).
     DeleteKey,
-    /// A Processes or Details command bar button (End task, Restart task): (page, command).
+    /// A Processes or Details command bar button (End task, Restart task, Efficiency mode):
+    /// (page, command).
     PageCmd(PageId, u32),
+    /// The Efficiency mode confirmation closed: OK (command 0x7763 on its page) or not.
+    EcoModeDialogDone(bool),
     Rendering,
 }
 
@@ -298,6 +301,14 @@ struct Shell {
     pending_end_task: Vec<u32>,
     /// Details End process (false) or End process tree (true) waiting for its confirmation.
     pending_details_end: (Vec<u32>, bool),
+    /// `EcoMode`: the throttled set and the deny list.
+    eco: crate::ecomode::EcoMode,
+    /// `EcoModeDialogViewModel::HideEcoModeDialog`, the confirmation's check box: set to
+    /// !ShowEcoModeDialog at startup and by the setting (`UpdateShowEcoModeDialog`), kept from
+    /// one confirmation to the next otherwise (a box checked before Cancel stays checked).
+    eco_hide: bool,
+    /// The open Efficiency mode confirmation: its page and its check box.
+    eco_dialog: Option<(PageId, tm_xaml::Windows::UI::Xaml::Controls::CheckBox)>,
     filter_focused: bool,
     /// The navigation view is in Minimal mode (window narrower than 540 DIPs).
     minimal: bool,
@@ -474,6 +485,10 @@ pub fn run(cfg: Config) -> Result<i32> {
         settings_vm.set_bool(name, settings.get_bool(key).unwrap_or(dflt));
     }
     tm_data::sessions::set_full_name(settings.get_bool(keys::SHOW_FULL_ACCOUNT_NAME).unwrap_or(false));
+    // `JsonToUserSettings` -> `SetEfficiencyModeObjectDenyList`; wWinMain ->
+    // `UpdateShowEcoModeDialog` (the confirmation's box starts as !ShowEcoModeDialog)
+    let eco_deny = settings.efficiency_mode_deny_list();
+    let eco_hide = !settings.get_bool(keys::SHOW_ECO_MODE_DIALOG).unwrap_or(true);
     tm_data::apphistory::set_show_all(settings.get_bool(keys::APP_HISTORY_SHOW_ALL).unwrap_or(true));
     tm_data::apphistory::set_last_reset(settings.get_u64(keys::APP_HISTORY_LAST_RESET).unwrap_or(0));
     // observed defaults: only "Abort if insufficient memory" is checked (the options are phase 7)
@@ -536,6 +551,9 @@ pub fn run(cfg: Config) -> Result<i32> {
         pending_details_pid: None,
         pending_end_task: Vec::new(),
         pending_details_end: (Vec::new(), false),
+        eco: crate::ecomode::EcoMode::new(crate::ecomode::deny_list(eco_deny)),
+        eco_hide,
+        eco_dialog: None,
         filter_focused: false,
         minimal: false,
         search_expanded: false,
@@ -1060,7 +1078,12 @@ impl Shell {
                 let grouping = self.settings.get_bool(keys::GROUPING_ON).unwrap_or(true);
                 let g = Grid::new(&self.gfx, &root, self.hwnd, crate::grid::Tab::Processes, self.mode == Mode::Dark, npu, self.settings.list_columns(crate::grid::PROCESSES_TAB), grouping, pct)?;
                 wire_grid_page(p, &root, &g)?;
-                for (name, c) in [("ProcessesPage_EndTaskButton", menus::cmd::END_TASK), ("ProcessesPage_RestartTaskButton", menus::cmd::RESTART)] {
+                // Efficiency mode: `ProcessesPage_ToggleEfficiencyMode` 0x1402695a4 sends its command
+                // kind, which ends in 0x7760 as the menu does (inferred: the XAML kind's mapping
+                // was not traced). Its IsChecked is not bound (only IsEnabled,
+                // `Update_ViewModel_IsToggleEfficiencyModeEnabled`), so the button keeps the
+                // state its own clicks give it.
+                for (name, c) in [("ProcessesPage_EndTaskButton", menus::cmd::END_TASK), ("ProcessesPage_RestartTaskButton", menus::cmd::RESTART), ("EfficiencyModeButton", menus::cmd::EFFICIENCY_MODE)] {
                     if let Ok(b) = find::<ButtonBase>(&root, name) {
                         b.Click(&RoutedEventHandler::new(move |_, _| {
                             post(Ev::PageCmd(PageId::Processes, c));
@@ -1442,6 +1465,13 @@ impl Shell {
         }
         // A sample taken just before a list page was shown has no rows yet.
         let d = if !d.has_views && matches!(self.current, Some(PageId::Processes | PageId::Details)) { self.pump.with_views(&d) } else { d };
+        // `UpdateEcoMode` for every process, against the state the sample read
+        let from = d.snap.time - d.snap.collect_wall_us as i64 * 10;
+        for q in &d.snap.processes {
+            self.eco.update(q.pid, q.dynamic.power_throttled, q.dynamic.priority_class, from);
+        }
+        let alive: std::collections::HashSet<u32> = d.snap.processes.iter().map(|q| q.pid).collect();
+        self.eco.retain(|pid| alive.contains(&pid));
         self.data = Some(d.clone());
         if let Some(p) = self.current {
             self.feed(p, d);
@@ -1527,13 +1557,10 @@ impl Shell {
             self.page_vm.set_bool("HasSelection", st != 0);
             return;
         }
-        let (sel, proc_sel) = match self.pages.get(&p).map(|pg| &pg.content) {
-            Some(Content::Grid(g)) => (g.has_selection(), g.selection_is_process()),
-            Some(Content::Details(l)) => {
-                let any = !l.selected_pids().is_empty();
-                (any, any)
-            }
-            _ => (false, false),
+        let sel = match self.pages.get(&p).map(|pg| &pg.content) {
+            Some(Content::Grid(g)) => g.has_selection(),
+            Some(Content::Details(l)) => !l.selected_pids().is_empty(),
+            _ => false,
         };
         // `OnSelectedItemChanged` 0x140079bc8 -> ProcessesPage_CommandBarUpdate(end task,
         // restartable, efficiency mode): End task for a selected process, group or window row
@@ -1541,11 +1568,16 @@ impl Shell {
         // End task for Restart task (inferred from the menus, which do the same). The
         // AllowEndTask policy of `RunTimeSettings::IsEndTaskAllowed` (MDM, non-administrators)
         // is not read.
+        // Efficiency mode: a process item (0x650) that End task is on for, not a group (item
+        // flag bit 31) and not on the deny list.
+        let mut can_eco = false;
         let (can_end, restart) = match self.pages.get(&p).map(|pg| &pg.content) {
             Some(Content::Grid(g)) => match g.selection_info() {
                 Some(s) if matches!(s.kind, tm_model::views::RowKind::Process | tm_model::views::RowKind::Group | tm_model::views::RowKind::Window) => {
                     let t = self.item_type(s.kind, s.pid.or(s.members.first().copied()), s.hwnd);
-                    (t & menus::item::KERNEL == 0, t & menus::item::RESTARTABLE != 0)
+                    let end = t & menus::item::KERNEL == 0;
+                    can_eco = end && s.kind == tm_model::views::RowKind::Process && s.pid.is_some_and(|pid| !self.eco_denied(pid));
+                    (end, t & menus::item::RESTARTABLE != 0)
                 }
                 _ => (false, false),
             },
@@ -1566,7 +1598,7 @@ impl Shell {
             }
         }
         self.page_vm.set_bool("CanEndTask", can_end);
-        self.page_vm.set_bool("CanEfficiencyMode", proc_sel && p == PageId::Processes);
+        self.page_vm.set_bool("CanEfficiencyMode", can_eco && p == PageId::Processes);
         self.page_vm.set_bool("HasSelection", sel);
     }
 
@@ -2199,7 +2231,11 @@ impl Shell {
                 }
                 self.pump.refresh_now();
             }
-            "ShowEcoModeDialog" => self.settings.set_bool(keys::SHOW_ECO_MODE_DIALOG, vm::as_bool(v).unwrap_or(true)),
+            "ShowEcoModeDialog" => {
+                let on = vm::as_bool(v).unwrap_or(true);
+                self.settings.set_bool(keys::SHOW_ECO_MODE_DIALOG, on);
+                self.eco_hide = !on;
+            }
             _ => {}
         }
         self.save_settings();
@@ -2485,6 +2521,22 @@ impl Shell {
                 self.end_processes(&pids, false);
             }
             Ev::DetailsEndConfirmed => self.details_end_run(),
+            Ev::EcoModeDialogDone(ok) => {
+                let Some((p, cb)) = self.eco_dialog.take() else { return };
+                // the box is bound two-way to HideEcoModeDialog, so Cancel keeps its state too
+                let hide = cb.IsChecked().ok().and_then(|v| v.Value().ok()).unwrap_or(false);
+                self.eco_hide = hide;
+                if ok {
+                    // `FUN_1401dac4c` for 0x7763: ShowEcoModeDialog from the box, saved (WM_COMMAND
+                    // 0x96AB), then the toggle on that page's selection
+                    self.settings.set_bool(keys::SHOW_ECO_MODE_DIALOG, !hide);
+                    self.settings_vm.set_bool("ShowEcoModeDialog", !hide);
+                    self.save_settings();
+                    if let Some((pid, ct, _)) = self.eco_target(p) {
+                        self.eco_toggle(pid, ct);
+                    }
+                }
+            }
             Ev::PageCmd(p, c) => {
                 if p == PageId::Details {
                     if let Some(&pid) = self.details().map(|l| l.selected_pids()).unwrap_or_default().first() {
@@ -2851,14 +2903,15 @@ impl Shell {
         let pids = self.details().map(|l| l.selected_pids()).unwrap_or_default();
         let Some(&pid) = pids.first() else { return };
         let t = self.item_type(tm_model::views::RowKind::Process, Some(pid), None);
-        let proc_ = self.data.as_ref().and_then(|d| d.snap.processes.iter().find(|q| q.pid == pid));
+        // `WdcListView::OnMessage` 0x1400ce4d0: greyed for a process of the deny list (the
+        // first selected row, `GetSelectedItem`), checked while it is in the throttled set
         let ctx = menus::RowContext {
             item_type: t,
             pid: Some(pid),
             expandable: false,
             expanded: false,
-            efficiency_on: proc_.is_some_and(tm_model::views::is_efficiency_mode),
-            efficiency_denied: false,
+            efficiency_on: self.eco.is_throttled(pid),
+            efficiency_denied: self.eco_denied(pid),
             resource_pct: [false; 3],
             users_page: false,
             has_window: false,
@@ -2892,6 +2945,7 @@ impl Shell {
             cmd::END_PROCESS_TREE => self.details_end(true),
             // `WdcApplicationsMonitor::RestartExplorerByPid` 0x14018b984
             cmd::RESTART if self.item_type(tm_model::views::RowKind::Process, Some(pid), None) & menus::item::PROCESS != 0 => self.end_processes(&[pid], true),
+            cmd::EFFICIENCY_MODE => self.efficiency_mode(PageId::Details),
             _ => log!("command {c} is not implemented yet (phase 6)"),
         }
     }
@@ -2994,14 +3048,16 @@ impl Shell {
             return;
         }
         let t = self.item_type(sel.kind, sel.pid.or(sel.members.first().copied()), sel.hwnd);
-        let proc_ = sel.pid.and_then(|pid| self.data.as_ref().and_then(|d| d.snap.processes.iter().find(|q| q.pid == pid)));
+        // `_FixPopupMenu` 0x1400e3eac for 0x76C9 on a process item (0x650): greyed for a
+        // process of the deny list, otherwise checked while it is in the throttled set
+        let eco_pid = sel.pid.filter(|_| sel.kind == tm_model::views::RowKind::Process);
         let ctx = menus::RowContext {
             item_type: t,
             pid: sel.pid,
             expandable: sel.expandable,
             expanded: sel.expanded,
-            efficiency_on: proc_.is_some_and(tm_model::views::is_efficiency_mode),
-            efficiency_denied: false,
+            efficiency_on: eco_pid.is_some_and(|pid| self.eco.is_throttled(pid)),
+            efficiency_denied: eco_pid.is_some_and(|pid| self.eco_denied(pid)),
             resource_pct: self.grid_mut(p).map(|g| g.resource_pct()).unwrap_or_default(),
             users_page: p == PageId::Users,
             has_window: sel.pid.is_some_and(|pid| self.data.as_ref().is_some_and(|d| tm_model::views::task_manager_windows(&d.snap.windows).contains_key(&pid))),
@@ -3243,6 +3299,87 @@ impl Shell {
         }
     }
 
+    /// The process Efficiency mode acts on in page `p`: (PID, create time, the name in the
+    /// confirmation). Processes and Users: the selected process row (`InfoFind`: WAI+0xF0,
+    /// +0x508 and the row's name, WAI+0x70); Details: `GetSelectedItem`, the first selected
+    /// row, with its image name (`GetSelectedProcessCount`'s name).
+    fn eco_target(&mut self, p: PageId) -> Option<(u32, i64, String)> {
+        let snap = self.data.as_ref()?.snap.clone();
+        let (pid, name) = if p == PageId::Details {
+            let pid = *self.details()?.selected_pids().first()?;
+            (pid, None)
+        } else {
+            let sel = self.grid_mut(p)?.selection_info()?;
+            if sel.kind != tm_model::views::RowKind::Process {
+                return None;
+            }
+            (sel.pid?, Some(sel.name))
+        };
+        let q = snap.processes.iter().find(|q| q.pid == pid)?;
+        Some((pid, q.create_time, name.unwrap_or_else(|| q.name.clone())))
+    }
+
+    /// Whether the deny list has the process (`IsProcessInDenyList` with its image name,
+    /// command line and package).
+    fn eco_denied(&self, pid: u32) -> bool {
+        self.data.as_ref().and_then(|d| d.snap.processes.iter().find(|q| q.pid == pid)).is_some_and(|q| self.eco.is_denied(&q.name, &q.info.command_line, &q.info.package_full_name))
+    }
+
+    /// Efficiency mode (30409, which `c_oldMenuIdToRejuvenatedMenuId` turns into 0x7760 in
+    /// `AtmOnProcessCommand` 0x140188ef0 and `WdcListView::OnCommand` 0x1400cdaec): a throttled
+    /// process, or any with "Ask me before applying Efficiency mode" off, is toggled at once;
+    /// otherwise the confirmation asks first and its OK sends 0x7763, the toggle.
+    fn efficiency_mode(&mut self, p: PageId) {
+        let Some((pid, ct, name)) = self.eco_target(p) else { return };
+        if self.eco.is_throttled(pid) || !self.settings.get_bool(keys::SHOW_ECO_MODE_DIALOG).unwrap_or(true) {
+            self.eco_toggle(pid, ct);
+        } else {
+            self.eco_confirm(p, &name);
+        }
+    }
+
+    /// `ToggleEcoMode`, then a refresh (the original marks the row's Status cell dirty), or
+    /// `TmShowErrorMessage(.., 37246, hr)` on failure.
+    fn eco_toggle(&mut self, pid: u32, create_time: i64) {
+        match self.eco.toggle(pid, create_time) {
+            Ok(on) => {
+                log!("efficiency mode {} for {pid}", if on { "on" } else { "off" });
+                self.pump.refresh_now();
+            }
+            Err(hr) => self.on_end_task_event(1, hr),
+        }
+    }
+
+    /// `EcoModeDialog::InitEcoModeDiag` + `ShowDialog`: the title is 37400 with the name
+    /// (`StringCchPrintfW`, 1024 characters), the box shows `eco_hide`.
+    fn eco_confirm(&mut self, p: PageId, name: &str) {
+        if self.eco_dialog.is_some() {
+            return;
+        }
+        let r = (|| -> Result<()> {
+            use tm_xaml::Windows::UI::Xaml::Controls::{CheckBox, ContentDialog, TextBlock};
+            let dlg: ContentDialog = XamlReader::Load(&HSTRING::from(tm_res::localize(tm_res::xaml::ECO_MODE_DIALOG)))?.cast()?;
+            let fe = dlg.cast::<FrameworkElement>()?;
+            let title: String = tm_res::mui(37400).replacen("%s", name, 1).chars().take(1023).collect();
+            find::<TextBlock>(&fe, "DialogPage_EcoModeDialogTitle")?.SetText(&HSTRING::from(title))?;
+            let cb: CheckBox = find(&fe, "DialogPage_DontAskMeAgainCheckBox")?;
+            cb.SetIsChecked(&windows::Foundation::PropertyValue::CreateBoolean(self.eco_hide)?.cast::<windows::Foundation::IReference<bool>>()?)?;
+            dlg.cast::<UIElement>()?.SetXamlRoot(&self.root.XamlRoot()?)?;
+            fe.SetRequestedTheme(element_theme(self.mode))?;
+            let op = dlg.ShowAsync()?;
+            op.SetCompleted(&windows_future::AsyncOperationCompletedHandler::new(|op: Ref<windows_future::IAsyncOperation<tm_xaml::Windows::UI::Xaml::Controls::ContentDialogResult>>, _| {
+                let ok = op.as_ref().and_then(|o| o.GetResults().ok()) == Some(tm_xaml::Windows::UI::Xaml::Controls::ContentDialogResult::Primary);
+                post(Ev::EcoModeDialogDone(ok));
+                Ok(())
+            }))?;
+            self.eco_dialog = Some((p, cb));
+            Ok(())
+        })();
+        if let Err(e) = r {
+            log!("efficiency mode dialog failed: {e:?}");
+        }
+    }
+
     /// End task on the selected row of page `p` (`WdcApplicationsMonitor::_HandleEndTask`
     /// 0x14018eba4, `taskmgr-exe.md` 6.3): a window row closes the window; a process row asks
     /// first when the process is critical, then ends it, or each member of a group root (each
@@ -3465,6 +3602,7 @@ impl Shell {
             }
             cmd::END_TASK => self.end_task(p),
             cmd::RESTART => self.restart_task(p),
+            cmd::EFFICIENCY_MODE => self.efficiency_mode(p),
             _ => log!("command {c} is not implemented yet (phase 6)"),
         }
     }

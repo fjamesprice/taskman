@@ -46,7 +46,7 @@ pub fn window_sink(hwnd: HWND) -> Sink {
 }
 
 /// `HRESULT_FROM_WIN32(GetLastError())`, E_FAIL when there is no error code.
-fn last_hr() -> i32 {
+pub(crate) fn last_hr() -> i32 {
     let e = unsafe { GetLastError() }.0;
     if e == 0 {
         E_FAIL
@@ -57,7 +57,7 @@ fn last_hr() -> i32 {
     }
 }
 
-struct Owned(HANDLE);
+pub(crate) struct Owned(pub(crate) HANDLE);
 
 impl Drop for Owned {
     fn drop(&mut self) {
@@ -71,7 +71,7 @@ impl Drop for Owned {
 /// with it on 0xFFFFFFFE as well), the access always includes
 /// PROCESS_QUERY_LIMITED_INFORMATION, and a process whose creation time differs from the one
 /// the row was made for (a reused PID) is E_FAIL.
-fn safe_open_process(access: u32, pid: u32, create_time: i64) -> Result<Owned, i32> {
+pub(crate) fn safe_open_process(access: u32, pid: u32, create_time: i64) -> Result<Owned, i32> {
     if pid == 1 || pid == 0xFFFF_FFFE || pid & !4 == 0 {
         return Err(E_INVALIDARG);
     }

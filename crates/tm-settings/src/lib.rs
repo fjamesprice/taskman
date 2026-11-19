@@ -94,6 +94,9 @@ pub mod keys {
     /// read by `_LoadBeginTimestamp`, written by `_ResetUsageData`).
     pub const APP_HISTORY_LAST_RESET: &str = "AppHistoryLastResetTime";
     pub const SHOW_ECO_MODE_DIALOG: &str = "ShowEcoModeDialog";
+    /// `EcoMode::m_efficiencyModeObjectDenyList` as `PersistentSettings::JsonToUserSettings`
+    /// reads it (see `Settings::efficiency_mode_deny_list`).
+    pub const EFFICIENCY_MODE_DENY_LIST: &str = "EfficiencyModeDenyList";
     pub const GROUPING_ON: &str = "GroupingOn";
     /// Resource values > Percents (columns.md: monitor bytes +0x3668/+0x3669 and the global
     /// memory flag; key names from the settings key table).
@@ -158,6 +161,15 @@ pub struct TableSetting {
     pub descending: bool,
 }
 
+/// The two shapes of `EfficiencyModeDenyList`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DenyList {
+    /// (processName, commandLine, packageName).
+    Objects(Vec<(String, String, String)>),
+    /// The old format: "name", "name command line" or "name command line <package>".
+    Strings(Vec<String>),
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Settings {
     /// The whole document; typed accessors read from it.
@@ -218,6 +230,25 @@ impl Settings {
 
     pub fn set_bool(&mut self, key: &str, v: bool) {
         self.doc.insert(key.into(), Value::from(v));
+    }
+
+    /// `EfficiencyModeDenyList` as `PersistentSettings::JsonToUserSettings` 0x1400c7428 reads
+    /// it: an array whose first element is an object is the new format, read with
+    /// `GetValueWithSizeLimit(.., 100)` into (processName, commandLine, packageName); any other
+    /// array is the old format of plain strings, the first 100 (`GetVectorSetting`), which
+    /// `EcoMode::ConvertOldToNewFormatDenyList` parses. None without the key or with no entries.
+    /// Missing fields of an object read as empty, and objects past the 100th are dropped
+    /// (inferred: the converter's own code was not opened).
+    pub fn efficiency_mode_deny_list(&self) -> Option<DenyList> {
+        let a = self.doc.get(keys::EFFICIENCY_MODE_DENY_LIST)?.as_array()?;
+        if a.first().is_some_and(Value::is_object) {
+            let s = |o: &Value, k: &str| o.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
+            let v: Vec<_> = a.iter().take(100).filter(|o| o.is_object()).map(|o| (s(o, "processName"), s(o, "commandLine"), s(o, "packageName"))).collect();
+            (!v.is_empty()).then_some(DenyList::Objects(v))
+        } else {
+            let v: Vec<String> = a.iter().take(100).filter_map(|s| s.as_str().map(str::to_string)).collect();
+            (!v.is_empty()).then_some(DenyList::Strings(v))
+        }
     }
 
     pub fn get_u64(&self, key: &str) -> Option<u64> {
@@ -330,6 +361,20 @@ mod tests {
         let s = Settings::parse(b"\xEF\xBB\xBF{\"CpuMode\":1}").unwrap();
         assert_eq!(s.refresh_rate(), RefreshRate::Normal);
         assert_eq!(s.refresh_rate().interval(), Some(Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn efficiency_mode_deny_list_formats() {
+        let s = Settings::parse(br#"{"EfficiencyModeDenyList":[{"processName":"a.exe","packageName":"P"},{"commandLine":"-x"}]}"#).unwrap();
+        assert_eq!(s.efficiency_mode_deny_list(), Some(DenyList::Objects(vec![("a.exe".into(), "".into(), "P".into()), ("".into(), "-x".into(), "".into())])));
+        let s = Settings::parse(br#"{"EfficiencyModeDenyList":["a.exe","b.exe -k x"]}"#).unwrap();
+        assert_eq!(s.efficiency_mode_deny_list(), Some(DenyList::Strings(vec!["a.exe".into(), "b.exe -k x".into()])));
+        for empty in [&br#"{"EfficiencyModeDenyList":[]}"#[..], br#"{"CpuMode":1}"#] {
+            assert_eq!(Settings::parse(empty).unwrap().efficiency_mode_deny_list(), None);
+        }
+        let many: Vec<String> = (0..150).map(|i| format!("\"p{i}.exe\"")).collect();
+        let s = Settings::parse(format!(r#"{{"EfficiencyModeDenyList":[{}]}}"#, many.join(",")).as_bytes()).unwrap();
+        assert!(matches!(s.efficiency_mode_deny_list(), Some(DenyList::Strings(v)) if v.len() == 100));
     }
 
     #[test]
