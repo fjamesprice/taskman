@@ -162,6 +162,11 @@ pub struct RowContext {
     pub users_page: bool,
     /// The process has a window in Task Manager's window list (`TmCanSwitchTo` tab 4).
     pub has_window: bool,
+    /// Details: the Set priority item to radio-check (`GetProcessCurrentPriorityCommand`), none
+    /// when the first selected row has no process.
+    pub priority: Option<u32>,
+    /// Details: the six Set priority items are greyed (`crate::priority::menu_greyed`).
+    pub priority_greyed: bool,
 }
 
 /// What menu 30213 needs about a startup item: its item type and its
@@ -341,13 +346,15 @@ pub fn processes_row_state(id: u32, c: &RowContext) -> State {
 }
 
 /// The Details row menu (30200/30218) for a process. The Details page (tab 1) has its own
-/// filter in `WdcListView` that was not decompiled; the clone applies the Processes rules to
-/// the items both menus share and enables the Details-only ones for ordinary processes.
+/// filter in `WdcListView::OnMessage` 0x1400ce4d0, decompiled for Efficiency mode and Set
+/// priority (greyed by `priority_greyed`, the radio on `priority`, greyed or not); the clone
+/// applies the Processes rules to the other items both menus share and enables the remaining
+/// Details-only ones for ordinary processes.
 pub fn details_row_state(id: u32, c: &RowContext) -> State {
     use item::*;
     let t = c.item_type;
     match id {
-        cmd::END_PROCESS | cmd::END_PROCESS_TREE | cmd::SET_AFFINITY | cmd::WAIT_CHAIN | cmd::UAC_VIRTUALIZATION | 30494 => {
+        cmd::END_PROCESS | cmd::END_PROCESS_TREE | cmd::SET_AFFINITY | cmd::WAIT_CHAIN | cmd::UAC_VIRTUALIZATION => {
             if t & KERNEL != 0 {
                 State::DISABLED
             } else {
@@ -356,7 +363,7 @@ pub fn details_row_state(id: u32, c: &RowContext) -> State {
         }
         cmd::GO_TO_SERVICES => State::SHOW,
         cmd::SEARCH_ONLINE_DETAILS => State::SHOW,
-        30488..=30493 => State::SHOW,
+        crate::priority::REALTIME..=crate::priority::LOW => State { show: true, enable: !c.priority_greyed, checked: c.priority == Some(id), radio: true },
         _ => processes_row_state(id, c),
     }
 }

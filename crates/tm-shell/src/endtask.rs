@@ -357,7 +357,10 @@ pub fn kill_tree(pid: u32, create_time: i64, procs: &[(u32, u32, i64)], kill: &m
 
 /// The texts of `WdcConfirmProcessCommand` 0x14016d104 (rejuvenated view): title, description
 /// and the primary button for End process (30400) or End process tree (30401) on `count` rows,
-/// `critical` for a system process. None for commands that ask nothing.
+/// `critical` for a system process; for Set priority (30488-30493) 32447 with the name, 32448
+/// and 32449 whatever the count and critical state, and for a priority change that turns
+/// Efficiency mode off (0x76C8) the same with 32452 as the description. None for commands that
+/// ask nothing and for no rows (the original returns "cancelled" then).
 pub fn confirm_text(cmd: u32, count: usize, critical: bool, name: &str) -> Option<(String, String, String)> {
     let m = tm_res::mui;
     let with_name = |id: u32| m(id).replacen("%s", name, 1);
@@ -370,6 +373,8 @@ pub fn confirm_text(cmd: u32, count: usize, critical: bool, name: &str) -> Optio
         30400 => Some((m(32427).into(), m(32428).into(), m(32423).into())),
         30401 if count == 1 => Some((with_name(32424), m(32425).into(), m(32426).into())),
         30401 => Some((m(32429).into(), m(32430).into(), m(32426).into())),
+        30488..=30493 => Some((with_name(32447), m(32448).into(), m(32449).into())),
+        crate::priority::CONFIRM_ECO_OFF => Some((with_name(32447), m(32452).into(), m(32449).into())),
         _ => None,
     }
 }

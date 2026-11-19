@@ -647,15 +647,40 @@ pub const DETAILS_COLUMNS: [&str; 56] = [
 /// private working set), Architecture, Description.
 pub const DETAILS_DEFAULT_MASK: u64 = 0x1200000409D;
 
-fn base_priority(bp: i32) -> &'static str {
-    // ProcessDataUnit2+0x04 buckets -> 32255..32260
-    match bp {
-        b if b < 5 => "Low",
-        b if b < 7 => "Below normal",
-        b if b < 9 => "Normal",
-        b if b < 11 => "Above normal",
-        b if b <= 13 => "High",
-        _ => "Realtime",
+/// The priority class behind the Details Base priority value (WPI+0x330), as
+/// `WdcProcessMonitor::ProcessSetPriority` 0x1400def64 sets it at each refresh: none (N/A) for
+/// `HasDisabledOperations` (PIDs 0, 1 and 4 with feature 59416109 off) and classifications
+/// 1-4; otherwise `GetPriorityClass` on the refresh's handle (a class it doesn't know is N/A),
+/// or without a handle the SPI BasePriority bucket. 0 is N/A. The Details menu's Set priority
+/// radio and its "same class" check read this value too (`GetProcessPriority` 0x1401917dc).
+pub fn priority_class(p: &Process) -> u32 {
+    if p.synthetic || matches!(p.pid, 0 | 1 | 4) || (1..=4).contains(&p.classification) {
+        return 0;
+    }
+    match p.dynamic.priority_class {
+        0 => match p.base_priority {
+            b if b <= 4 => 0x40,
+            5 | 6 => 0x4000,
+            7 | 8 => 0x20,
+            9 | 10 => 0x8000,
+            11..=13 => 0x80,
+            _ => 0x100,
+        },
+        c @ (0x20 | 0x40 | 0x80 | 0x100 | 0x4000 | 0x8000) => c,
+        _ => 0,
+    }
+}
+
+/// The Base priority text of a class (32255-32261).
+fn base_priority(class: u32) -> &'static str {
+    match class {
+        0x40 => "Low",
+        0x4000 => "Below normal",
+        0x20 => "Normal",
+        0x8000 => "Above normal",
+        0x80 => "High",
+        0x100 => "Realtime",
+        _ => "N/A",
     }
 }
 
@@ -711,7 +736,7 @@ pub fn details_rows(snap: &Snapshot, nf: &NumberFormat) -> Vec<Row> {
         c.insert("NP pool", kib(p.nonpaged_pool));
         c.insert("Page faults", int(p.page_faults as f64));
         c.insert("PF Delta", int(p.page_fault_delta as f64));
-        c.insert("Base priority", Cell::text(if p.synthetic { "N/A" } else { base_priority(p.base_priority) }));
+        c.insert("Base priority", Cell::text(base_priority(priority_class(p))));
         c.insert("Handles", dash0(p.handles as f64));
         c.insert("Threads", dash0(p.threads as f64));
         c.insert("User objects", p.dynamic.user_objects.map(|v| int(v as f64)).unwrap_or(Cell::num("-".into(), -1.0)));

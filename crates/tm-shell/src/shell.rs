@@ -212,6 +212,8 @@ enum Ev {
     PageCmd(PageId, u32),
     /// The Efficiency mode confirmation closed: OK (command 0x7763 on its page) or not.
     EcoModeDialogDone(bool),
+    /// The Set priority confirmation closed: Change priority (`pending_priority`) or not.
+    PriorityDone(bool),
     Rendering,
 }
 
@@ -301,6 +303,8 @@ struct Shell {
     pending_end_task: Vec<u32>,
     /// Details End process (false) or End process tree (true) waiting for its confirmation.
     pending_details_end: (Vec<u32>, bool),
+    /// Set priority waiting for its confirmation, with the opened process.
+    pending_priority: Option<crate::priority::Pending>,
     /// `EcoMode`: the throttled set and the deny list.
     eco: crate::ecomode::EcoMode,
     /// `EcoModeDialogViewModel::HideEcoModeDialog`, the confirmation's check box: set to
@@ -551,6 +555,7 @@ pub fn run(cfg: Config) -> Result<i32> {
         pending_details_pid: None,
         pending_end_task: Vec::new(),
         pending_details_end: (Vec::new(), false),
+        pending_priority: None,
         eco: crate::ecomode::EcoMode::new(crate::ecomode::deny_list(eco_deny)),
         eco_hide,
         eco_dialog: None,
@@ -2521,6 +2526,7 @@ impl Shell {
                 self.end_processes(&pids, false);
             }
             Ev::DetailsEndConfirmed => self.details_end_run(),
+            Ev::PriorityDone(ok) => self.details_priority_run(ok),
             Ev::EcoModeDialogDone(ok) => {
                 let Some((p, cb)) = self.eco_dialog.take() else { return };
                 // the box is bound two-way to HideEcoModeDialog, so Cancel keeps its state too
@@ -2903,6 +2909,10 @@ impl Shell {
         let pids = self.details().map(|l| l.selected_pids()).unwrap_or_default();
         let Some(&pid) = pids.first() else { return };
         let t = self.item_type(tm_model::views::RowKind::Process, Some(pid), None);
+        // Set priority: greyed by `GetSelectedProcessCount` and `HasDisabledOperations`, the
+        // radio from the first row's Base priority value
+        let count = self.details_selected_count(&pids, false);
+        let priority = self.data.as_ref().and_then(|d| d.snap.processes.iter().find(|q| q.pid == pid)).map(|q| crate::priority::command_for_class(tm_model::views::priority_class(q)));
         // `WdcListView::OnMessage` 0x1400ce4d0: greyed for a process of the deny list (the
         // first selected row, `GetSelectedItem`), checked while it is in the throttled set
         let ctx = menus::RowContext {
@@ -2915,6 +2925,8 @@ impl Shell {
             resource_pct: [false; 3],
             users_page: false,
             has_window: false,
+            priority,
+            priority_greyed: crate::priority::menu_greyed(&count, pid),
         };
         let id = if t & menus::item::RESTARTABLE != 0 { 30218 } else { 30200 };
         let Some(menu) = tm_res::menu(id) else { return };
@@ -2946,7 +2958,89 @@ impl Shell {
             // `WdcApplicationsMonitor::RestartExplorerByPid` 0x14018b984
             cmd::RESTART if self.item_type(tm_model::views::RowKind::Process, Some(pid), None) & menus::item::PROCESS != 0 => self.end_processes(&[pid], true),
             cmd::EFFICIENCY_MODE => self.efficiency_mode(PageId::Details),
+            crate::priority::REALTIME..=crate::priority::LOW => self.details_priority(c),
             _ => log!("command {c} is not implemented yet (phase 6)"),
+        }
+    }
+
+    /// `GetSelectedProcessCount` over the Details list's selected rows (`selected_pids`, list
+    /// order) and the snapshot; `critical` asks each row's ProcessBreakOnTermination
+    /// (`endtask::process_critical`) until one has it.
+    fn details_selected_count(&self, pids: &[u32], critical: bool) -> crate::priority::SelectedCount {
+        let procs = self.data.as_ref().map(|d| &d.snap.processes);
+        let find = |pid: u32| procs.and_then(|v| v.iter().find(|q| q.pid == pid));
+        let rows: Vec<crate::priority::SelectedRow> = pids
+            .iter()
+            .map(|&pid| crate::priority::SelectedRow {
+                pid,
+                // the Details Status column's Suspended (`details_rows`)
+                found: find(pid).map(|q| (q.suspended && !(1..=4).contains(&q.classification), q.name.clone())),
+            })
+            .collect();
+        crate::priority::selected_process_count(&rows, |pid| critical && find(pid).is_some_and(|q| crate::endtask::process_critical(q.pid, q.create_time)))
+    }
+
+    /// Set priority (30488-30493, `WdcListView::SetProcessPriority` 0x14016bd4c) on the first
+    /// selected row: nothing when its Base priority class is already the one asked for; the
+    /// process is opened before the confirmation (an open error shows at once), which is
+    /// 0x76C8's while the process is in Efficiency mode, the command's otherwise.
+    fn details_priority(&mut self, c: u32) {
+        let pids = self.details().map(|l| l.selected_pids()).unwrap_or_default();
+        let Some(&pid) = pids.first() else { return };
+        // a row the snapshot doesn't have: `GetProcessPriority` fails with E_FAIL (nothing shown)
+        let Some((ct, current)) = self.data.as_ref().and_then(|d| d.snap.processes.iter().find(|q| q.pid == pid)).map(|q| (q.create_time, tm_model::views::priority_class(q))) else { return };
+        let p = match crate::priority::open(pid, ct, current, c, &self.eco) {
+            Ok(Some(p)) => p,
+            Ok(None) => return,
+            Err(hr) => return self.priority_error(hr),
+        };
+        let count = self.details_selected_count(&pids, true);
+        let cmd = if p.eco { crate::priority::CONFIRM_ECO_OFF } else { c };
+        let Some((title, text, primary)) = crate::endtask::confirm_text(cmd, count.normal + count.suspended, count.critical, &crate::priority::confirm_name(&count)) else { return };
+        if self.show_dialog_done(&title, Some(&text), Some(&primary), tm_res::s("DialogPage_ConfirmationDialog/CloseButtonText"), |ok| post(Ev::PriorityDone(ok))) {
+            self.pending_priority = Some(p);
+        }
+    }
+
+    /// The Set priority confirmation closed: on Change priority, Efficiency mode off for a
+    /// throttled process (then a refresh, as `eco_toggle` does), `SetPriorityClass`, and the
+    /// Realtime warning (`MessageBoxW`, MB_ICONWARNING) when the class reads High afterwards.
+    /// The Base priority column shows the new class at the next refresh, as in the original.
+    fn details_priority_run(&mut self, ok: bool) {
+        let Some(p) = self.pending_priority.take() else { return };
+        if !ok {
+            return;
+        }
+        let (pid, class, eco) = (p.pid, p.class, p.eco);
+        match crate::priority::apply(p, &mut self.eco) {
+            Ok(fell_back) => {
+                log!("priority {class:#x} for {pid} (efficiency mode off first: {eco})");
+                if eco {
+                    self.pump.refresh_now();
+                }
+                if fell_back {
+                    let (text, caption) = crate::priority::realtime_fallback_text();
+                    unsafe {
+                        MessageBoxW(Some(self.hwnd), &HSTRING::from(text), &HSTRING::from(caption), MB_ICONWARNING);
+                    }
+                }
+            }
+            Err(hr) => {
+                // the mode went off and `SetPriorityClass` failed after it
+                if eco && !self.eco.is_throttled(pid) {
+                    self.pump.refresh_now();
+                }
+                self.priority_error(hr);
+            }
+        }
+    }
+
+    /// `WdcListView::OnCommand` 0x1400cdaec: `TmShowErrorMessage(.., 37230, hr)` for an error
+    /// other than E_FAIL.
+    fn priority_error(&mut self, hr: i32) {
+        log!("set priority failed: {hr:#x}");
+        if hr != crate::endtask::E_FAIL {
+            self.on_end_task_event(1, hr);
         }
     }
 
@@ -3061,6 +3155,8 @@ impl Shell {
             resource_pct: self.grid_mut(p).map(|g| g.resource_pct()).unwrap_or_default(),
             users_page: p == PageId::Users,
             has_window: sel.pid.is_some_and(|pid| self.data.as_ref().is_some_and(|d| tm_model::views::task_manager_windows(&d.snap.windows).contains_key(&pid))),
+            priority: None,
+            priority_greyed: false,
         };
         let id = match sel.kind {
             tm_model::views::RowKind::Window => 30209,
@@ -3273,6 +3369,16 @@ impl Shell {
     /// description, an optional primary button and the close button; `on_primary` runs on the
     /// UI thread when the primary button closes it.
     fn show_dialog(&self, title: &str, text: Option<&str>, primary: Option<&str>, close: &str, on_primary: impl Fn() + Send + 'static) {
+        let _ = self.show_dialog_done(title, text, primary, close, move |ok| {
+            if ok {
+                on_primary();
+            }
+        });
+    }
+
+    /// `show_dialog` with `on_done` told whether the primary button closed it; false when the
+    /// dialog couldn't open (another one is open, for one).
+    fn show_dialog_done(&self, title: &str, text: Option<&str>, primary: Option<&str>, close: &str, on_done: impl Fn(bool) + Send + 'static) -> bool {
         let r = (|| -> Result<()> {
             let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\r', "&#13;").replace('\n', "&#10;");
             let body = text.map(|t| format!(r#"<TextBlock Text="{}" TextWrapping="Wrap" />"#, esc(t))).unwrap_or_default();
@@ -3287,16 +3393,15 @@ impl Shell {
             dlg.cast::<FrameworkElement>()?.SetRequestedTheme(element_theme(self.mode))?;
             let op = dlg.ShowAsync()?;
             op.SetCompleted(&windows_future::AsyncOperationCompletedHandler::new(move |op: Ref<windows_future::IAsyncOperation<tm_xaml::Windows::UI::Xaml::Controls::ContentDialogResult>>, _| {
-                if op.as_ref().and_then(|o| o.GetResults().ok()) == Some(tm_xaml::Windows::UI::Xaml::Controls::ContentDialogResult::Primary) {
-                    on_primary();
-                }
+                on_done(op.as_ref().and_then(|o| o.GetResults().ok()) == Some(tm_xaml::Windows::UI::Xaml::Controls::ContentDialogResult::Primary));
                 Ok(())
             }))?;
             Ok(())
         })();
-        if let Err(e) = r {
+        if let Err(e) = &r {
             log!("dialog failed: {e:?}");
         }
+        r.is_ok()
     }
 
     /// The process Efficiency mode acts on in page `p`: (PID, create time, the name in the
