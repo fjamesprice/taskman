@@ -78,6 +78,13 @@ pub mod cmd {
     pub const DISABLE_STARTUP: u32 = 37602;
 }
 
+/// The processes whose rows carry the kernel item flag 0x2000000: System, the synthetic rows,
+/// classifications 1-4, and System Idle Process (observed on Details: its menu greys what
+/// System's does, and Create memory dump file, Open file location and Properties too).
+pub fn is_kernel_process(p: &tm_data::snapshot::Process) -> bool {
+    p.pid == 0 || p.pid == 4 || p.synthetic || (1..=4).contains(&p.classification)
+}
+
 /// A row's `_tagTM_ITEMTYPE` from the snapshot (see the module comment).
 pub fn item_type(snap: Option<&tm_data::snapshot::Snapshot>, kind: tm_model::views::RowKind, pid: Option<u32>, hwnd: Option<usize>) -> u32 {
     use item::*;
@@ -103,7 +110,7 @@ pub fn item_type(snap: Option<&tm_data::snapshot::Snapshot>, kind: tm_model::vie
         RowKind::Group | RowKind::Process => {
             let mut f = PROCESS | if kind == RowKind::Group { GROUP } else { 0 };
             if let Some(p) = pid.and_then(proc_of) {
-                if p.pid == 4 || p.synthetic || (1..=4).contains(&p.classification) {
+                if is_kernel_process(p) {
                     f |= KERNEL;
                 }
                 f |= match p.info.ui_context {
@@ -361,7 +368,14 @@ pub fn details_row_state(id: u32, c: &RowContext) -> State {
                 State::SHOW
             }
         }
-        cmd::GO_TO_SERVICES => State::SHOW,
+        // observed: greyed on System and System Idle Process, enabled on Notepad (no services)
+        cmd::GO_TO_SERVICES => {
+            if t & KERNEL != 0 {
+                State::DISABLED
+            } else {
+                State::SHOW
+            }
+        }
         cmd::SEARCH_ONLINE_DETAILS => State::SHOW,
         crate::priority::REALTIME..=crate::priority::LOW => State { show: true, enable: !c.priority_greyed, checked: c.priority == Some(id), radio: true },
         _ => processes_row_state(id, c),
@@ -589,5 +603,49 @@ mod tests {
         assert_eq!(row(0x2), [hide, show, show]);
         assert_eq!(row(0x80000), [hide, show, show]);
         assert_eq!(row(0x22), [hide, grey, grey]);
+    }
+
+    /// The Details menu observed on System Idle Process (PID 0) and System (PID 4) against
+    /// Notepad, elevated: End task, End process tree, Efficiency mode, Set affinity, Analyze wait
+    /// chain, UAC virtualization and Go to service(s) greyed on both; Create memory dump file,
+    /// Open file location and Properties also greyed on PID 0; Search online enabled.
+    #[test]
+    fn details_menu_on_kernel_rows() {
+        let p = |pid: u32| tm_data::snapshot::Process { pid, ..Default::default() };
+        assert!(is_kernel_process(&p(0)) && is_kernel_process(&p(4)) && !is_kernel_process(&p(1234)));
+        let ctx = |pid: u32, item_type: u32| RowContext {
+            item_type,
+            pid: Some(pid),
+            expandable: false,
+            expanded: false,
+            efficiency_on: false,
+            efficiency_denied: false,
+            resource_pct: [false; 3],
+            users_page: false,
+            has_window: false,
+            priority: Some(30491),
+            priority_greyed: item_type & item::KERNEL != 0,
+        };
+        let enabled = |c: &RowContext, id: u32| {
+            let s = details_row_state(id, c);
+            s.show && s.enable
+        };
+        let kernel = item::PROCESS | item::KERNEL;
+        let greyed_on_both = [cmd::END_PROCESS, cmd::END_PROCESS_TREE, cmd::EFFICIENCY_MODE, cmd::SET_AFFINITY, cmd::WAIT_CHAIN, cmd::UAC_VIRTUALIZATION, cmd::GO_TO_SERVICES];
+        for pid in [0, 4] {
+            for id in greyed_on_both {
+                assert!(!enabled(&ctx(pid, kernel), id), "{id} on PID {pid}");
+            }
+            assert!(enabled(&ctx(pid, kernel), cmd::SEARCH_ONLINE_DETAILS));
+        }
+        for id in [cmd::CREATE_MEMORY_DUMP, cmd::OPEN_FILE_LOCATION, cmd::PROPERTIES] {
+            assert!(!enabled(&ctx(0, kernel), id), "{id} on PID 0");
+        }
+        assert!(enabled(&ctx(4, kernel), cmd::OPEN_FILE_LOCATION) && enabled(&ctx(4, kernel), cmd::PROPERTIES));
+        let notepad = ctx(13360, item::PROCESS);
+        for id in greyed_on_both.into_iter().chain([cmd::OPEN_FILE_LOCATION, cmd::PROPERTIES, cmd::CREATE_MEMORY_DUMP, crate::priority::REALTIME]) {
+            assert!(enabled(&notepad, id), "{id} on Notepad");
+        }
+        assert!(!enabled(&ctx(0, kernel), crate::priority::REALTIME));
     }
 }

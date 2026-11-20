@@ -35,11 +35,12 @@
                     ToolTipService.ToolTip="@{ProcessesPage_RestartTaskButton/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip}">
         <AppBarButton.Icon><FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xE777;" /></AppBarButton.Icon>
       </AppBarButton>
-      <AppBarToggleButton x:Name="EfficiencyModeButton" Label="@{ProcessesPage_EfficiencyModeButton/Label}" AccessKey="@{ProcessesPage_EfficiencyModeButton/AccessKey}"
-                          IsEnabled="{Binding CanEfficiencyMode}"
-                          ToolTipService.ToolTip="@{ProcessesPage_EfficiencyModeButton/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip}">
-        <AppBarToggleButton.Icon><FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xF1E8;" /></AppBarToggleButton.Icon>
-      </AppBarToggleButton>
+      <!-- observed: a plain AppBarButton (UIA class AppBarButton, no Toggle pattern), so it never shows checked -->
+      <AppBarButton x:Name="EfficiencyModeButton" Label="@{ProcessesPage_EfficiencyModeButton/Label}" AccessKey="@{ProcessesPage_EfficiencyModeButton/AccessKey}"
+                    IsEnabled="{Binding CanEfficiencyMode}"
+                    ToolTipService.ToolTip="@{ProcessesPage_EfficiencyModeButton/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip}">
+        <AppBarButton.Icon><FontIcon FontFamily="Segoe Fluent Icons" Glyph="&#xF1E8;" /></AppBarButton.Icon>
+      </AppBarButton>
       <!-- observed: View sits in the "..." overflow at every window width -->
       <CommandBar.SecondaryCommands>
         <AppBarButton x:Name="ProcessesPage_ViewButton" Label="@{ProcessesPage_ViewButton/Label}" AccessKey="@{ProcessesPage_ViewButton/AccessKey}"

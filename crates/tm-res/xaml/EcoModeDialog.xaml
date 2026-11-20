@@ -1,8 +1,9 @@
 <!-- Efficiency mode confirmation (DialogsPage.xbf, re\xbf\14-DialogPage.txt: DialogPage_EcoModeDialog /
      EcoModeContentDialog, AccentButtonStyle, ...Title, DialogScrollViewerStyle, ...Text, ...Description,
      DialogPage_DontAskMeAgainCheckBox, DialogPage_EcoModeDialogCheckBox). The title is set in code
-     (`EcoModeDialogViewModel::MainInstruction`: 37400 with the process name). The CheckBox's text
-     key has a Text property, so it is inferred to be a TextBlock inside the box. -->
+     (`EcoModeDialogViewModel::MainInstruction`: 37400 with the process name). Observed with UI
+     Automation: the text is a TextBlock named DialogPage_EcoModeDialogDescription inside an unnamed
+     ScrollViewer (so ...Text is its x:Uid), and the box's text is a TextBlock without a name. -->
 <ContentDialog xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
                xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
                x:Name="EcoModeContentDialog"
@@ -13,10 +14,10 @@
     <TextBlock x:Name="DialogPage_EcoModeDialogTitle" TextWrapping="Wrap" />
   </ContentDialog.Title>
   <ScrollViewer VerticalScrollBarVisibility="Auto">
-    <StackPanel x:Name="DialogPage_EcoModeDialogDescription">
-      <TextBlock x:Name="DialogPage_EcoModeDialogText" Text="@{DialogPage_EcoModeDialogText/Text}" TextWrapping="Wrap" />
+    <StackPanel>
+      <TextBlock x:Name="DialogPage_EcoModeDialogDescription" Text="@{DialogPage_EcoModeDialogText/Text}" TextWrapping="Wrap" />
       <CheckBox x:Name="DialogPage_DontAskMeAgainCheckBox" Margin="0,12,0,0">
-        <TextBlock x:Name="DialogPage_EcoModeDialogCheckBox" Text="@{DialogPage_EcoModeDialogCheckBox/Text}"
+        <TextBlock Text="@{DialogPage_EcoModeDialogCheckBox/Text}"
                    ToolTipService.ToolTip="@{DialogPage_EcoModeDialogCheckBox/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip}" />
       </CheckBox>
     </StackPanel>

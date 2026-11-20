@@ -176,7 +176,11 @@ enum Ev {
     List(ListEvent),
     /// The Select columns dialog closed (true: OK).
     ColumnsDialogDone(bool),
-    ColumnsDialogOpened,
+    /// A ContentDialog opened, or its card changed size: cut the card's hole in the page's list
+    /// window (`open_dialog`).
+    DialogLayout,
+    /// The ContentDialog in `open_dialog` closed.
+    DialogClosed,
     Key(PageId, u16),
     GroupByType,
     ExpandAll(bool),
@@ -224,6 +228,67 @@ struct SnapSaved {
     w: i32,
     h: i32,
     rect: RECT,
+}
+
+/// The stock error icon (IDI_ERROR, Windows 11's orange-red circle with a white X) at `px`
+/// pixels as a XAML image source: drawn into a 32-bpp DIB (premultiplied BGRA) and copied into a
+/// SoftwareBitmap.
+fn error_icon_source(px: i32) -> Result<tm_xaml::Windows::UI::Xaml::Media::ImageSource> {
+    use windows::Graphics::Imaging::{BitmapAlphaMode, BitmapPixelFormat, SoftwareBitmap};
+    use windows::Storage::Streams::DataWriter;
+    use windows::Win32::Graphics::Gdi::*;
+    let px = px.max(16);
+    let bytes = unsafe {
+        let icon = windows::Win32::UI::Controls::LoadIconWithScaleDown(None, IDI_ERROR, px, px)?;
+        let bi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: px, biHeight: -px, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() },
+            ..Default::default()
+        };
+        let dc = CreateCompatibleDC(None);
+        let mut bits = std::ptr::null_mut();
+        let bmp = CreateDIBSection(Some(dc), &bi, DIB_RGB_COLORS, &mut bits, None, 0);
+        let out = bmp.as_ref().ok().map(|bmp| {
+            let old = SelectObject(dc, (*bmp).into());
+            let _ = DrawIconEx(dc, 0, 0, icon, px, px, 0, None, DI_NORMAL);
+            let v = std::slice::from_raw_parts(bits as *const u8, (px * px * 4) as usize).to_vec();
+            SelectObject(dc, old);
+            v
+        });
+        if let Ok(b) = bmp {
+            let _ = DeleteObject(b.into());
+        }
+        let _ = DeleteDC(dc);
+        let _ = DestroyIcon(icon);
+        out.ok_or_else(|| windows::core::Error::from(E_FAIL))?
+    };
+    let dw = DataWriter::new()?;
+    dw.WriteBytes(&bytes)?;
+    let sb = SoftwareBitmap::CreateCopyWithAlphaFromBuffer(&dw.DetachBuffer()?, BitmapPixelFormat::Bgra8, px, px, BitmapAlphaMode::Premultiplied)?;
+    let src = tm_xaml::Windows::UI::Xaml::Media::Imaging::SoftwareBitmapSource::new()?;
+    let _ = src.SetBitmapAsync(&sb)?;
+    src.cast()
+}
+
+/// The original's DialogsPage dialogs that `Shell::show_dialog` builds (the Efficiency mode
+/// and Select columns dialogs have their own XAML).
+#[derive(Debug, Clone, Copy)]
+enum Dialog {
+    Confirmation,
+    ErrorMessage,
+    Logoff,
+    Disconnect,
+}
+
+impl Dialog {
+    /// The dialog's x:Name stem: `<stem>Dialog`, `DialogPage_<stem>DialogTitle`, ...
+    fn name(self) -> &'static str {
+        match self {
+            Dialog::Confirmation => "ConfirmationDialog",
+            Dialog::ErrorMessage => "ErrorMessageDialog",
+            Dialog::Logoff => "LogoffDialog",
+            Dialog::Disconnect => "DisconnectDialog",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -320,6 +385,12 @@ struct Shell {
     search_expanded: bool,
     /// The open Select columns dialog and its check boxes (column bit per box).
     columns_dialog: Option<(tm_xaml::Windows::UI::Xaml::Controls::ContentDialog, Vec<(u32, tm_xaml::Windows::UI::Xaml::Controls::CheckBox)>)>,
+    /// The open ContentDialog, whose card needs a hole in the Details or Services list window:
+    /// the list is a child window above the XAML island, so without one the dialog is hidden
+    /// behind it (the original's dialogs are on their own island above its list).
+    open_dialog: Option<tm_xaml::Windows::UI::Xaml::Controls::ContentDialog>,
+    /// `open_dialog`'s card has its SizeChanged handler.
+    open_dialog_sized: bool,
     /// The list's access window had the keyboard focus when the window was deactivated.
     list_had_focus: bool,
     /// Tab out of the list is under way: XAML's focus restore lands on the list's
@@ -491,7 +562,11 @@ pub fn run(cfg: Config) -> Result<i32> {
     tm_data::sessions::set_full_name(settings.get_bool(keys::SHOW_FULL_ACCOUNT_NAME).unwrap_or(false));
     // `JsonToUserSettings` -> `SetEfficiencyModeObjectDenyList`; wWinMain ->
     // `UpdateShowEcoModeDialog` (the confirmation's box starts as !ShowEcoModeDialog)
-    let eco_deny = settings.efficiency_mode_deny_list();
+    // The original's list arrives from the cloud (`RefreshDenyListFromCloud`) and is kept in
+    // its settings.json (78 entries here, Explorer among them); the clone can't fetch it, so
+    // without a list of its own it reads the real Task Manager's file (observed: Efficiency
+    // mode greyed on Explorer in the original, enabled in the clone without this).
+    let eco_deny = settings.efficiency_mode_deny_list().or_else(|| tm_settings::Settings::system_path().and_then(|p| tm_settings::Settings::load(&p).ok()).and_then(|s| s.efficiency_mode_deny_list()));
     let eco_hide = !settings.get_bool(keys::SHOW_ECO_MODE_DIALOG).unwrap_or(true);
     tm_data::apphistory::set_show_all(settings.get_bool(keys::APP_HISTORY_SHOW_ALL).unwrap_or(true));
     tm_data::apphistory::set_last_reset(settings.get_u64(keys::APP_HISTORY_LAST_RESET).unwrap_or(0));
@@ -563,6 +638,8 @@ pub fn run(cfg: Config) -> Result<i32> {
         minimal: false,
         search_expanded: false,
         columns_dialog: None,
+        open_dialog: None,
+        open_dialog_sized: false,
         list_had_focus: true,
         leaving_list: false,
         first_frame_ms: None,
@@ -1085,9 +1162,9 @@ impl Shell {
                 wire_grid_page(p, &root, &g)?;
                 // Efficiency mode: `ProcessesPage_ToggleEfficiencyMode` 0x1402695a4 sends its command
                 // kind, which ends in 0x7760 as the menu does (inferred: the XAML kind's mapping
-                // was not traced). Its IsChecked is not bound (only IsEnabled,
-                // `Update_ViewModel_IsToggleEfficiencyModeEnabled`), so the button keeps the
-                // state its own clicks give it.
+                // was not traced). Only IsEnabled is bound
+                // (`Update_ViewModel_IsToggleEfficiencyModeEnabled`); the button is a plain
+                // AppBarButton (observed), so it never shows checked.
                 for (name, c) in [("ProcessesPage_EndTaskButton", menus::cmd::END_TASK), ("ProcessesPage_RestartTaskButton", menus::cmd::RESTART), ("EfficiencyModeButton", menus::cmd::EFFICIENCY_MODE)] {
                     if let Ok(b) = find::<ButtonBase>(&root, name) {
                         b.Click(&RoutedEventHandler::new(move |_, _| {
@@ -2471,19 +2548,36 @@ impl Shell {
                 self.grid_outcome(p, out);
             }
             Ev::List(e) => self.on_list(e),
-            Ev::ColumnsDialogOpened => {
-                // Hole in the list window where the dialog's card is.
-                let card = self.columns_dialog.as_ref().and_then(|(d, _)| d.cast::<tm_xaml::Windows::UI::Xaml::DependencyObject>().ok()).and_then(|d| find_descendant(&d, "BackgroundElement"));
+            Ev::DialogLayout => {
+                // Hole in the list window where the dialog's card is. At Opened the card has
+                // no size yet; its SizeChanged comes back here once it has one.
+                let card = self.open_dialog.as_ref().and_then(|d| d.cast::<tm_xaml::Windows::UI::Xaml::DependencyObject>().ok()).and_then(|d| find_descendant(&d, "BackgroundElement"));
                 let s = window::scale_for(self.hwnd);
-                let rect = card.and_then(|c| {
+                let rect = card.as_ref().and_then(|c| {
                     let fe: FrameworkElement = c.cast().ok()?;
                     let p = fe.cast::<UIElement>().ok()?.TransformToVisual(None).ok()?.TransformPoint(windows::Foundation::Point { X: 0.0, Y: 0.0 }).ok()?;
                     let (w, h) = (fe.ActualWidth().ok()? as f32, fe.ActualHeight().ok()? as f32);
-                    Some(RECT { left: (p.X * s).floor() as i32, top: (p.Y * s).floor() as i32, right: ((p.X + w) * s).ceil() as i32, bottom: ((p.Y + h) * s).ceil() as i32 })
+                    (w > 0.0 && h > 0.0).then(|| RECT { left: (p.X * s).floor() as i32, top: (p.Y * s).floor() as i32, right: ((p.X + w) * s).ceil() as i32, bottom: ((p.Y + h) * s).ceil() as i32 })
                 });
-                log!("columns dialog opened: card {:?}", rect.map(|r| (r.left, r.top, r.right, r.bottom)));
+                if !self.open_dialog_sized {
+                    if let Some(fe) = card.and_then(|c| c.cast::<FrameworkElement>().ok()) {
+                        self.open_dialog_sized = fe
+                            .SizeChanged(&SizeChangedEventHandler::new(|_, _| {
+                                post(Ev::DialogLayout);
+                                Ok(())
+                            }))
+                            .is_ok();
+                    }
+                }
+                log!("dialog card {:?}", rect.map(|r| (r.left, r.top, r.right, r.bottom)));
                 if let (Some(r), Some(l)) = (rect, self.cur_list()) {
                     l.set_hole(Some(r));
+                }
+            }
+            Ev::DialogClosed => {
+                self.open_dialog = None;
+                if let Some(l) = self.cur_list() {
+                    l.set_hole(None);
                 }
             }
             Ev::ColumnsDialogDone(ok) => {
@@ -2997,7 +3091,7 @@ impl Shell {
         let count = self.details_selected_count(&pids, true);
         let cmd = if p.eco { crate::priority::CONFIRM_ECO_OFF } else { c };
         let Some((title, text, primary)) = crate::endtask::confirm_text(cmd, count.normal + count.suspended, count.critical, &crate::priority::confirm_name(&count)) else { return };
-        if self.show_dialog_done(&title, Some(&text), Some(&primary), tm_res::s("DialogPage_ConfirmationDialog/CloseButtonText"), |ok| post(Ev::PriorityDone(ok))) {
+        if self.show_dialog_done(Dialog::Confirmation, &title, Some(&text), Some(&primary), tm_res::s("DialogPage_ConfirmationDialog/CloseButtonText"), |ok| post(Ev::PriorityDone(ok))) {
             self.pending_priority = Some(p);
         }
     }
@@ -3071,13 +3165,11 @@ impl Shell {
                 list.Children()?.Append(&cb.cast::<UIElement>()?)?;
                 boxes.push((d.bit, cb));
             }
-            dlg.Opened(&TypedEventHandler::new(|_, _| {
-                post(Ev::ColumnsDialogOpened);
-                Ok(())
-            }))?;
+            self.watch_dialog(&dlg)?;
             let op = dlg.ShowAsync()?;
             op.SetCompleted(&windows_future::AsyncOperationCompletedHandler::new(|op: Ref<windows_future::IAsyncOperation<tm_xaml::Windows::UI::Xaml::Controls::ContentDialogResult>>, _| {
                 let ok = op.as_ref().and_then(|o| o.GetResults().ok()) == Some(tm_xaml::Windows::UI::Xaml::Controls::ContentDialogResult::Primary);
+                post(Ev::DialogClosed);
                 post(Ev::ColumnsDialogDone(ok));
                 Ok(())
             }))?;
@@ -3357,19 +3449,32 @@ impl Shell {
     /// (`DialogView::ShowDialog`: DialogPage_DisconnectDialog, DialogPage_LogoffDialog).
     fn confirm_user_command(&mut self, c: u32, session: u32) {
         let disconnect = c == menus::cmd::DISCONNECT;
-        let (title, text, primary, close) = if disconnect {
-            ("DialogPage_DisconnectDialogTitle/Text", None, "DialogPage_DisconnectDialog/PrimaryButtonText", "DialogPage_DisconnectDialog/CloseButtonText")
+        let (kind, title, text, primary, close) = if disconnect {
+            (Dialog::Disconnect, "DialogPage_DisconnectDialogTitle/Text", None, "DialogPage_DisconnectDialog/PrimaryButtonText", "DialogPage_DisconnectDialog/CloseButtonText")
         } else {
-            ("DialogPage_LogoffDialogTitle/Text", Some("DialogPage_LogoffDialogText/Text"), "DialogPage_LogoffDialog/PrimaryButtonText", "DialogPage_LogoffDialog/CloseButtonText")
+            (Dialog::Logoff, "DialogPage_LogoffDialogTitle/Text", Some("DialogPage_LogoffDialogText/Text"), "DialogPage_LogoffDialog/PrimaryButtonText", "DialogPage_LogoffDialog/CloseButtonText")
         };
-        self.show_dialog(tm_res::s(title), text.map(tm_res::s), Some(tm_res::s(primary)), tm_res::s(close), move || post(Ev::UserConfirmed(c, session)));
+        self.show_dialog(kind, tm_res::s(title), text.map(tm_res::s), Some(tm_res::s(primary)), tm_res::s(close), move || post(Ev::UserConfirmed(c, session)));
+    }
+
+    /// Keeps `dlg` as the open dialog: its card cuts a hole in the page's list window from
+    /// Opened (and each size change) until its ShowAsync completes.
+    fn watch_dialog(&mut self, dlg: &tm_xaml::Windows::UI::Xaml::Controls::ContentDialog) -> Result<()> {
+        self.open_dialog = Some(dlg.clone());
+        self.open_dialog_sized = false;
+        dlg.Opened(&TypedEventHandler::new(|_, _| {
+            post(Ev::DialogLayout);
+            Ok(())
+        }))?;
+        // the dialogs' ShowAsync completions post DialogClosed
+        Ok(())
     }
 
     /// A WinUI ContentDialog over the window (`DialogView::ShowDialog`): the title, an optional
     /// description, an optional primary button and the close button; `on_primary` runs on the
     /// UI thread when the primary button closes it.
-    fn show_dialog(&self, title: &str, text: Option<&str>, primary: Option<&str>, close: &str, on_primary: impl Fn() + Send + 'static) {
-        let _ = self.show_dialog_done(title, text, primary, close, move |ok| {
+    fn show_dialog(&mut self, kind: Dialog, title: &str, text: Option<&str>, primary: Option<&str>, close: &str, on_primary: impl Fn() + Send + 'static) {
+        let _ = self.show_dialog_done(kind, title, text, primary, close, move |ok| {
             if ok {
                 on_primary();
             }
@@ -3378,21 +3483,49 @@ impl Shell {
 
     /// `show_dialog` with `on_done` told whether the primary button closed it; false when the
     /// dialog couldn't open (another one is open, for one).
-    fn show_dialog_done(&self, title: &str, text: Option<&str>, primary: Option<&str>, close: &str, on_done: impl Fn(bool) + Send + 'static) -> bool {
+    ///
+    /// The shape is the original's DialogsPage (`re\xbf\14-DialogPage.txt`, observed with UI
+    /// Automation on ConfirmationDialog): the dialog named after its kind, the title a TextBlock
+    /// `DialogPage_<kind>Title` and the description a TextBlock `DialogPage_<kind>Description`
+    /// inside an unnamed ScrollViewer, the primary button in the accent style.
+    fn show_dialog_done(&mut self, kind: Dialog, title: &str, text: Option<&str>, primary: Option<&str>, close: &str, on_done: impl Fn(bool) + Send + 'static) -> bool {
         let r = (|| -> Result<()> {
             let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\r', "&#13;").replace('\n', "&#10;");
-            let body = text.map(|t| format!(r#"<TextBlock Text="{}" TextWrapping="Wrap" />"#, esc(t))).unwrap_or_default();
-            let primary = primary.map(|p| format!(r#" PrimaryButtonText="{}""#, esc(p))).unwrap_or_default();
+            let name = kind.name();
+            let body = text
+                .map(|t| format!(r#"<ScrollViewer VerticalScrollBarVisibility="Auto"><StackPanel><TextBlock x:Name="DialogPage_{name}Description" Text="{}" TextWrapping="Wrap" /></StackPanel></ScrollViewer>"#, esc(t)))
+                .unwrap_or_default();
+            let primary = primary.map(|p| format!(r#" PrimaryButtonText="{}" DefaultButton="Primary""#, esc(p))).unwrap_or_default();
+            // ErrorMessageDialog: the stock error icon left of the title (observed: an unnamed
+            // 32 x 32 Image, the title's text 15 px right of it and 7 px below its top; the
+            // dialog then has no UIA name)
+            let title_xaml = if matches!(kind, Dialog::ErrorMessage) {
+                format!(
+                    r#"<StackPanel x:Name="DialogPage_{name}TitlePanel" Orientation="Horizontal"><Image Width="32" Height="32" Margin="0,0,12,0" VerticalAlignment="Top" /><TextBlock x:Name="DialogPage_{name}Title" Text="{}" TextWrapping="Wrap" VerticalAlignment="Top" /></StackPanel>"#,
+                    esc(title)
+                )
+            } else {
+                format!(r#"<TextBlock x:Name="DialogPage_{name}Title" Text="{}" TextWrapping="Wrap" />"#, esc(title))
+            };
             let src = format!(
-                r#"<ContentDialog xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" Title="{}"{primary} CloseButtonText="{}">{body}</ContentDialog>"#,
-                esc(title),
+                r#"<ContentDialog xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" x:Name="{name}"{primary} CloseButtonText="{}"><ContentDialog.Title>{title_xaml}</ContentDialog.Title>{body}</ContentDialog>"#,
                 esc(close)
             );
             let dlg: tm_xaml::Windows::UI::Xaml::Controls::ContentDialog = XamlReader::Load(&HSTRING::from(src))?.cast()?;
             dlg.cast::<UIElement>()?.SetXamlRoot(&self.root.XamlRoot()?)?;
             dlg.cast::<FrameworkElement>()?.SetRequestedTheme(element_theme(self.mode))?;
+            if matches!(kind, Dialog::ErrorMessage) {
+                let panel: tm_xaml::Windows::UI::Xaml::Controls::Panel = find(&dlg.cast::<FrameworkElement>()?, "DialogPage_ErrorMessageDialogTitlePanel")?;
+                let image: tm_xaml::Windows::UI::Xaml::Controls::Image = panel.Children()?.GetAt(0)?.cast()?;
+                match error_icon_source((32.0 * window::scale_for(self.hwnd)).round() as i32) {
+                    Ok(src) => image.SetSource(&src)?,
+                    Err(e) => log!("error icon failed: {e:?}"),
+                }
+            }
+            self.watch_dialog(&dlg)?;
             let op = dlg.ShowAsync()?;
             op.SetCompleted(&windows_future::AsyncOperationCompletedHandler::new(move |op: Ref<windows_future::IAsyncOperation<tm_xaml::Windows::UI::Xaml::Controls::ContentDialogResult>>, _| {
+                post(Ev::DialogClosed);
                 on_done(op.as_ref().and_then(|o| o.GetResults().ok()) == Some(tm_xaml::Windows::UI::Xaml::Controls::ContentDialogResult::Primary));
                 Ok(())
             }))?;
@@ -3471,9 +3604,11 @@ impl Shell {
             cb.SetIsChecked(&windows::Foundation::PropertyValue::CreateBoolean(self.eco_hide)?.cast::<windows::Foundation::IReference<bool>>()?)?;
             dlg.cast::<UIElement>()?.SetXamlRoot(&self.root.XamlRoot()?)?;
             fe.SetRequestedTheme(element_theme(self.mode))?;
+            self.watch_dialog(&dlg)?;
             let op = dlg.ShowAsync()?;
             op.SetCompleted(&windows_future::AsyncOperationCompletedHandler::new(|op: Ref<windows_future::IAsyncOperation<tm_xaml::Windows::UI::Xaml::Controls::ContentDialogResult>>, _| {
                 let ok = op.as_ref().and_then(|o| o.GetResults().ok()) == Some(tm_xaml::Windows::UI::Xaml::Controls::ContentDialogResult::Primary);
+                post(Ev::DialogClosed);
                 post(Ev::EcoModeDialogDone(ok));
                 Ok(())
             }))?;
@@ -3509,7 +3644,7 @@ impl Shell {
             if critical {
                 let Some((title, text, primary)) = crate::endtask::confirm_text(menus::cmd::END_PROCESS, 1, true, &sel.name) else { return };
                 self.pending_end_task = pids;
-                self.show_dialog(&title, Some(&text), Some(&primary), tm_res::s("DialogPage_ConfirmationDialog/CloseButtonText"), || post(Ev::EndTaskConfirmed));
+                self.show_dialog(Dialog::Confirmation, &title, Some(&text), Some(&primary), tm_res::s("DialogPage_ConfirmationDialog/CloseButtonText"), || post(Ev::EndTaskConfirmed));
                 return;
             }
             self.end_processes(&pids, false);
@@ -3571,7 +3706,7 @@ impl Shell {
         let c = if tree { menus::cmd::END_PROCESS_TREE } else { menus::cmd::END_PROCESS };
         let Some((title, text, primary)) = crate::endtask::confirm_text(c, found.len().min(2), critical.is_some(), &name) else { return };
         self.pending_details_end = (pids, tree);
-        self.show_dialog(&title, Some(&text), Some(&primary), tm_res::s("DialogPage_ConfirmationDialog/CloseButtonText"), || post(Ev::DetailsEndConfirmed));
+        self.show_dialog(Dialog::Confirmation, &title, Some(&text), Some(&primary), tm_res::s("DialogPage_ConfirmationDialog/CloseButtonText"), || post(Ev::DetailsEndConfirmed));
     }
 
     /// The confirmed Details End process or End process tree: each selected row in list order
@@ -3625,7 +3760,7 @@ impl Shell {
         // `TmShowErrorMessage`: the XAML ErrorDialog (DialogPage_ErrorMessageDialog)
         let admin = tm_data::collector::is_elevated();
         if let Some((title, text)) = crate::endtask::error_text(hr, admin, tm_data::collector::admin_menu_items_shown()) {
-            self.show_dialog(&title, Some(&text), None, tm_res::s("DialogPage_ErrorMessageDialog/CloseButtonText"), || {});
+            self.show_dialog(Dialog::ErrorMessage, &title, Some(&text), None, tm_res::s("DialogPage_ErrorMessageDialog/CloseButtonText"), || {});
         }
     }
 

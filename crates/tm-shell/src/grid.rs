@@ -160,7 +160,7 @@ struct VRow {
     app: Option<u64>,
     /// A service child row's service name.
     service: Option<String>,
-    /// The Name cell's text.
+    /// The Name cell's text without the " (n)" count.
     name: String,
 }
 
@@ -181,7 +181,8 @@ pub struct Selection {
     pub app: Option<u64>,
     /// A service child row's service name.
     pub service: Option<String>,
-    /// The Name cell's text (the item's name at WAI+0x70 in the original's confirmations).
+    /// The Name cell's text without the " (n)" count (the item's name at WAI+0x70 in the
+    /// original's confirmations).
     pub name: String,
 }
 
@@ -1108,7 +1109,7 @@ impl Grid {
         };
         let efficiency = r.cells.get("Status").is_some_and(|c| c.text == tm_res::mui(36016));
         let suspended = r.cells.get("Status").is_some_and(|c| c.text == tm_res::mui(32212));
-        VRow { key, kind: VKind::Item, row_kind: r.kind, depth, expandable, expanded, cells, heat, icon, efficiency, suspended, pid: r.pid, hwnd: r.hwnd, members: r.members.clone(), package_group: r.package_group, session: r.session, startup: r.startup, app: r.app, service: r.service.clone(), name: name_of(r).to_string() }
+        VRow { key, kind: VKind::Item, row_kind: r.kind, depth, expandable, expanded, cells, heat, icon, efficiency, suspended, pid: r.pid, hwnd: r.hwnd, members: r.members.clone(), package_group: r.package_group, session: r.session, startup: r.startup, app: r.app, service: r.service.clone(), name: r.base_name.clone().unwrap_or_else(|| name_of(r).to_string()) }
     }
 
     /// The Status cell's glyph, its (light, dark) color, and the strings for its automation

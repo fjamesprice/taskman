@@ -75,6 +75,10 @@ pub struct Row {
     /// An App history entry's key (`apphistory::Entry::key`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub app: Option<u64>,
+    /// The Name text without the " (n)" count (`WAI+0x70`, the name the End task and
+    /// Efficiency mode confirmations show: observed 'Notepad.exe' on a "Notepad.exe (4)" row).
+    #[serde(skip)]
+    pub base_name: Option<String>,
     /// A service child row's service name (End task stops it, `QueueKillService`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub service: Option<String>,
@@ -536,8 +540,10 @@ fn push_node(c: &Ctx, node: &Node, out: &mut Vec<Row>) {
             .or_else(|| crate::names::service_host_name(root, &svcs))
             .unwrap_or_else(|| process_name(root));
         let n = if !wins.is_empty() { wins.len() } else { svcs.len() };
-        let name = if n > 1 { format!("{base} ({n})") } else { base };
-        out.push(process_row(c, root, node.group, 0, name));
+        let name = if n > 1 { format!("{base} ({n})") } else { base.clone() };
+        let mut row = process_row(c, root, node.group, 0, name);
+        row.base_name = Some(base);
+        out.push(row);
         for (hwnd, title) in wins {
             out.push(child_row(RowKind::Window, title, root.pid, Some(hwnd)));
         }
@@ -565,8 +571,9 @@ fn push_node(c: &Ctx, node: &Node, out: &mut Vec<Row>) {
         _ => base,
     };
     // "%1 (%2!d!)" (37023), only when there is more than one member.
-    let name = if members.len() > 1 { format!("{base} ({})", members.len()) } else { base };
+    let name = if members.len() > 1 { format!("{base} ({})", members.len()) } else { base.clone() };
     row.cells.insert("Name", Cell::text(name));
+    row.base_name = Some(base);
     row.cells.insert("Type", Cell::text(node.group.type_name()));
     // `_CalcProcessStatusAndResUsage` group status: only "Not responding" carries up; a
     // group of suspended or efficiency-mode members shows no status text (first elevated

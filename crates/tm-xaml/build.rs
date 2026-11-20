@@ -158,6 +158,9 @@ const FILTER: &[&str] = &[
     "Windows.UI.Xaml.Media.CompositionTarget",
     "Windows.UI.Xaml.Media.RenderingEventArgs",
     "Windows.UI.Xaml.Media.Brush",
+    "Windows.UI.Xaml.Media.ImageSource",
+    "Windows.UI.Xaml.Media.Imaging.SoftwareBitmapSource",
+    "Windows.UI.Xaml.Controls.Image",
     "Windows.UI.Xaml.Media.SolidColorBrush",
     // WinUI 2
     "Microsoft.UI.Xaml.Controls.NavigationView",

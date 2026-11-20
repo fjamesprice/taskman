@@ -24,6 +24,8 @@ features = [
     "Foundation_Numerics",
     "Graphics",
     "Graphics_DirectX",
+    "Graphics_Imaging",
+    "Storage_Streams",
     "UI",
     "UI_Composition",
     "UI_Core",
