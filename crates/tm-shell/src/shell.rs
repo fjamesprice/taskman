@@ -440,6 +440,9 @@ fn find<T: Interface>(root: &FrameworkElement, name: &str) -> Result<T> {
     root.FindName(&HSTRING::from(name))?.cast::<T>()
 }
 
+/// Set once the main window is on screen; startup errors before that get a message box.
+pub static WINDOW_SHOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Runs the shell until the window closes. Returns the process exit code.
 pub fn run(cfg: Config) -> Result<i32> {
     log!("shell start");
@@ -666,6 +669,7 @@ pub fn run(cfg: Config) -> Result<i32> {
         GetClientRect(hwnd, &mut rc)?;
         SetWindowPos(island, None, 0, 0, rc.right, rc.bottom, SWP_SHOWWINDOW | SWP_NOZORDER)?;
         let _ = ShowWindow(hwnd, cfg.show_cmd);
+        WINDOW_SHOWN.store(true, std::sync::atomic::Ordering::Relaxed);
         let _ = SetForegroundWindow(hwnd);
     }
     with_shell(|sh| {

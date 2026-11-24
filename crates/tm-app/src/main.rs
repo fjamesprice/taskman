@@ -64,6 +64,9 @@ fn main() {
         Err(e) => {
             tm_shell::log!("FAILED: {e:?} (0x{:08X}) {}", e.code().0, e.message());
             tm_shell::log::flush();
+            if !tm_shell::shell::WINDOW_SHOWN.load(std::sync::atomic::Ordering::Relaxed) {
+                startup_failed(&e);
+            }
             1
         }
     };
@@ -71,6 +74,32 @@ fn main() {
     tm_shell::log::flush();
     // Skip XAML teardown ordering issues at process exit.
     std::process::exit(code);
+}
+
+/// The shell failed before its window appeared; without this the process would just exit.
+fn startup_failed(e: &windows::core::Error) {
+    let text = if e.code() == tm_shell::mdd::E_WINUI_MISSING {
+        concat!(
+            "Task Manager needs the Microsoft.UI.Xaml 2.8 framework package (WinUI 2.8, x64), ",
+            "which is not installed for this user.\n\n",
+            "Install it from PowerShell or Command Prompt with:\n\n",
+            "winget install --id Microsoft.UI.Xaml.2.8 --exact\n\n",
+            "or download Microsoft.UI.Xaml.2.8.x64.appx from ",
+            "https://github.com/microsoft/microsoft-ui-xaml/releases and open it.\n\n",
+            "Task Manager runs on Windows 10 version 22H2 or Windows 11."
+        )
+        .to_string()
+    } else {
+        format!(
+            "Task Manager could not start: {} (0x{:08X}).\n\nIt runs on Windows 10 version 22H2 or \
+             Windows 11. Details are in taskman.log next to the exe.",
+            e.message(),
+            e.code().0
+        )
+    };
+    unsafe {
+        MessageBoxW(None, &HSTRING::from(text), &HSTRING::from(tm_res::mui(32420)), MB_OK | MB_ICONERROR);
+    }
 }
 
 /// `SingleInstance::CheckForOtherInstance`: if the mutex already exists, activate the running

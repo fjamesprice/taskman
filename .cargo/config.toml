@@ -1,0 +1,4 @@
+# Static CRT: no VCRUNTIME140.dll, which a clean Windows install lacks (the VC++ redistributable
+# installs it). The UCRT is linked statically too, so the exe imports only system DLLs.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
