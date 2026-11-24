@@ -456,8 +456,10 @@ pub fn run(cfg: Config) -> Result<i32> {
 
     if !mdd::has_package_identity() {
         mdd::add_winui()?;
+        mdd::check_island_compat();
     }
     let app = xamlapp::create_app()?;
+    log!("XAML application created");
     let manager = WindowsXamlManager::InitializeForCurrentThread()?;
     // App::OnLaunched 0x1400b571c: no automatic high-contrast text backplates.
     app.SetHighContrastAdjustment(tm_xaml::Windows::UI::Xaml::ApplicationHighContrastAdjustment::None)?;

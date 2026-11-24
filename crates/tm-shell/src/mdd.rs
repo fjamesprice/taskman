@@ -14,6 +14,8 @@
 //! to the module already loaded here. The DLL imports only system DLLs (no VCLibs).
 
 use crate::log;
+use core::ffi::c_void;
+use std::os::windows::ffi::OsStrExt;
 use windows::core::{w, Error, Result, HRESULT, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS};
 use windows::Win32::Security::PSID;
@@ -177,6 +179,164 @@ fn package_path(full_name: &str) -> Option<std::path::PathBuf> {
         }
         Some(String::from_utf16_lossy(&buf[..len as usize - 1]).into())
     }
+}
+
+/// Version 10.0.18226.0: Windows 10's Windows.UI.Xaml allows XAML Islands only for processes
+/// whose max tested version is at least this.
+const ISLANDS_MIN_VERSION: u64 = (10u64 << 48) | (18226u64 << 16);
+/// First 8 bytes of the Windows 10 supportedOS GUID {8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}, as
+/// the switchback context stores it.
+const WIN10_CONTEXT_GUID_LO: u64 = 0x4fe8_bfb3_8e0f_7a12;
+
+/// Windows 10 refuses XAML Islands ("WindowsXamlManager and DesktopWindowXamlSource are
+/// supported for apps targeting Windows version 10.0.18226.0 and later") while app-compat
+/// quirk 0x20072 (or 0x20106 on another path) is on. Read from the 19045 binaries:
+/// `CQuirksMode2::QuirkBlockXamlIslands` in Windows.UI.Xaml asks `QuirkIsEnabled`, and
+/// kernel32's `QuirkIsEnabledWorker` turns the quirk on when the switchback context in
+/// `PEB->pShimData` (+0x7E0) holds a max tested version (+0x18) below the quirk's version.
+/// CreateProcess writes that version from the manifest's `maxversiontested`, clamped to the
+/// OS version (`SbpCreateSwitchContext`, mode 2); without it, only the supportedOS major.minor
+/// (10.0.0.0) is stored.
+///
+/// This logs each layer, and on Windows 10 (19041-19045) where the context is present but its
+/// version is too low although the manifest declares a high enough one, writes the value
+/// kernel32 would have written. Only this process's memory changes, before XAML reads its
+/// quirks. `TM_NO_ISLAND_FIX` turns the write off; `TM_ISLAND_SIMULATE` first lowers the
+/// version to 10.0.0.0, to exercise the fix on another build.
+pub fn check_island_compat() {
+    unsafe {
+        let manifest_max = manifest_max_version_tested();
+        let build = os_build();
+        let quirks = quirk_fn();
+        let sb = switch_context();
+        if let Some(sb) = sb {
+            if std::env::var_os("TM_ISLAND_SIMULATE").is_some() {
+                write_version(sb, 10u64 << 48);
+            }
+        }
+        let rd = |sb: *mut u8, o: usize| std::ptr::read_unaligned(sb.add(o) as *const u64);
+        match sb {
+            Some(sb) => log!(
+                "island check: build {build}, manifest maxversiontested {}, switch context version {} guid {:#x}, quirks 0x20072={} 0x20106={}",
+                manifest_max.map(version_string).unwrap_or_else(|| "none".into()),
+                version_string(rd(sb, 0x18)),
+                rd(sb, 0x30),
+                quirks.map(|f| f(0x20072)).unwrap_or(-1),
+                quirks.map(|f| f(0x20106)).unwrap_or(-1),
+            ),
+            None => log!(
+                "island check: build {build}, manifest maxversiontested {}, no shim data (PEB->pShimData is null), quirks 0x20072={} 0x20106={}",
+                manifest_max.map(version_string).unwrap_or_else(|| "none".into()),
+                quirks.map(|f| f(0x20072)).unwrap_or(-1),
+                quirks.map(|f| f(0x20106)).unwrap_or(-1),
+            ),
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            let root: Vec<u16> = exe.components().take(2).collect::<std::path::PathBuf>().as_os_str().encode_wide().chain(Some(0)).collect();
+            // 2 removable, 3 fixed, 4 remote.
+            let ty = windows::Win32::Storage::FileSystem::GetDriveTypeW(PCWSTR(root.as_ptr()));
+            log!("island check: exe drive type {ty}");
+        }
+
+        let (Some(sb), Some(max)) = (sb, manifest_max) else { return };
+        let simulate = std::env::var_os("TM_ISLAND_SIMULATE").is_some();
+        if !(simulate || (19041..=19045).contains(&build))
+            || std::env::var_os("TM_NO_ISLAND_FIX").is_some()
+            || rd(sb, 0x30) != WIN10_CONTEXT_GUID_LO
+            || rd(sb, 0x18) >= ISLANDS_MIN_VERSION
+            || max < ISLANDS_MIN_VERSION
+        {
+            return;
+        }
+        let target = max.min((10u64 << 48) | ((build as u64) << 16));
+        if write_version(sb, target) {
+            log!(
+                "island check: switch context version set to {}, quirks now 0x20072={} 0x20106={}",
+                version_string(target),
+                quirks.map(|f| f(0x20072)).unwrap_or(-1),
+                quirks.map(|f| f(0x20106)).unwrap_or(-1),
+            );
+        } else {
+            log!("island check: switch context is not writable");
+        }
+    }
+}
+
+/// Highest `maxversiontested` in the process manifest (QueryActCtxW,
+/// CompatibilityInformationInActivationContext).
+unsafe fn manifest_max_version_tested() -> Option<u64> {
+    unsafe {
+        let k32 = GetModuleHandleW(w!("kernel32.dll")).ok()?;
+        let q = GetProcAddress(k32, windows::core::s!("QueryActCtxW"))?;
+        type QueryFn = unsafe extern "system" fn(u32, *mut c_void, *mut c_void, u32, *mut c_void, usize, *mut usize) -> i32;
+        let q: QueryFn = std::mem::transmute(q);
+        let mut buf = [0u64; 64];
+        let mut needed = 0usize;
+        // QUERY_ACTCTX_FLAG_USE_ACTIVE_ACTCTX; the main thread's active context is the process one.
+        if q(4, std::ptr::null_mut(), std::ptr::null_mut(), 6, buf.as_mut_ptr().cast(), 512, &mut needed) == 0 {
+            return None;
+        }
+        // { DWORD ElementCount; { GUID Id; DWORD Type; ULONGLONG MaxVersionTested }[] }, type 3
+        // is MAXVERSIONTESTED.
+        let bytes = std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), 512);
+        (0..(buf[0] as u32 as usize).min(15))
+            .map(|i| &bytes[8 + 32 * i..8 + 32 * (i + 1)])
+            .filter(|e| u32::from_le_bytes(e[16..20].try_into().unwrap()) == 3)
+            .map(|e| u64::from_le_bytes(e[24..32].try_into().unwrap()))
+            .max()
+    }
+}
+
+fn os_build() -> u32 {
+    // OSVERSIONINFOW: size, major, minor, build, platform, CSD version.
+    let mut v = [0u32; 5 + 64];
+    v[0] = std::mem::size_of_val(&v) as u32;
+    unsafe { tm_sys::nt::RtlGetVersion(v.as_mut_ptr().cast()) };
+    if v[1] == 10 { v[3] } else { 0 }
+}
+
+type QuirkFn = unsafe extern "system" fn(u32) -> i32;
+
+unsafe fn quirk_fn() -> Option<QuirkFn> {
+    unsafe {
+        let kb = GetModuleHandleW(w!("kernelbase.dll")).ok()?;
+        GetProcAddress(kb, windows::core::s!("QuirkIsEnabled")).map(|f| std::mem::transmute::<_, QuirkFn>(f))
+    }
+}
+
+/// `PEB->pShimData + 0x7E0` (x64 PEB offset 0x2D8).
+unsafe fn switch_context() -> Option<*mut u8> {
+    unsafe {
+        let mut pbi = [0usize; 6];
+        let mut ret = 0u32;
+        let st = tm_sys::nt::NtQueryInformationProcess(-1isize as *mut c_void, 0, pbi.as_mut_ptr().cast(), 48, &mut ret);
+        let peb = pbi[1] as *const u8;
+        if st < 0 || peb.is_null() {
+            return None;
+        }
+        let shim = *(peb.add(0x2D8) as *const *mut u8);
+        (!shim.is_null()).then(|| shim.add(0x7E0))
+    }
+}
+
+unsafe fn write_version(sb: *mut u8, v: u64) -> bool {
+    use windows::Win32::System::Memory::*;
+    unsafe {
+        let p = sb.add(0x18);
+        let mut mbi = MEMORY_BASIC_INFORMATION::default();
+        if VirtualQuery(Some(p as *const c_void), &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) == 0
+            || mbi.State != MEM_COMMIT
+            || (mbi.Protect.0 & (PAGE_READWRITE.0 | PAGE_EXECUTE_READWRITE.0)) == 0
+        {
+            return false;
+        }
+        std::ptr::write_unaligned(p as *mut u64, v);
+        true
+    }
+}
+
+fn version_string(v: u64) -> String {
+    format!("{}.{}.{}.{}", v >> 48, (v >> 32) & 0xFFFF, (v >> 16) & 0xFFFF, v & 0xFFFF)
 }
 
 fn sync_resources_pri(src: &std::path::Path) {
