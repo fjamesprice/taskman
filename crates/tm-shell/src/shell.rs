@@ -968,8 +968,16 @@ fn wire_shell(root: &FrameworkElement, nav: &NavigationView, filter: &TextBox, t
         Ok(())
     }))?;
     if let Ok(xr) = root.XamlRoot() {
-        let _ = xr.Changed(&TypedEventHandler::new(|_: Ref<XamlRoot>, _: Ref<XamlRootChangedEventArgs>| {
-            post(Ev::DpiChanged);
+        // Changed also fires on every size and visibility change of the island; only a new
+        // rasterization scale is a DPI change.
+        let scale = std::cell::Cell::new(xr.RasterizationScale().unwrap_or(0.0));
+        let _ = xr.Changed(&TypedEventHandler::new(move |x: Ref<XamlRoot>, _: Ref<XamlRootChangedEventArgs>| {
+            if let Some(x) = x.as_ref() {
+                let s = x.RasterizationScale()?;
+                if s != scale.replace(s) {
+                    post(Ev::DpiChanged);
+                }
+            }
             Ok(())
         }));
     }
@@ -2045,6 +2053,8 @@ impl Shell {
         self.update_filter_rect();
     }
 
+    /// The glass windows around the shown filter box (`update_title_layout` only calls this
+    /// while the box is shown).
     fn update_filter_rect(&self) {
         let Ok(fe) = self.filter.cast::<UIElement>() else { return };
         let Ok(t) = fe.TransformToVisual(None) else { return };
@@ -2787,7 +2797,9 @@ impl Shell {
                 }
                 self.title_icon_drawn = false;
                 self.invalidate_all();
-                self.update_filter_rect();
+                // Through the search UI state: on pages without the box, the collapsed box
+                // still reports its last place, and the glass must cover it.
+                self.update_title_layout();
             }
             Ev::RunNewTask => run_file_dialog(self.hwnd),
             Ev::PerfCopy => self.perf_copy(),
