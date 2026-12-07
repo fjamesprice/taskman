@@ -12,3 +12,6 @@ re/chartv/*.json
 re/chartv/*.log
 re/chartv/split.py
 re/chartv/xr-*.txt
+# Reverse-engineering notes and dumps stay local
+re/
+TASKMGR_RE.md
