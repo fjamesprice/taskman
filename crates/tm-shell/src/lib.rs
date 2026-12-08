@@ -5,6 +5,7 @@
 pub mod log;
 pub mod listview;
 
+pub mod affinity;
 pub mod chartv;
 pub mod data;
 pub mod duihost;

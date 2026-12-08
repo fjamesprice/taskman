@@ -174,6 +174,9 @@ pub struct RowContext {
     pub priority: Option<u32>,
     /// Details: the six Set priority items are greyed (`crate::priority::menu_greyed`).
     pub priority_greyed: bool,
+    /// Details: `GetSelectedProcessCount` counts more than one row, which greys Set affinity
+    /// (`WdcListView::OnMessage` 0x1400ce4d0).
+    pub multi_process: bool,
 }
 
 /// What menu 30213 needs about a startup item: its item type and its
@@ -361,7 +364,14 @@ pub fn details_row_state(id: u32, c: &RowContext) -> State {
     use item::*;
     let t = c.item_type;
     match id {
-        cmd::END_PROCESS | cmd::END_PROCESS_TREE | cmd::SET_AFFINITY | cmd::WAIT_CHAIN | cmd::UAC_VIRTUALIZATION => {
+        cmd::SET_AFFINITY => {
+            if t & KERNEL != 0 || c.multi_process {
+                State::DISABLED
+            } else {
+                State::SHOW
+            }
+        }
+        cmd::END_PROCESS | cmd::END_PROCESS_TREE | cmd::WAIT_CHAIN | cmd::UAC_VIRTUALIZATION => {
             if t & KERNEL != 0 {
                 State::DISABLED
             } else {
@@ -625,6 +635,7 @@ mod tests {
             has_window: false,
             priority: Some(30491),
             priority_greyed: item_type & item::KERNEL != 0,
+            multi_process: false,
         };
         let enabled = |c: &RowContext, id: u32| {
             let s = details_row_state(id, c);
@@ -647,5 +658,9 @@ mod tests {
             assert!(enabled(&notepad, id), "{id} on Notepad");
         }
         assert!(!enabled(&ctx(0, kernel), crate::priority::REALTIME));
+        // several rows: Set affinity greyed, the rest as for one
+        let several = RowContext { multi_process: true, ..ctx(13360, item::PROCESS) };
+        assert!(!enabled(&several, cmd::SET_AFFINITY));
+        assert!(enabled(&several, cmd::END_PROCESS));
     }
 }

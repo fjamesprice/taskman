@@ -218,7 +218,26 @@ enum Ev {
     EcoModeDialogDone(bool),
     /// The Set priority confirmation closed: Change priority (`pending_priority`) or not.
     PriorityDone(bool),
+    /// A Processor affinity check box was clicked: its index (0 is All Processors).
+    AffinityClick(usize),
+    /// The Processor affinity group dropdown picked another group.
+    AffinityGroup,
+    /// The Processor affinity dialog closed: OK (0x7765 on the Details selection) or not.
+    AffinityDone(bool),
     Rendering,
+}
+
+/// The open Processor affinity dialog (`AffinityDialogViewModel`): its model, the panel whose
+/// third child is the check box list, the boxes, the group dropdown, its ScrollViewer and the
+/// offset to put it at once it is open.
+struct AffinityDialog {
+    model: crate::affinity::Model,
+    dlg: tm_xaml::Windows::UI::Xaml::Controls::ContentDialog,
+    panel: Panel,
+    boxes: Vec<tm_xaml::Windows::UI::Xaml::Controls::CheckBox>,
+    combo: tm_xaml::Windows::UI::Xaml::Controls::ComboBox,
+    scroll: ScrollViewer,
+    restore: Option<f64>,
 }
 
 /// The window as it was before the Performance page's summary view (`WdcMonitor` +0x1ec and
@@ -378,6 +397,11 @@ struct Shell {
     eco_hide: bool,
     /// The open Efficiency mode confirmation: its page and its check box.
     eco_dialog: Option<(PageId, tm_xaml::Windows::UI::Xaml::Controls::CheckBox)>,
+    /// The open Processor affinity dialog.
+    affinity_dialog: Option<AffinityDialog>,
+    /// Where the last Processor affinity dialog's list was scrolled to: the original shows one
+    /// dialog instance every time, so the next opening keeps the offset (observed).
+    affinity_scroll: f64,
     filter_focused: bool,
     /// The navigation view is in Minimal mode (window narrower than 540 DIPs).
     minimal: bool,
@@ -435,6 +459,10 @@ fn post(ev: Ev) {
         }
     }
 }
+
+/// `WdcDataMonitor::InfoFind` 0x14002a2d0 for a key the monitor doesn't have:
+/// HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND).
+const INFO_FIND_MISSING: i32 = 0x8007_0002u32 as i32;
 
 fn find<T: Interface>(root: &FrameworkElement, name: &str) -> Result<T> {
     root.FindName(&HSTRING::from(name))?.cast::<T>()
@@ -639,6 +667,8 @@ pub fn run(cfg: Config) -> Result<i32> {
         eco: crate::ecomode::EcoMode::new(crate::ecomode::deny_list(eco_deny)),
         eco_hide,
         eco_dialog: None,
+        affinity_dialog: None,
+        affinity_scroll: 0.0,
         filter_focused: false,
         minimal: false,
         search_expanded: false,
@@ -2565,6 +2595,15 @@ impl Shell {
             }
             Ev::List(e) => self.on_list(e),
             Ev::DialogLayout => {
+                // the Processor affinity dialog opens where the last one was scrolled to, once its
+                // list has been measured (the card's SizeChanged; at Opened it has no extent yet)
+                if let Some(a) = self.affinity_dialog.as_mut() {
+                    if let Some(y) = a.restore.filter(|_| a.scroll.ExtentHeight().unwrap_or(0.0) > 0.0) {
+                        a.restore = None;
+                        let v = windows::Foundation::PropertyValue::CreateDouble(y).ok().and_then(|v| v.cast::<windows::Foundation::IReference<f64>>().ok());
+                        let _ = a.scroll.ChangeViewWithOptionalAnimation(None, v.as_ref(), None, true);
+                    }
+                }
                 // Hole in the list window where the dialog's card is. At Opened the card has
                 // no size yet; its SizeChanged comes back here once it has one.
                 let card = self.open_dialog.as_ref().and_then(|d| d.cast::<tm_xaml::Windows::UI::Xaml::DependencyObject>().ok()).and_then(|d| find_descendant(&d, "BackgroundElement"));
@@ -2637,6 +2676,9 @@ impl Shell {
             }
             Ev::DetailsEndConfirmed => self.details_end_run(),
             Ev::PriorityDone(ok) => self.details_priority_run(ok),
+            Ev::AffinityClick(i) => self.affinity_click(i),
+            Ev::AffinityGroup => self.affinity_group(),
+            Ev::AffinityDone(ok) => self.affinity_done(ok),
             Ev::EcoModeDialogDone(ok) => {
                 let Some((p, cb)) = self.eco_dialog.take() else { return };
                 // the box is bound two-way to HideEcoModeDialog, so Cancel keeps its state too
@@ -3039,6 +3081,7 @@ impl Shell {
             has_window: false,
             priority,
             priority_greyed: crate::priority::menu_greyed(&count, pid),
+            multi_process: count.normal + count.suspended + count.missing > 1,
         };
         let id = if t & menus::item::RESTARTABLE != 0 { 30218 } else { 30200 };
         let Some(menu) = tm_res::menu(id) else { return };
@@ -3071,6 +3114,7 @@ impl Shell {
             cmd::RESTART if self.item_type(tm_model::views::RowKind::Process, Some(pid), None) & menus::item::PROCESS != 0 => self.end_processes(&[pid], true),
             cmd::EFFICIENCY_MODE => self.efficiency_mode(PageId::Details),
             crate::priority::REALTIME..=crate::priority::LOW => self.details_priority(c),
+            cmd::SET_AFFINITY => self.details_affinity(),
             _ => log!("command {c} is not implemented yet (phase 6)"),
         }
     }
@@ -3151,6 +3195,154 @@ impl Shell {
     /// other than E_FAIL.
     fn priority_error(&mut self, hr: i32) {
         log!("set priority failed: {hr:#x}");
+        if hr != crate::endtask::E_FAIL {
+            self.on_end_task_event(1, hr);
+        }
+    }
+
+    /// Set affinity (30410: 0x7762 on the first selected row; the menu greys it for more than
+    /// one, `crate::affinity`): nothing without a row; a row the snapshot lacks is `InfoFind`'s
+    /// error; an open or `GetCurrentAffinity` error shows unless it is E_FAIL; otherwise the
+    /// ProcessorAffinityDialog with the process's group and mask (`LoadProcessAffinityInfo`,
+    /// `InitAffinityDiag`, `DialogView::ShowDialog`).
+    fn details_affinity(&mut self) {
+        if self.affinity_dialog.is_some() {
+            return;
+        }
+        let pids = self.details().map(|l| l.selected_pids()).unwrap_or_default();
+        let Some(&pid) = pids.first() else { return };
+        let Some((ct, name)) = self.data.as_ref().and_then(|d| d.snap.processes.iter().find(|q| q.pid == pid)).map(|q| (q.create_time, q.name.clone())) else {
+            return self.affinity_error(INFO_FIND_MISSING);
+        };
+        let model = match crate::affinity::open(pid, ct, &name) {
+            Ok(Some(m)) => m,
+            Ok(None) => return,
+            Err(hr) => return self.affinity_error(hr),
+        };
+        let r = (|| -> Result<()> {
+            use tm_xaml::Windows::UI::Xaml::Controls::{ComboBox, ContentDialog, SelectionChangedEventHandler, TextBlock};
+            let dlg: ContentDialog = XamlReader::Load(&HSTRING::from(tm_res::localize(tm_res::xaml::AFFINITY_DIALOG)))?.cast()?;
+            let fe = dlg.cast::<FrameworkElement>()?;
+            let text: TextBlock = find(&fe, "DialogPage_ProcAffinityDialogDescription")?;
+            text.SetText(&HSTRING::from(model.description()))?;
+            let panel: Panel = find(&fe, "AffinityPanel")?;
+            // `ShowGroup`: the group dropdown only with more than one processor group
+            let combo: ComboBox = find(&fe, "processGroupDropdown")?;
+            if model.show_group {
+                let items = combo.Items()?;
+                for g in &model.groups {
+                    items.Append(&windows::Foundation::PropertyValue::CreateString(&HSTRING::from(g.1.as_str()))?)?;
+                }
+                combo.SetSelectedIndex(model.shown as i32)?;
+                combo.cast::<UIElement>()?.SetVisibility(Visibility::Visible)?;
+                combo.SelectionChanged(&SelectionChangedEventHandler::new(|_, _| {
+                    post(Ev::AffinityGroup);
+                    Ok(())
+                }))?;
+            }
+            dlg.cast::<UIElement>()?.SetXamlRoot(&self.root.XamlRoot()?)?;
+            fe.SetRequestedTheme(element_theme(self.mode))?;
+            let scroll: ScrollViewer = dlg.Content()?.cast()?;
+            let restore = (self.affinity_scroll > 0.0).then_some(self.affinity_scroll);
+            self.affinity_dialog = Some(AffinityDialog { model, dlg: dlg.clone(), panel, boxes: Vec::new(), combo, scroll, restore });
+            self.affinity_fill()?;
+            self.watch_dialog(&dlg)?;
+            let op = dlg.ShowAsync()?;
+            op.SetCompleted(&windows_future::AsyncOperationCompletedHandler::new(|op: Ref<windows_future::IAsyncOperation<tm_xaml::Windows::UI::Xaml::Controls::ContentDialogResult>>, _| {
+                let ok = op.as_ref().and_then(|o| o.GetResults().ok()) == Some(tm_xaml::Windows::UI::Xaml::Controls::ContentDialogResult::Primary);
+                post(Ev::DialogClosed);
+                post(Ev::AffinityDone(ok));
+                Ok(())
+            }))?;
+            Ok(())
+        })();
+        if let Err(e) = r {
+            log!("processor affinity dialog failed: {e:?}");
+            self.affinity_dialog = None;
+        }
+    }
+
+    /// Puts the model's check boxes in the dialog, then sets OK (`IsPrimaryButtonEnabled`). The
+    /// original sets a new `ProcessorList` after every click, so its list makes new boxes and
+    /// the focus leaves them (observed: to OK, or to Cancel while OK is off); the clone parses
+    /// a new panel of boxes in one `XamlReader::Load` and puts it in the old one's place.
+    fn affinity_fill(&mut self) -> Result<()> {
+        use tm_xaml::Windows::UI::Xaml::Controls::CheckBox;
+        let Some(a) = self.affinity_dialog.as_mut() else { return Ok(()) };
+        let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
+        let mut src = String::from(r#"<StackPanel xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation">"#);
+        for (name, on) in a.model.boxes() {
+            // observed: 12 px below the description and between the boxes; the text is a
+            // TextBlock of its own (in the UIA control view, as the original's)
+            src.push_str(&format!(r#"<CheckBox IsChecked="{}" Margin="0,12,0,0"><TextBlock Text="{}" /></CheckBox>"#, if on { "True" } else { "False" }, esc(&name)));
+        }
+        src.push_str("</StackPanel>");
+        let list: Panel = XamlReader::Load(&HSTRING::from(src))?.cast()?;
+        let children = list.Children()?;
+        a.boxes.clear();
+        for i in 0..children.Size()? {
+            let cb: CheckBox = children.GetAt(i)?.cast()?;
+            let index = i as usize;
+            cb.Click(&RoutedEventHandler::new(move |_, _| {
+                post(Ev::AffinityClick(index));
+                Ok(())
+            }))?;
+            a.boxes.push(cb);
+        }
+        a.panel.Children()?.SetAt(2, &list.cast::<UIElement>()?)?;
+        a.dlg.SetIsPrimaryButtonEnabled(a.model.ok)?;
+        Ok(())
+    }
+
+    /// `DialogPage_AffinityCheckboxClicked`: the box's new state into the model, then the boxes
+    /// and OK again.
+    fn affinity_click(&mut self, index: usize) {
+        let Some(a) = self.affinity_dialog.as_mut() else { return };
+        let Some(checked) = a.boxes.get(index).map(|b| b.IsChecked().ok().and_then(|v| v.Value().ok()).unwrap_or(false)) else { return };
+        a.model.click(index, checked);
+        if let Err(e) = self.affinity_fill() {
+            log!("processor affinity boxes failed: {e:?}");
+        }
+    }
+
+    /// `DialogPage_ProcessorGroupSelected`: `SelectedGroupIndex`, then `UpdateProcessorList`.
+    fn affinity_group(&mut self) {
+        let Some(a) = self.affinity_dialog.as_mut() else { return };
+        let Ok(i) = a.combo.SelectedIndex() else { return };
+        if i < 0 {
+            return;
+        }
+        a.model.select_group(i as usize);
+        if let Err(e) = self.affinity_fill() {
+            log!("processor affinity boxes failed: {e:?}");
+        }
+    }
+
+    /// The dialog closed. On OK, `ExecuteCommand(0x7765)`: each selected Details row in list
+    /// order gets the selection (`WdcProcessMonitor::SetAffinity`), and the first error stops
+    /// it and shows unless it is E_FAIL. The Details list shows no affinity, so nothing refreshes.
+    fn affinity_done(&mut self, ok: bool) {
+        let Some(a) = self.affinity_dialog.take() else { return };
+        self.affinity_scroll = a.scroll.VerticalOffset().unwrap_or(0.0);
+        if !ok {
+            return;
+        }
+        let mask = a.model.selection;
+        for pid in self.details().map(|l| l.selected_pids()).unwrap_or_default() {
+            let Some(ct) = self.data.as_ref().and_then(|d| d.snap.processes.iter().find(|q| q.pid == pid)).map(|q| q.create_time) else {
+                return self.affinity_error(INFO_FIND_MISSING);
+            };
+            match crate::affinity::apply(pid, ct, mask) {
+                Ok(()) => log!("affinity {mask:#x} for {pid}"),
+                Err(hr) => return self.affinity_error(hr),
+            }
+        }
+    }
+
+    /// `WdcListView::OnCommand`: `TmShowErrorMessage(.., 37231, hr)` for an error other than
+    /// E_FAIL.
+    fn affinity_error(&mut self, hr: i32) {
+        log!("set affinity failed: {hr:#x}");
         if hr != crate::endtask::E_FAIL {
             self.on_end_task_event(1, hr);
         }
@@ -3267,6 +3459,7 @@ impl Shell {
             has_window: sel.pid.is_some_and(|pid| self.data.as_ref().is_some_and(|d| tm_model::views::task_manager_windows(&d.snap.windows).contains_key(&pid))),
             priority: None,
             priority_greyed: false,
+            multi_process: false,
         };
         let id = match sel.kind {
             tm_model::views::RowKind::Window => 30209,

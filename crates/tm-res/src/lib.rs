@@ -135,6 +135,7 @@ pub mod xaml {
     pub const STYLES: &str = include_str!("../xaml/Styles.xaml");
     pub const SELECT_COLUMNS: &str = include_str!("../xaml/SelectColumnsDialog.xaml");
     pub const ECO_MODE_DIALOG: &str = include_str!("../xaml/EcoModeDialog.xaml");
+    pub const AFFINITY_DIALOG: &str = include_str!("../xaml/AffinityDialog.xaml");
 }
 
 /// Keys used in a XAML source that are missing from the string table.

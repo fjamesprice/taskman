@@ -1,0 +1,26 @@
+<!-- Processor affinity (DialogsPage.xbf, re\xbf\14-DialogPage.txt: DialogPage_ProcAffinityDialog /
+     ProcessorAffinityDialog, ...Title, ...Description, processGroupDropdown, DialogScrollViewerStyle).
+     Observed with UI Automation: the title TextBlock, then an unnamed ScrollViewer holding the
+     description TextBlock and the check boxes (no names, each with a TextBlock in the control view),
+     12 px apart, showing All Processors and five processors (290 px); no group dropdown with one
+     processor group. The description and the boxes are set in code (tm-shell affinity.rs and
+     shell.rs). -->
+<ContentDialog xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+               xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+               x:Name="ProcessorAffinityDialog"
+               PrimaryButtonText="@{DialogPage_ProcAffinityDialog/PrimaryButtonText}"
+               CloseButtonText="@{DialogPage_ProcAffinityDialog/CloseButtonText}"
+               DefaultButton="Primary">
+  <ContentDialog.Title>
+    <TextBlock x:Name="DialogPage_ProcAffinityDialogTitle" Text="@{DialogPage_ProcAffinityDialogTitle/Text}" TextWrapping="Wrap" />
+  </ContentDialog.Title>
+  <!-- observed: the ScrollViewer spans the card (its scroll bar at the card's edge), the text and
+       boxes 24 px in -->
+  <ScrollViewer VerticalScrollBarVisibility="Auto" MaxHeight="290" Margin="-24,0,-24,0" Padding="24,0,24,0">
+    <StackPanel x:Name="AffinityPanel">
+      <TextBlock x:Name="DialogPage_ProcAffinityDialogDescription" TextWrapping="Wrap" />
+      <ComboBox x:Name="processGroupDropdown" Visibility="Collapsed" Margin="0,12,0,0" MinWidth="120" />
+      <StackPanel x:Name="ProcessorList" />
+    </StackPanel>
+  </ScrollViewer>
+</ContentDialog>

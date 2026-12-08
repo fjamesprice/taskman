@@ -383,16 +383,26 @@ pub fn confirm_text(cmd: u32, count: usize, critical: bool, name: &str) -> Optio
 /// denied without administrator rights is "Access denied." with 37244 (37296 when
 /// Administrator Protection is on); anything else is "The operation could not be completed."
 /// with 37226 for E_INVALIDARG or the system's message. None when the system has no message
-/// (the original shows nothing then).
+/// (the original shows nothing then). The body goes through `dialog_body`.
 pub fn error_text(hr: i32, admin: bool, shadow_admin: bool) -> Option<(String, String)> {
     let m = tm_res::mui;
     if hr == E_ACCESSDENIED && !admin {
-        return Some((m(37245).into(), m(if shadow_admin { 37296 } else { 37244 }).into()));
+        return Some((m(37245).into(), dialog_body(m(if shadow_admin { 37296 } else { 37244 }).into())));
     }
     if hr == E_INVALIDARG {
-        return Some((m(37225).into(), m(37226).into()));
+        return Some((m(37225).into(), dialog_body(m(37226).into())));
     }
-    system_message(hr).map(|b| (m(37225).into(), b))
+    system_message(hr).map(|b| (m(37225).into(), dialog_body(b)))
+}
+
+/// `ErrorDialog::LoadErrorMsg`'s coroutine 0x1401ebac0: a body of two or more characters ending
+/// in '\n' loses its last two, so a system message's "\r\n" doesn't show as an empty line.
+fn dialog_body(mut s: String) -> String {
+    if s.encode_utf16().count() > 1 && s.ends_with('\n') {
+        s.pop();
+        s.pop();
+    }
+    s
 }
 
 /// `FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM, hr, LANG_USER_DEFAULT)` into 260 characters.
@@ -557,7 +567,7 @@ mod tests {
         assert!(error_text(E_ACCESSDENIED, false, true).unwrap().1.contains("'Run as administrator'"));
         let (t, b) = error_text(E_ACCESSDENIED, true, false).unwrap();
         assert_eq!(t, "The operation could not be completed.");
-        assert!(b.starts_with("Access is denied."), "{b:?}");
+        assert_eq!(b, "Access is denied.", "the system message without its line break");
         assert_eq!(error_text(E_INVALIDARG, true, false).unwrap().1, "The operation is not valid for this process.");
         assert!(error_text(0x8000_FFFFu32 as i32 ^ 0x0F00_0000, true, false).is_none());
     }
