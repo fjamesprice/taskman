@@ -1,0 +1,36 @@
+<!-- Memory dump progress and result (DialogsPage.xbf, re\xbf\14-DialogPage.txt: DialogPage_LKDDialog /
+     LiveKernelDumpDialog, DialogPage_LKD_Dialog_Title, DialogPage_LKD_Dialog_Description,
+     DialogPage_LKD_CopyPathButton with a "Segoe Fluent Icons" U+E8C8 glyph, an indeterminate muxc
+     ProgressBar). Observed with UI Automation (window 860 x 676 at 100 %): the title TextBlock, then an
+     unnamed ScrollViewer across the card holding the description and, 12 px right of it, the 30 px Copy
+     path button as tall as the text (the glyph a 20 x 20 TextBlock, centered; no border in the pixels,
+     the ink 6 px from its left edge); the bar 18 px below the
+     text, 3 px tall. Texts, buttons and what shows are set in code (tm-shell dump.rs `look`). -->
+<ContentDialog xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+               xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+               xmlns:muxc="using:Microsoft.UI.Xaml.Controls"
+               x:Name="LiveKernelDumpDialog"
+               DefaultButton="Primary">
+  <ContentDialog.Title>
+    <TextBlock x:Name="DialogPage_LKD_Dialog_Title" TextWrapping="Wrap" />
+  </ContentDialog.Title>
+  <ScrollViewer VerticalScrollBarVisibility="Auto" Margin="-24,0,-24,0" Padding="24,0,24,0">
+    <StackPanel x:Name="DumpPanel">
+      <Grid>
+        <Grid.ColumnDefinitions>
+          <ColumnDefinition Width="*" />
+          <ColumnDefinition Width="Auto" />
+        </Grid.ColumnDefinitions>
+        <TextBlock x:Name="DialogPage_LKD_Dialog_Description" TextWrapping="Wrap" />
+        <Button x:Name="DialogPage_LKD_CopyPathButton" Grid.Column="1" Margin="12,0,0,0" Padding="5,0,5,0"
+                BorderThickness="0" VerticalAlignment="Stretch"
+                AutomationProperties.Name="@{DialogPage_LKD_CopyPathButton/[using:Windows.UI.Xaml.Automation]AutomationProperties/Name}"
+                ToolTipService.ToolTip="@{DialogPage_LKD_CopyPathButton/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip}">
+          <TextBlock FontFamily="Segoe Fluent Icons" FontSize="20" Text="&#xE8C8;" />
+        </Button>
+      </Grid>
+      <!-- no x:Name: the original's bar has no AutomationId (code takes DumpPanel's second child) -->
+      <muxc:ProgressBar IsIndeterminate="True" Margin="0,18,0,0" />
+    </StackPanel>
+  </ScrollViewer>
+</ContentDialog>

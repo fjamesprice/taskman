@@ -51,6 +51,9 @@ pub mod cmd {
     pub const MINIMIZE: u32 = 30496;
     pub const MAXIMIZE: u32 = 30497;
     pub const LIVE_DUMP_MENU: u32 = 30534;
+    pub const FULL_LIVE_DUMP: u32 = 30512;
+    pub const KERNEL_STACKS_DUMP: u32 = 30513;
+    pub const LIVE_DUMP_SETTINGS: u32 = 30514;
     pub const RESOURCE_MENU: u32 = 30531;
     pub const PROVIDE_FEEDBACK: u32 = 44008;
     pub const CREATE_MEMORY_DUMP: u32 = 48064;
@@ -321,7 +324,7 @@ pub fn processes_row_state(id: u32, c: &RowContext) -> State {
             }
         }
         cmd::DEBUG | cmd::CREATE_DUMP_OLD | cmd::CREATE_MEMORY_DUMP => {
-            if id == cmd::CREATE_DUMP_OLD || (id == cmd::DEBUG && !debugger_installed()) {
+            if id == cmd::CREATE_DUMP_OLD || (id == cmd::DEBUG && !crate::dump::debugger_installed()) {
                 return State::HIDE;
             }
             if t & KERNEL != 0 && c.pid == Some(4) {
@@ -341,6 +344,9 @@ pub fn processes_row_state(id: u32, c: &RowContext) -> State {
             }
         }
         cmd::PROVIDE_FEEDBACK => s.enable = feedback_hub_installed(),
+        // `_FixPopupMenu` 0x1400e40b0: the live dump submenu greyed while
+        // `GetLKDEnableStateInRegistry` says full live kernel reports are off
+        cmd::LIVE_DUMP_MENU if crate::dump::live_reports_off() => return State::DISABLED,
         cmd::RESOURCE_FIRST..=cmd::RESOURCE_LAST => {
             let which = ((id - cmd::RESOURCE_FIRST) / 2) as usize;
             let percents = (id - cmd::RESOURCE_FIRST) % 2 == 0;
@@ -400,25 +406,6 @@ pub fn processes_submenu_shown(id: u32, c: &RowContext) -> bool {
     }
 }
 
-/// `RunTimeSettings::IsDebuggerInstalled`: AeDebug has a Debugger value.
-fn debugger_installed() -> bool {
-    use windows::Win32::System::Registry::*;
-    let mut size = 0u32;
-    unsafe {
-        RegGetValueW(
-            HKEY_LOCAL_MACHINE,
-            windows::core::w!(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\AeDebug"),
-            windows::core::w!("Debugger"),
-            RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ,
-            None,
-            None,
-            Some(&mut size),
-        )
-        .is_ok()
-            && size > 2
-    }
-}
-
 /// `RunTimeSettings::IsFeedbackHubInstalled`: the Feedback Hub package is registered.
 fn feedback_hub_installed() -> bool {
     let mut len = 0u32;
@@ -456,7 +443,13 @@ pub fn build(item: &MenuItem, state: &dyn Fn(u32) -> State, submenu: &dyn Fn(u32
                     continue;
                 }
                 let sub = build(c, state, submenu, &[]);
-                let _ = AppendMenuW(m, MF_POPUP, sub.0 as usize, &text);
+                // a submenu's own state can grey it (the live dump submenu, by position in the
+                // original: EnableMenuItem(MF_BYPOSITION | MF_GRAYED))
+                let mut f = MF_POPUP;
+                if c.id != 0 && !state(c.id).enable {
+                    f |= MF_GRAYED;
+                }
+                let _ = AppendMenuW(m, f, sub.0 as usize, &text);
                 last_sep = false;
                 continue;
             }

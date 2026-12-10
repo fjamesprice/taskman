@@ -136,6 +136,7 @@ pub mod xaml {
     pub const SELECT_COLUMNS: &str = include_str!("../xaml/SelectColumnsDialog.xaml");
     pub const ECO_MODE_DIALOG: &str = include_str!("../xaml/EcoModeDialog.xaml");
     pub const AFFINITY_DIALOG: &str = include_str!("../xaml/AffinityDialog.xaml");
+    pub const LIVE_KERNEL_DUMP_DIALOG: &str = include_str!("../xaml/LiveKernelDumpDialog.xaml");
 }
 
 /// Keys used in a XAML source that are missing from the string table.
@@ -184,6 +185,8 @@ mod tests {
             xaml::SETTINGS,
             xaml::SELECT_COLUMNS,
             xaml::ECO_MODE_DIALOG,
+            xaml::AFFINITY_DIALOG,
+            xaml::LIVE_KERNEL_DUMP_DIALOG,
         ] {
             assert_eq!(missing_keys(src), Vec::<String>::new());
             assert!(!localize(src).contains("@{"));

@@ -8,6 +8,7 @@ pub mod listview;
 pub mod affinity;
 pub mod chartv;
 pub mod data;
+pub mod dump;
 pub mod duihost;
 pub mod ecomode;
 pub mod endtask;

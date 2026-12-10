@@ -224,7 +224,39 @@ enum Ev {
     AffinityGroup,
     /// The Processor affinity dialog closed: OK (0x7765 on the Details selection) or not.
     AffinityDone(bool),
+    /// The memory dump dialog of dump job `.0` opened.
+    DumpDialogOpened(u32),
+    /// It closed with this ContentDialogResult (0 none, 1 primary, 2 secondary).
+    DumpDialogClosed(u32, i32),
+    /// Its Copy path button.
+    DumpCopyPath,
+    /// Change memory dump settings: focus the dump options once Settings shows.
+    FocusDumpSettings,
     Rendering,
+}
+
+/// The open memory dump dialog (`LiveKernelDumpDialog`) and the parts `dump::look` sets.
+struct DumpDialog {
+    dlg: tm_xaml::Windows::UI::Xaml::Controls::ContentDialog,
+    title: tm_xaml::Windows::UI::Xaml::Controls::TextBlock,
+    description: tm_xaml::Windows::UI::Xaml::Controls::TextBlock,
+    copy: UIElement,
+    progress: UIElement,
+}
+
+impl DumpDialog {
+    /// The bindings of the original's dialog: title, text, the buttons (an empty primary text
+    /// hides that button), the Copy path button and the bar.
+    fn apply(&self, l: &crate::dump::Look) -> Result<()> {
+        self.title.SetText(&HSTRING::from(l.title.as_str()))?;
+        self.description.SetText(&HSTRING::from(l.description.as_str()))?;
+        self.dlg.SetPrimaryButtonText(&HSTRING::from(l.primary.as_deref().unwrap_or("")))?;
+        self.dlg.SetSecondaryButtonText(&HSTRING::from(l.secondary.as_str()))?;
+        let vis = |on: bool| if on { Visibility::Visible } else { Visibility::Collapsed };
+        self.copy.SetVisibility(vis(l.copy_path))?;
+        self.progress.SetVisibility(vis(l.progress))?;
+        Ok(())
+    }
 }
 
 /// The open Processor affinity dialog (`AffinityDialogViewModel`): its model, the panel whose
@@ -399,6 +431,9 @@ struct Shell {
     eco_dialog: Option<(PageId, tm_xaml::Windows::UI::Xaml::Controls::CheckBox)>,
     /// The open Processor affinity dialog.
     affinity_dialog: Option<AffinityDialog>,
+    /// The running Create memory dump file or live kernel dump command, and its open dialog.
+    dump_job: Option<crate::dump::Job>,
+    dump_dialog: Option<DumpDialog>,
     /// Where the last Processor affinity dialog's list was scrolled to: the original shows one
     /// dialog instance every time, so the next opening keeps the offset (observed).
     affinity_scroll: f64,
@@ -603,7 +638,7 @@ pub fn run(cfg: Config) -> Result<i32> {
     let eco_hide = !settings.get_bool(keys::SHOW_ECO_MODE_DIALOG).unwrap_or(true);
     tm_data::apphistory::set_show_all(settings.get_bool(keys::APP_HISTORY_SHOW_ALL).unwrap_or(true));
     tm_data::apphistory::set_last_reset(settings.get_u64(keys::APP_HISTORY_LAST_RESET).unwrap_or(0));
-    // observed defaults: only "Abort if insufficient memory" is checked (the options are phase 7)
+    // observed defaults: only "Abort if insufficient memory" is checked (dump::lkd_options)
     for (name, on) in [("LkdAbortIfMemoryInsufficient", true), ("LkdCaptureHypervisorPages", false), ("LkdIncludeNonEssentialPages", false), ("LkdCaptureUserPages", false)] {
         settings_vm.set_bool(name, on);
     }
@@ -668,6 +703,8 @@ pub fn run(cfg: Config) -> Result<i32> {
         eco_hide,
         eco_dialog: None,
         affinity_dialog: None,
+        dump_job: None,
+        dump_dialog: None,
         affinity_scroll: 0.0,
         filter_focused: false,
         minimal: false,
@@ -2364,6 +2401,10 @@ impl Shell {
                 self.settings.set_bool(keys::SHOW_ECO_MODE_DIALOG, on);
                 self.eco_hide = !on;
             }
+            "LkdAbortIfMemoryInsufficient" | "LkdCaptureHypervisorPages" | "LkdIncludeNonEssentialPages" | "LkdCaptureUserPages" => {
+                // `FUN_1401dd360`..`FUN_1401dd480`: what the next live kernel dump asks for
+                crate::dump::set_lkd_option(name, vm::as_bool(v).unwrap_or(false));
+            }
             _ => {}
         }
         self.save_settings();
@@ -2635,6 +2676,30 @@ impl Shell {
                     l.set_hole(None);
                 }
             }
+            Ev::DumpDialogOpened(id) => {
+                let ui = match self.dump_job.as_mut() {
+                    Some(j) if j.id == id => j.opened(),
+                    _ => Vec::new(),
+                };
+                self.dump_ui(ui);
+            }
+            Ev::DumpDialogClosed(id, result) => {
+                if self.dump_job.as_ref().is_some_and(|j| j.id == id) {
+                    self.dump_dialog = None;
+                    let ui = self.dump_job.as_mut().map(|j| j.closed(result)).unwrap_or_default();
+                    self.dump_ui(ui);
+                }
+            }
+            Ev::DumpCopyPath => {
+                // the Copy path button (0x14026eb3c): the bare path
+                if let Some(j) = &self.dump_job {
+                    let text: Vec<u16> = j.path.encode_utf16().chain([0]).collect();
+                    if let Err(e) = set_clipboard_text(self.hwnd, &text) {
+                        log!("copy path: {e}");
+                    }
+                }
+            }
+            Ev::FocusDumpSettings => self.focus_dump_settings(),
             Ev::ColumnsDialogDone(ok) => {
                 if let Some(l) = self.cur_list() {
                     l.set_hole(None);
@@ -3115,6 +3180,10 @@ impl Shell {
             cmd::EFFICIENCY_MODE => self.efficiency_mode(PageId::Details),
             crate::priority::REALTIME..=crate::priority::LOW => self.details_priority(c),
             cmd::SET_AFFINITY => self.details_affinity(),
+            cmd::DEBUG => self.debug_process(PageId::Details),
+            cmd::CREATE_MEMORY_DUMP | cmd::CREATE_DUMP_OLD => self.create_dump(PageId::Details),
+            cmd::FULL_LIVE_DUMP | cmd::KERNEL_STACKS_DUMP => self.live_dump(c == cmd::KERNEL_STACKS_DUMP),
+            cmd::LIVE_DUMP_SETTINGS => self.dump_settings(),
             _ => log!("command {c} is not implemented yet (phase 6)"),
         }
     }
@@ -3962,6 +4031,190 @@ impl Shell {
         }
     }
 
+    /// The process Debug and Create memory dump file act on: Processes and Users, the selected
+    /// process row (`InfoFind`; without one nothing happens); Details, the selected row
+    /// (`GetSelectedItem`). (PID, create time, image name, packaged: an immersive process or
+    /// broker, WAI+0x4C8 & 0x300000 on Processes, WPI+0x760 on Details.)
+    fn dump_target(&mut self, p: PageId) -> Option<(u32, i64, String, bool)> {
+        let snap = self.data.as_ref()?.snap.clone();
+        let pid = if p == PageId::Details {
+            *self.details()?.selected_pids().first()?
+        } else {
+            let sel = self.grid_mut(p)?.selection_info()?;
+            if sel.kind != tm_model::views::RowKind::Process {
+                return None;
+            }
+            sel.pid?
+        };
+        let q = snap.processes.iter().find(|q| q.pid == pid)?;
+        let packaged = self.item_type(tm_model::views::RowKind::Process, Some(pid), None) & (menus::item::IMMERSIVE | menus::item::BROKER) != 0;
+        Some((pid, q.create_time, q.name.clone(), packaged))
+    }
+
+    /// An error of Debug or Create memory dump file: `TmShowErrorMessage` (37229, 37232 on
+    /// Details, which skips E_FAIL; 37318 on Processes and Users).
+    fn dump_error(&mut self, p: PageId, hr: i32) {
+        if hr < 0 && !(p == PageId::Details && hr == crate::endtask::E_FAIL) {
+            self.on_end_task_event(1, hr);
+        }
+    }
+
+    /// Debug (30452, shown only with a debugger registered under AeDebug): `AttachDebugger`
+    /// 0x140178fa0 (`dump::attach_debugger`).
+    fn debug_process(&mut self, p: PageId) {
+        let Some((pid, ct, _, _)) = self.dump_target(p) else { return };
+        let hr = crate::dump::attach_debugger(pid, ct);
+        log!("debug {pid}: {hr:#x}");
+        self.dump_error(p, hr);
+    }
+
+    /// Create memory dump file (48064; 30453 the same): `CreateMiniDump` 0x14017a2a4
+    /// (`dump::Job::process`).
+    fn create_dump(&mut self, p: PageId) {
+        if self.dump_job.is_some() {
+            log!("a memory dump is still in progress");
+            return;
+        }
+        let Some((pid, ct, name, packaged)) = self.dump_target(p) else { return };
+        match crate::dump::Job::process(pid, ct, packaged, &name, crate::dump::window_post(self.hwnd)) {
+            Ok((job, ui)) => {
+                log!("dump of {pid} to {}", job.path);
+                self.dump_job = Some(job);
+                self.dump_ui(ui);
+            }
+            Err(hr) => self.dump_error(p, hr),
+        }
+    }
+
+    /// The live kernel dumps (30512 full, 30513 kernel stacks): `StartLiveKernelDumpCollection`
+    /// 0x1401537c8 (`dump::Job::live`); a failure shows `TmShowErrorMessage(.., 37319, hr)` on
+    /// both pages.
+    fn live_dump(&mut self, kernel_stacks: bool) {
+        if self.dump_job.is_some() {
+            log!("a memory dump is still in progress");
+            return;
+        }
+        match crate::dump::Job::live(kernel_stacks, crate::dump::window_post(self.hwnd)) {
+            Ok((job, ui)) => {
+                log!("live kernel dump to {}", job.path);
+                self.dump_job = Some(job);
+                self.dump_ui(ui);
+            }
+            Err(hr) => {
+                if hr < 0 {
+                    self.on_end_task_event(1, hr);
+                }
+            }
+        }
+    }
+
+    /// Change memory dump settings (30514): `TMNavigateToXamlPageAndSwitchTab` 0x14013aa40, the
+    /// Settings page with "LiveKernelDumpSettings" (`XamlHost::NavigateTo(8, ..)`).
+    fn dump_settings(&mut self) {
+        let _ = select_nav_item(&self.root, &self.nav, PageId::Settings);
+        post(Ev::FocusDumpSettings);
+    }
+
+    /// `BasePage::BasePage_Loaded` 0x140268168 with the target "LiveKernelDumpSettings" (set by
+    /// `SettingsPage::OnNavigatedTo` 0x14026c810): `StartBringIntoView` on the element with that
+    /// tag, the dump options' header, then keyboard focus to its first focusable element, the
+    /// expander's toggle. Observed: the header scrolled up just far enough to show at the bottom
+    /// of the page, the options stay expanded below it, the toggle has the focus rectangle.
+    fn focus_dump_settings(&mut self) {
+        let Some(pg) = self.pages.get(&PageId::Settings) else { return };
+        let Ok(exp) = find::<FrameworkElement>(&pg.root, "LiveKernelDumpOptions") else { return };
+        let _ = pg.root.UpdateLayout();
+        let header = exp.cast::<tm_xaml::Windows::UI::Xaml::DependencyObject>().ok().and_then(|d| find_descendant(&d, "ExpanderHeader")).and_then(|h| h.cast::<tm_xaml::Windows::UI::Xaml::Controls::Control>().ok());
+        match header {
+            Some(h) => {
+                if let Ok(u) = h.cast::<UIElement>() {
+                    let _ = u.StartBringIntoView();
+                }
+                let _ = h.Focus(FocusState::Keyboard);
+            }
+            None => log!("dump settings: no expander header"),
+        }
+    }
+
+    /// A dump thread's result (`dump::WM_APP_DUMP`).
+    fn on_dump_thread(&mut self, id: u32, result: i32) {
+        log!("dump thread {id}: {:#010x}", result as u32);
+        let ui = match self.dump_job.as_mut() {
+            Some(j) if j.id == id => j.thread_done(result),
+            _ => return,
+        };
+        self.dump_ui(ui);
+    }
+
+    /// Carries out a dump job's steps; a dialog that can't open counts as closed.
+    fn dump_ui(&mut self, ui: Vec<crate::dump::Ui>) {
+        use crate::dump::Ui;
+        for u in ui {
+            match u {
+                Ui::Show(status, message) => {
+                    let Some(kind) = self.dump_job.as_ref().map(|j| j.kind) else { continue };
+                    if let Err(e) = self.show_dump_dialog(kind, status, &message) {
+                        log!("dump dialog failed: {e:?}");
+                        self.dump_dialog = None;
+                        let more = self.dump_job.as_mut().map(|j| j.closed(0)).unwrap_or_default();
+                        self.dump_ui(more);
+                    }
+                }
+                Ui::Update(status, message) => {
+                    if let (Some(d), Some(j)) = (&self.dump_dialog, &self.dump_job) {
+                        let _ = d.apply(&crate::dump::look(j.kind, status, &message));
+                    }
+                }
+                Ui::Hide => {
+                    if let Some(d) = &self.dump_dialog {
+                        let _ = d.dlg.Hide();
+                    }
+                }
+                Ui::OpenLocation(path) => open_file_location(&path),
+            }
+        }
+        if self.dump_job.as_ref().is_some_and(|j| j.ended()) {
+            self.dump_job = None;
+        }
+    }
+
+    /// `DialogView::ShowDialog` for the LiveKernelDumpDialog (tm-res LiveKernelDumpDialog.xaml):
+    /// its texts from `dump::look`; Opened and the result go back to the job.
+    fn show_dump_dialog(&mut self, kind: crate::dump::Kind, status: crate::dump::Status, message: &str) -> Result<()> {
+        use tm_xaml::Windows::UI::Xaml::Controls::{ContentDialog, ContentDialogResult, TextBlock};
+        let id = self.dump_job.as_ref().map(|j| j.id).unwrap_or(0);
+        let fe: FrameworkElement = XamlReader::Load(&HSTRING::from(tm_res::localize(tm_res::xaml::LIVE_KERNEL_DUMP_DIALOG)))?.cast()?;
+        let dlg: ContentDialog = fe.cast()?;
+        let d = DumpDialog {
+            dlg: dlg.clone(),
+            title: find::<TextBlock>(&fe, "DialogPage_LKD_Dialog_Title")?,
+            description: find::<TextBlock>(&fe, "DialogPage_LKD_Dialog_Description")?,
+            copy: find::<UIElement>(&fe, "DialogPage_LKD_CopyPathButton")?,
+            progress: find::<Panel>(&fe, "DumpPanel")?.Children()?.GetAt(1)?,
+        };
+        d.apply(&crate::dump::look(kind, status, message))?;
+        d.copy.cast::<ButtonBase>()?.Click(&RoutedEventHandler::new(|_, _| {
+            post(Ev::DumpCopyPath);
+            Ok(())
+        }))?;
+        dlg.cast::<UIElement>()?.SetXamlRoot(&self.root.XamlRoot()?)?;
+        fe.SetRequestedTheme(element_theme(self.mode))?;
+        self.watch_dialog(&dlg)?;
+        dlg.Opened(&TypedEventHandler::new(move |_, _| {
+            post(Ev::DumpDialogOpened(id));
+            Ok(())
+        }))?;
+        let op = dlg.ShowAsync()?;
+        op.SetCompleted(&windows_future::AsyncOperationCompletedHandler::new(move |op: Ref<windows_future::IAsyncOperation<ContentDialogResult>>, _| {
+            post(Ev::DialogClosed);
+            let r = op.as_ref().and_then(|o| o.GetResults().ok()).map(|r| r.0).unwrap_or(0);
+            post(Ev::DumpDialogClosed(id, r));
+            Ok(())
+        }))?;
+        self.dump_dialog = Some(d);
+        Ok(())
+    }
+
     /// A kill worker's result (`crate::endtask::WM_APP_ENDTASK`).
     fn on_end_task_event(&mut self, kind: usize, hr: i32) {
         if kind == 0 {
@@ -4054,6 +4307,10 @@ impl Shell {
             cmd::END_TASK => self.end_task(p),
             cmd::RESTART => self.restart_task(p),
             cmd::EFFICIENCY_MODE => self.efficiency_mode(p),
+            cmd::DEBUG => self.debug_process(p),
+            cmd::CREATE_MEMORY_DUMP | cmd::CREATE_DUMP_OLD => self.create_dump(p),
+            cmd::FULL_LIVE_DUMP | cmd::KERNEL_STACKS_DUMP => self.live_dump(c == cmd::KERNEL_STACKS_DUMP),
+            cmd::LIVE_DUMP_SETTINGS => self.dump_settings(),
             _ => log!("command {c} is not implemented yet (phase 6)"),
         }
     }
@@ -4633,6 +4890,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 DefWindowProcW(hwnd, msg, wp, lp)
             }
             WM_APP_EVENTS => {
+                drain_events();
+                LRESULT(0)
+            }
+            crate::dump::WM_APP_DUMP => {
+                with_shell(|sh| sh.on_dump_thread(wp.0 as u32, lp.0 as i32));
                 drain_events();
                 LRESULT(0)
             }

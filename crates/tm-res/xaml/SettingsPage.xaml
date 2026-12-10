@@ -131,7 +131,7 @@
       </muxc:Expander>
 
       <TextBlock Text="@{SettingsPage_Section_Advanced/Description}" Style="{StaticResource EntityItemGroupTitleTextBlockStyle}" />
-      <muxc:Expander Style="{StaticResource SettingsExpanderStyle}" IsExpanded="True" AutomationProperties.Name="@{SettingsPage_Advanced_LiveKernelDummOptionsGroup/Name}">
+      <muxc:Expander x:Name="LiveKernelDumpOptions" Style="{StaticResource SettingsExpanderStyle}" IsExpanded="True" AutomationProperties.Name="@{SettingsPage_Advanced_LiveKernelDummOptionsGroup/Name}">
         <muxc:Expander.Header>
           <Grid>
             <Grid.ColumnDefinitions><ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
